@@ -499,16 +499,11 @@ Three numbers rather than one, because they answer different questions and will
 change for different reasons: a field added to the inventory should not force
 every reader of the run summary to re-check its version.
 
-**None of them is a contract yet.** They exist so they can become contracts
-without a migration, but everything that reads them — `tenon status`,
-`manifest`, `history` — ships in this repo, in the same commit as any change to
-the plugin. Reshape them freely while that is true.
-
-They become contracts the moment something *outside* this repo reads one: a UI,
-a Jamf extension attribute, a teammate's script. From then on, bump on a
-breaking change and update the contract test, exactly as layers do. That is a
-decision to take deliberately, on the day the first outside consumer is written
-— not to discover afterwards.
+**They are contracts.** tenon-ui, in another repo, reads them (plus
+`progress.jsonl`) and the `--json` outputs of the CLI. Each carries its own
+version number (above): bump it on a breaking change and update the contract
+tests in `check.sh` ("Run state contract", "Manifest contract"), exactly as
+layers do. Readers tolerate added fields.
 
 Two properties are load-bearing:
 
