@@ -67,7 +67,9 @@ SCHEDULE_JSON='{"upgrade": "{{ '%02d:%02d' | format(drift_correction_upgrade_sch
 SCHEDULE_JSON=null
 {% endif %}
 # Pinned in runtime.yml: an unattended `brew upgrade` must not move ansible-core.
-ANSIBLE_PULL="{{ tenon_runtime_bin }}/ansible-pull"
+RUNTIME_BIN="{{ tenon_runtime_bin }}"
+RUNTIME_PY="{{ tenon_runtime_tools }}/ansible-core/bin/python"
+ANSIBLE_PULL="${RUNTIME_BIN}/ansible-pull"
 
 # Unbuffered so the log is in event order. When stdout is not a terminal,
 # ansible-pull's own banner would flush after the playbook it spawns, and `log`
@@ -128,6 +130,25 @@ notify_failed() {
 }
 
 log() { printf '%s\n' "$*" >> "${RUN_LOG:-/dev/null}"; }
+
+# A JSON string, or null for an empty value.
+json_str() {
+    local s="${1//\\/\\\\}" c ch i
+    s="${s//\"/\\\"}"
+    if [[ "$s" == *[[:cntrl:]]* ]]; then
+        for i in $(seq 1 31); do
+            printf -v ch '%b' "\\0$(printf '%03o' "$i")"
+            printf -v c '\\u%04x' "$i"
+            s="${s//"$ch"/$c}"
+        done
+    fi
+    if [[ -z "$1" ]]; then printf null; else printf '"%s"' "$s"; fi
+}
+
+# A JSON number, or null when the value is not one.
+json_num() {
+    if [[ "$1" =~ ^[0-9]+$ ]]; then printf '%s' "$1"; else printf null; fi
+}
 
 # ONE run at a time: runs share the pull checkout, venv, layer cache and state,
 # and launchd can run a missed job at wake. mkdir is the atomic lock; the pid
@@ -241,7 +262,9 @@ tenon — operate this machine's configuration.
   upgrade [--yes] [--password-stdin]
                    Upgrade managed tools INCLUDING casks, after confirming (--yes skips).
   log [n]          Tail the most recent run's log (default 100 lines).
-  log --list       Every run log kept, newest first.
+  log --list [--json]
+                   Every run log kept, newest first.
+  version [--json] Engine commit, runtime vs its pins, schema versions.
   status [--json]  What the last run did, and whether syncing has gone stale.
   manifest [--json] Every file and directory this system manages.
   orphans [--json]  Files and packages no longer managed but still present.
@@ -249,8 +272,9 @@ tenon — operate this machine's configuration.
                    Move orphaned files to the trash / brew-uninstall packages (never during apply).
   orphans forget [--json] ID...
                    Stop reporting an orphan; touches nothing.
-  history [n]      The last n runs, one line each (default 20).
-  progress         What a run is doing right now, if one is running.
+  history [n] [--json]
+                   The last n runs, one line each (default 20).
+  progress [--json] What a run is doing right now, if one is running.
   machine <sub>    Back up / restore this machine's declaration (init|push|list|pull).
   repos [dir]      Print a repositories.yml scaffolded from existing checkouts.
 {% if tenon_platform.system_settings == 'osx_defaults' %}
@@ -524,6 +548,64 @@ cmd_upgrade() {
     return "$rc"
 }
 
+# ─── Version ─────────────────────────────────────────────────────────────────
+# True when the installed value is the pin or a patch of it ("3.14" pins "3.14.2").
+matches_pin() {
+    [[ -n "$2" && ( "$1" == "$2" || "$1" == "$2".* ) ]]
+}
+
+# The constant's value from the engine checkout's callback plugin, the one place
+# that defines the state-file schema versions.
+state_schema() {
+    sed -n "s/^$1 = \([0-9][0-9]*\)\$/\1/p" "${PULL_DIR}/callback_plugins/tenon_state.py" 2>/dev/null | head -n 1
+}
+
+cmd_version() {
+    case "${1:-}" in
+        ""|--json) ;;
+        *) printf '%s\n' "Usage: tenon version [--json]" >&2; return 64 ;;
+    esac
+    local commit owner pin_py pin_core pin_mitogen have_py have_core have_mitogen behind=null
+    commit="$(git -C "$PULL_DIR" rev-parse HEAD 2>/dev/null || true)"
+    owner="$(sed -n 's|^.*[:/]\([^:/]*\)/[^/]*$|\1|p' <<<"$REPO_URL")"
+    pin_py="$(yq -r '.python // ""' "${PULL_DIR}/runtime.yml" 2>/dev/null || true)"
+    pin_core="$(yq -r '.ansible_core // ""' "${PULL_DIR}/runtime.yml" 2>/dev/null || true)"
+    pin_mitogen="$(yq -r '.mitogen // ""' "${PULL_DIR}/runtime.yml" 2>/dev/null || true)"
+    have_py="$("$RUNTIME_PY" -c 'import platform; print(platform.python_version())' 2>/dev/null || true)"
+    have_core="$("$RUNTIME_BIN/ansible" --version 2>/dev/null | sed -n '1s/.*core \([^]]*\)\].*/\1/p')"
+    have_mitogen="$("$RUNTIME_PY" -c "import mitogen; print('.'.join(str(p) for p in mitogen.__version__))" 2>/dev/null || true)"
+    if [[ -n "$pin_py" && -n "$pin_core" && -n "$pin_mitogen" ]]; then
+        if matches_pin "$have_py" "$pin_py" && [[ "$have_core" == "$pin_core" && "$have_mitogen" == "$pin_mitogen" ]]; then
+            behind=false
+        else
+            behind=true
+        fi
+    fi
+
+    if [[ "${1:-}" == "--json" ]]; then
+        printf '{\n  "schema": 1,\n'
+        printf '  "engine": {"commit": %s, "branch": %s, "owner": %s, "repo_url": %s},\n' \
+            "$(json_str "$commit")" "$(json_str "$REPO_BRANCH")" "$(json_str "$owner")" "$(json_str "$REPO_URL")"
+        printf '  "runtime": {\n'
+        printf '    "python": {"pinned": %s, "installed": %s},\n' "$(json_str "$pin_py")" "$(json_str "$have_py")"
+        printf '    "ansible_core": {"pinned": %s, "installed": %s},\n' "$(json_str "$pin_core")" "$(json_str "$have_core")"
+        printf '    "mitogen": {"pinned": %s, "installed": %s},\n' "$(json_str "$pin_mitogen")" "$(json_str "$have_mitogen")"
+        printf '    "behind": %s\n  },\n' "$behind"
+        printf '  "layer_schema_version": {{ tenon_schema_version }},\n'
+        printf '  "state_schemas": {"last_run": %s, "manifest": %s, "history": %s, "progress": %s}\n}\n' \
+            "$(json_num "$(state_schema STATE_SCHEMA_VERSION)")" "$(json_num "$(state_schema MANIFEST_SCHEMA_VERSION)")" \
+            "$(json_num "$(state_schema HISTORY_SCHEMA_VERSION)")" "$(json_num "$(state_schema PROGRESS_SCHEMA_VERSION)")"
+        return 0
+    fi
+
+    echo "Engine:    ${commit:0:12}${commit:+ }(${REPO_BRANCH}, ${owner:-?})"
+    echo "Python:    ${have_py:-missing} (pinned ${pin_py:-?})"
+    echo "ansible:   ${have_core:-missing} (pinned ${pin_core:-?})"
+    echo "mitogen:   ${have_mitogen:-missing} (pinned ${pin_mitogen:-?})"
+    [[ "$behind" != true ]] || echo "Runtime:   BEHIND its pins — run \`tenon apply --tags runtime\`"
+    echo "Layer schema: {{ tenon_schema_version }}"
+}
+
 # ─── Run state ───────────────────────────────────────────────────────────────
 # The stamp in a success file, whitespace stripped; empty if missing.
 read_stamp() {
@@ -561,6 +643,7 @@ cmd_status() {
         # Composed here, so consumers need not redo the date maths for staleness.
         printf '{\n'
         printf '  "schema_version": 1,\n'
+        printf '  "schema": 1,\n'
         printf '  "current_run": %s,\n' "$(current_run_json)"
         stamp="$(read_stamp "$LAST_SUCCESS_FILE")"
         if [[ -n "$stamp" ]]; then stamp="\"$stamp\""; else stamp=null; fi
@@ -688,7 +771,7 @@ cmd_manifest() {
 # in scripts/tenon-orphans; this holds the lock and the sudo password. See
 # "Orphans" in docs/architecture.md.
 ORPHANS_BIN="${BIN_DIR}/tenon-orphans"
-ORPHANS_PY="{{ tenon_runtime_tools }}/ansible-core/bin/python"
+ORPHANS_PY="$RUNTIME_PY"
 BREW_PREFIX={{ tenon_platform.homebrew_prefix | quote }}
 TRASH_DIR="${BACKUP_REPO_DIR}/trash"
 
@@ -754,12 +837,25 @@ cmd_orphans() {
 # ─── Run history ─────────────────────────────────────────────────────────────
 # Answers "when did this machine last apply anything" after run logs are pruned.
 cmd_history() {
+    local n=20 json=0 a
+    for a in "$@"; do
+        if [[ "$a" == --json ]]; then json=1; else n="$a"; fi
+    done
+    [[ "$n" =~ ^[0-9]+$ ]] || { printf '%s\n' "history: expected a number, got '$n'" >&2; return 64; }
+    if [[ $json -eq 1 ]]; then
+        # Each entry keeps its own schema_version: the file is versioned per line.
+        # Only complete lines are kept, so a truncated last line costs that line, not all.
+        local entries=""
+        if [[ -s "$HISTORY_FILE" ]]; then
+            entries="$(tail -n "$n" "$HISTORY_FILE" | sed -n '/^{.*}$/p' | yq ea -p json -o json -I0 '[select(. != null)]')" || return 1
+        fi
+        printf '{"schema": 1, "entries": %s}\n' "${entries:-[]}"
+        return 0
+    fi
     if [[ ! -f "$HISTORY_FILE" ]]; then
         echo "No history yet. It is appended to by every run."
         return 0
     fi
-    local n="${1:-20}"
-    [[ "$n" =~ ^[0-9]+$ ]] || { printf '%s\n' "history: expected a number, got '$n'" >&2; return 64; }
 
     # One yq over the whole slice, not one per line.
     #
@@ -816,6 +912,17 @@ current_run_json() {
 # For runs you did not start (09:00 upgrade, 10:00 check): otherwise invisible
 # while they run. Interactive runs print their own progress.
 cmd_progress() {
+    if [[ "${1:-}" == "--json" ]]; then
+        # head/last are null when the file is absent or its line is half-written.
+        local jhead=null jlast=null
+        if [[ -f "$PROGRESS_FILE" ]]; then
+            jhead="$(head -n1 "$PROGRESS_FILE" | yq -p json -o json -I0 2>/dev/null || true)"
+            jlast="$(tail -n1 "$PROGRESS_FILE" | yq -p json -o json -I0 2>/dev/null || true)"
+        fi
+        printf '{"schema": 1, "current_run": %s, "head": %s, "last": %s}\n' \
+            "$(current_run_json)" "${jhead:-null}" "${jlast:-null}"
+        return 0
+    fi
     if [[ ! -f "$PROGRESS_FILE" ]]; then
         echo "No run has recorded progress yet."
         return 0
@@ -896,14 +1003,27 @@ cmd_machine() {
 
 # Log names are `YYYYmmdd-HHMMSS-<mode>.log`, so lexical order is chronological.
 cmd_log() {
-    local arg="${1:-100}"
+    local arg="${1:-100}" json=0
+    [[ "${2:-}" == "--json" && "$arg" == "--list" ]] && json=1
     set -- "$LOG_DIR"/*.log
     if [[ ! -f "$1" ]]; then
-        echo "No logs yet in $LOG_DIR"
+        if [[ $json -eq 1 ]]; then echo '{"schema": 1, "logs": []}'; else echo "No logs yet in $LOG_DIR"; fi
         return 0
     fi
     if [[ "$arg" == "--list" ]]; then
-        printf '%s\n' "$@" | sort -r
+        if [[ $json -eq 1 ]]; then
+            local f name mode sep=""
+            printf '{"schema": 1, "logs": ['
+            while IFS= read -r f; do
+                name="${f##*/}"
+                mode="${name#*-*-}"
+                printf '%s{"path": %s, "mode": %s}' "$sep" "$(json_str "$f")" "$(json_str "${mode%.log}")"
+                sep=", "
+            done < <(printf '%s\n' "$@" | sort -r)
+            printf ']}\n'
+        else
+            printf '%s\n' "$@" | sort -r
+        fi
         return 0
     fi
     [[ "$arg" =~ ^[0-9]+$ ]] || { printf '%s\n' "log: expected a number, got '$arg'" >&2; return 64; }
@@ -1128,6 +1248,7 @@ case "$COMMAND" in
     manifest)           cmd_manifest "$@" ;;
     orphans)            cmd_orphans "$@" ;;
     history)            cmd_history "$@" ;;
+    version)            cmd_version "$@" ;;
     progress)           cmd_progress "$@" ;;
     repos)              cmd_repos "$@" ;;
 {% if tenon_platform.system_settings == 'osx_defaults' %}

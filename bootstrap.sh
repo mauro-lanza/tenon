@@ -10,7 +10,7 @@ set -euo pipefail
 #   Phase 0  Prerequisites + GitHub auth (no repo access required)
 #   Phase 1  Layer selection & fetch (define manifest, clone to layer cache)
 #   Phase 2  Build the machine declaration (merge capabilities → prompts → ~/.config/tenon/machine.yml)
-#   Phase 3  Run Ansible (ansible-pull the orchestrator with merged input)
+#   Phase 3  Run Ansible (render the tenon command, then `tenon apply`)
 #
 # Usage: curl -fsSL <raw-url>/bootstrap.sh | bash
 #    or: ./bootstrap.sh
@@ -31,6 +31,8 @@ PULL_DIR="$HOME/.ansible/pull/tenon"
 # Must match `tenon_runtime_dir` in local.yml; versions come from runtime.yml.
 RUNTIME_DIR="$HOME/.local/share/tenon/runtime"
 RUNTIME_BIN="$RUNTIME_DIR/bin"
+# Must match `tenon_bin_dir` in local.yml.
+TENON_BIN_DIR="$HOME/.local/bin"
 
 # Darwin or Linux; Phase 0 is the only part that differs.
 TENON_OS="$(uname -s)"
@@ -1182,25 +1184,33 @@ write_machine() {
 
 run_playbook() {
     echo
+    info "Installing the tenon command..."
+    "$RUNTIME_BIN/ansible-pull" \
+        -U "$REPO_URL" \
+        -C "$REPO_BRANCH" \
+        -d "$PULL_DIR" \
+        -e "@${MACHINE_FILE}" \
+        -e "tenon_layer_cache=${LAYER_CACHE}" \
+        -e "tenon_machine_file=${MACHINE_FILE}" \
+        -e "tenon_repo_url=${REPO_URL}" \
+        -e "tenon_repo_branch=${REPO_BRANCH}" \
+        --tags cli local.yml
+
+    # Only the command is rendered above; every run, this first one included, goes
+    # through it so it takes the lock and writes progress, history and state.
+    local tenon="$TENON_BIN_DIR/tenon"
+
+    echo
     info "Running playbook..."
     echo
-
-    local pull_args=(
-        -U "$REPO_URL"
-        -C "$REPO_BRANCH"
-        -d "$PULL_DIR"
-        -e "@${MACHINE_FILE}"
-        -e "tenon_layer_cache=${LAYER_CACHE}"
-        -e "tenon_machine_file=${MACHINE_FILE}"
-        -e "tenon_repo_url=${REPO_URL}"
-        -e "tenon_repo_branch=${REPO_BRANCH}"
-    )
 
     if [[ -n "$ANSWERS_FILE" ]]; then
         info "Non-interactive run — applying without a dry-run prompt."
     elif ask_yn "Preview changes first (dry-run)?"; then
-        "$RUNTIME_BIN/ansible-pull" "${pull_args[@]}" --check --diff local.yml \
-            || warn "Dry-run completed with warnings (some tasks can't be previewed)"
+        local rc=0
+        "$tenon" check || rc=$?
+        refuse_if_busy "$rc"
+        [[ $rc -eq 0 ]] || warn "Dry-run completed with warnings (some tasks can't be previewed)"
         echo
         if ! ask_yn "Apply these changes for real?"; then
             warn "Aborted — no changes applied"
@@ -1211,22 +1221,40 @@ run_playbook() {
     collect_sudo_password
 
     info "Applying changes..."
-    "$RUNTIME_BIN/ansible-pull" "${pull_args[@]}" local.yml
-
+    local apply_rc=0 run_log
+    "$tenon" apply || apply_rc=$?
     unset TENON_SUDO_PASSWORD
+    refuse_if_busy "$apply_rc"
+
+    # Without a terminal the wrapper writes only to the run log.
+    run_log="$("$tenon" log --list | sed -n 1p || true)"
+    [[ -f "$run_log" ]] || run_log=""
+    if [[ -n "$ANSWERS_FILE" && -n "$run_log" ]]; then
+        info "Run log: ${run_log}"
+    fi
+    if [[ $apply_rc -ne 0 ]]; then
+        [[ -z "$run_log" ]] || tail -n 40 "$run_log" >&2
+        error "tenon apply failed (exit ${apply_rc}); see \`tenon log\`"
+        exit "$apply_rc"
+    fi
     ok "Playbook completed successfully"
+}
+
+# `tenon` exits 75 when another run holds the lock; neither call here passes a
+# flag or --password-stdin, so its 64 and 65 cannot occur.
+refuse_if_busy() {
+    [[ "$1" -eq 75 ]] || return 0
+    error "Another tenon run is in progress; wait for it (\`tenon progress\`) and re-run bootstrap."
+    exit 75
 }
 
 # Casks that place a helper outside the Homebrew prefix need sudo, and an
 # Ansible task has no terminal. `sudo_password` makes homebrew_cask use
 # `sudo -A`; collect it here and pass it via the environment, never `-e`
 # (process list). Optional: Enter skips and those casks are reported at the end.
+# Linux is not asked here: `tenon apply` prompts for it and checks it once.
 collect_sudo_password() {
-    [[ -n "$ANSWERS_FILE" ]] && return 0   # non-interactive: no prompt
-    if [[ "$TENON_OS" == Linux ]]; then
-        collect_sudo_password_linux
-        return 0
-    fi
+    [[ -n "$ANSWERS_FILE" || "$TENON_OS" == Linux ]] && return 0
     local pw
     echo
     info "Some casks need root to install (e.g. to place a helper in"
@@ -1241,34 +1269,6 @@ collect_sudo_password() {
         info "Skipping — casks needing root will be reported at the end."
     fi
     unset pw
-}
-
-# pacman and chsh need root. Checked here, once, so the askpass helper never
-# replays a wrong password into a PAM lockout (same as the runner's `apply`).
-collect_sudo_password_linux() {
-    sudo -n true 2>/dev/null && return 0
-    local pw try
-    echo
-    info "System packages and the login shell need root. Ansible cannot answer"
-    info "a sudo prompt on its own."
-    for try in 1 2; do
-        printf "  sudo password (Enter to skip those steps): "
-        read -rs pw
-        echo
-        if [[ -z "$pw" ]]; then
-            info "Skipping — steps needing root will be reported at the end."
-            return 0
-        fi
-        if printf '%s\n' "$pw" | sudo -S -k -p '' true 2>/dev/null; then
-            export TENON_SUDO_PASSWORD="$pw"
-            unset pw
-            ok "Password captured for this run only"
-            return 0
-        fi
-        warn "Incorrect password (attempt ${try}/2)."
-    done
-    unset pw
-    warn "Continuing without root; steps needing it will be reported at the end."
 }
 
 # ═════════════════════════════════════════════════════════════════════════════

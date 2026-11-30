@@ -1,5 +1,6 @@
 ---
-# Deploys the `tenon` command and its helper. The scheduled jobs that
+# Deploys the `tenon` command and its helper. `--tags cli` renders just these, so
+# bootstrap.sh can run its first apply through the command. The scheduled jobs that
 # invoke it are declared as `scheduled_agents_engine` and installed by the
 # `scheduled_agents` role, which runs next — there is one LaunchAgent
 # implementation, not two.
@@ -8,6 +9,7 @@
     path: "{{ tenon_bin_dir }}"
     state: directory
     mode: "0755"
+  tags: [cli]
 
 # 0700: the run state records which files on this machine would change. Metadata
 # only by design (the callback plugin never writes file contents), but the task
@@ -17,6 +19,7 @@
     path: "{{ tenon_state_dir }}"
     state: directory
     mode: "0700"
+  tags: [cli]
 
 # Standalone helpers: bootstrap.sh needs the first two before the runner exists;
 # tenon-orphans is deployed with them so the runner finds all three in one place.
@@ -29,6 +32,7 @@
     - tenon-layers
     - tenon-machine
     - tenon-orphans
+  tags: [cli]
 
 # No handler notification: launchd re-reads the PROGRAM at each scheduled fire,
 # so a rewritten runner needs no reload. Only a changed plist does, and
@@ -38,3 +42,4 @@
     src: tenon.j2
     dest: "{{ tenon_command_path }}"
     mode: "0755"
+  tags: [cli]

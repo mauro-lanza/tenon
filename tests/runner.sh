@@ -258,8 +258,19 @@ out="$(run history 1)"
 err="$(run history abc 2>&1)" && fail "history abc accepted"
 [[ "$err" == *"history: expected a number, got 'abc'"* ]] || fail "bad history n not explained: $err"
 run history -1 >/dev/null 2>&1 && fail "history -1 accepted"
+js="$(run history --json)"
+[[ "$(yq -p json -r '.schema' <<<"$js")" == 1 && "$(yq -p json -r '.entries | length' <<<"$js")" == 3 ]] || fail "history --json shape: $js"
+[[ "$(run history 1 --json | yq -p json -r '.entries | length')" == 1 ]] || fail "history 1 --json is not one entry"
+[[ "$(run history --json 2 | yq -p json -r '.entries[0].mode')" == apply ]] || fail "history --json n is not the tail"
 rm "$T/state/history.jsonl"
 [[ "$(run history)" == "No history yet. It is appended to by every run." ]] || fail "empty history message changed"
+: > "$T/state/history.jsonl"
+[[ "$(run history --json | yq -p json -o json -I0)" == '{"schema":1,"entries":[]}' ]] || fail "empty history file --json: $(run history --json)"
+printf '%s\n%s' '{"mode":"check","result":"ok"}' '{"mode":"apply","resu' > "$T/state/history.jsonl"
+js="$(run history --json)"
+[[ "$(yq -p json -r '.entries | length' <<<"$js")" == 1 && "$(yq -p json -r '.entries[0].mode' <<<"$js")" == check ]] || fail "truncated last line lost the entries: $js"
+rm "$T/state/history.jsonl"
+[[ "$(run history --json | yq -p json -o json -I0)" == '{"schema":1,"entries":[]}' ]] || fail "empty history --json shape changed"
 echo "  ok  history: rows, n, bad n rejected, empty"
 
 # 13. log: empty dir, newest of two shown, --list newest first, bad n rejected (64).
@@ -277,6 +288,15 @@ err="$(run log abc 2>&1)" && fail "log abc accepted"
 rc=0; err="$(run log -1 2>&1)" || rc=$?
 [[ "$rc" == 64 ]] || fail "log -1 exit $rc, want 64"
 [[ "$err" == *"log: expected a number, got '-1'"* ]] || fail "log -1 not rejected: $err"
+[[ "$(run log --list --json | yq -p json -o json -I0)" == '{"schema":1,"logs":[{"path":"'"$T"'/logs/20260102-000000-apply.log","mode":"apply"},{"path":"'"$T"'/logs/20260101-000000-check.log","mode":"check"}]}' ]] || fail "log --list --json shape: $(run log --list --json)"
+rm -f "$T"/logs/*.log
+[[ "$(run log --list --json | yq -p json -o json -I0)" == '{"schema":1,"logs":[]}' ]] || fail "empty log --list --json shape changed"
+tab_log="$T/logs/20260103-000000-we"$'\t'"ir\"d.log"
+: > "$tab_log"
+[[ "$(run log --list --json | yq -p json -r '.logs[0].path')" == "$tab_log" ]] || fail "control chars not escaped in log --list --json: $(run log --list --json)"
+rm -f "$tab_log"
+printf 'old1\nold2\n' > "$T/logs/20260101-000000-check.log"
+printf 'new1\nnew2\nnew3\n' > "$T/logs/20260102-000000-apply.log"
 echo "  ok  log: empty, latest, n, --list, bad n rejected"
 
 # 13b. apply refuses --check (64) before the lock, sync or any run; --diff is fine.
@@ -328,6 +348,7 @@ echo "  ok  manifest: counts, sections, --json, empty sections hidden"
 progress_file() { printf '%s\n' "$@" > "$T/state/progress.jsonl"; }
 rm -f "$T/state/progress.jsonl"
 [[ "$(run progress)" == "No run has recorded progress yet." ]] || fail "no-progress message changed"
+[[ "$(run progress --json | yq -p json -o json -I0)" == '{"schema":1,"current_run":null,"head":null,"last":null}' ]] || fail "empty progress --json shape changed"
 
 HEAD='{"event":"start","mode":"apply","run_id":"1","total_estimate":40}'
 progress_file "$HEAD" '{"event":"task","n":10,"task":"Install foo"}'
@@ -346,6 +367,8 @@ progress_file "$HEAD" '{"event":"task","n":50,"task":"Past the estimate"}'
 [[ "$(run progress)" == "apply  [####################] 100%  50/40"$'\n'"  now: Past the estimate" ]] || fail "bar not clamped at 100%"
 progress_file '{"event":"start","mode":"check","run_id":"1"}' '{"event":"task","n":4,"task":"No estimate"}'
 [[ "$(run progress)" == "check  task 4 (no estimate yet — needs one completed run of this mode)"$'\n'"  now: No estimate" ]] || fail "no-estimate line changed"
+js="$(run progress --json)"
+[[ "$(yq -p json -r '.head.event + " " + .last.event + " " + (.current_run.pid | tostring)' <<<"$js")" == "start task $holder" ]] || fail "progress --json shape: $js"
 
 progress_file "$HEAD" '{"event":"task","n":10,"task":"Install foo"}'
 touch -t 202001010000 "$T/state/progress.jsonl"
@@ -372,7 +395,8 @@ out="$(run progress)"
 [[ "$out" == "Stalled — no progress for "*"m, at task ?."$'\n'"  last: " ]] || fail "half-written last line (stale) changed: $out"
 printf '%s\n%s' "$HEAD" '{"event":"end","result":"ok","tas' > "$T/state/progress.jsonl"
 [[ "$(run progress)" != "Not running"* ]] || fail "a half-written end marker was taken as an end"
-[[ "$(run progress --json)" == "$(run progress)" ]] || fail "progress grew a --json mode"
+[[ "$(run progress --json | yq -p json -r '.schema')" == 1 ]] || fail "progress --json lacks schema"
+[[ "$(run progress --json | yq -p json -r '.head.event + " " + (.last | tostring)')" == "start null" ]] || fail "half-written last line not null in progress --json: $(run progress --json)"
 echo "  ok  progress: absent, no lock, launching, running, clamp, no estimate, stalled, ended, half-written"
 
 # 15b. status --json current_run: null without a live lock, else the contract
@@ -380,6 +404,7 @@ echo "  ok  progress: absent, no lock, launching, running, clamp, no estimate, s
 cr() { run status --json | yq -p json -o json -I0 ".current_run${1:-}"; }
 progress_file '{"event":"start","mode":"check","run_id":"1-1"}'
 [[ "$(run status --json | yq -p json -r '.schema_version')" == 1 ]] || fail "status --json lacks schema_version"
+[[ "$(run status --json | yq -p json -r '.schema')" == 1 ]] || fail "status --json lacks schema"
 LOG="$T/logs/x.log"
 progress_file "{\"schema_version\":1,\"event\":\"launching\",\"mode\":\"apply\",\"run_id\":\"$holder-9\",\"started\":\"2026-01-01T00:00:00+0000\",\"log\":\"$LOG\"}"
 want="{\"run_id\":\"$holder-9\",\"mode\":\"apply\",\"pid\":$holder,\"started\":\"2026-01-01T00:00:00+0000\",\"log\":\"$LOG\",\"phase\":\"launching\",\"task\":null,\"n\":0,\"total\":null,\"indeterminate\":true}"
@@ -404,6 +429,29 @@ rm -rf "$T/state/run.lock"
 rm -f "$T/state/progress.jsonl"
 [[ "$(cr)" == null ]] || fail "no progress file, no lock must be null"
 echo "  ok  status --json: current_run null/launching/running/stalled, indeterminate, dead lock, stale progress ignored"
+
+# 15c. version --json: pins from the engine checkout, installed values from the
+#      runtime (stubbed), schema constants lifted from the callback plugin.
+mkdir -p "$T/pull/callback_plugins" "$T/tools/ansible-core/bin"
+cp "$ROOT/callback_plugins/tenon_state.py" "$T/pull/callback_plugins/"
+printf 'python: "3.14"\nansible_core: "2.21.5"\nmitogen: "0.3.54"\n' > "$T/pull/runtime.yml"
+js="$(run version --json)"
+[[ "$(yq -p json -r '.schema' <<<"$js")" == 1 ]] || fail "version --json lacks schema: $js"
+[[ "$(yq -p json -r '.runtime.python.pinned + " " + .runtime.ansible_core.pinned + " " + .runtime.mitogen.pinned' <<<"$js")" == "3.14 2.21.5 0.3.54" ]] || fail "version pins wrong: $js"
+[[ "$(yq -p json -r '.runtime.behind' <<<"$js")" == true && "$(yq -p json -r '.runtime.python.installed' <<<"$js")" == null ]] || fail "missing runtime not behind: $js"
+[[ "$(yq -p json -r '.engine.owner + " " + .engine.branch' <<<"$js")" == "o main" ]] || fail "version engine fields wrong: $js"
+[[ "$(yq -p json -r '(.layer_schema_version | tostring) + " " + (.state_schemas | to_entries | map(.key + "=" + (.value | tostring)) | join(","))' <<<"$js")" == "2 last_run=1,manifest=1,history=1,progress=1" ]] || fail "version schemas wrong: $js"
+printf '#!/bin/bash\nif [[ "$*" == *mitogen* ]]; then echo 0.3.54; else echo 3.14.2; fi\n' > "$T/tools/ansible-core/bin/python"
+printf '#!/bin/bash\necho "ansible [core 2.21.5]"\n' > "$T/bin/ansible"
+chmod +x "$T/tools/ansible-core/bin/python" "$T/bin/ansible"
+[[ "$(run version --json | yq -p json -r '.runtime.behind')" == false ]] || fail "matching runtime reported behind: $(run version --json)"
+printf 'python: "3.14"\nansible_core: "2.22.0"\nmitogen: "0.3.54"\n' > "$T/pull/runtime.yml"
+[[ "$(run version --json | yq -p json -r '.runtime.behind')" == true ]] || fail "lagging ansible-core not behind"
+[[ "$(run version)" == *"BEHIND its pins"* ]] || fail "version text lacks BEHIND"
+rm -rf "$T/pull" "$T/tools" "$T/bin/ansible"
+rc=0; run version --bogus >/dev/null 2>&1 || rc=$?
+[[ "$rc" == 64 ]] || fail "version --bogus exit $rc, want 64"
+echo "  ok  version --json: pins, installed, behind, schemas"
 
 # 16. upgrade, on a pty (it refuses without a terminal on stdin). ansible-pull is
 #     stubbed to record TENON_SUDO_PASSWORD and its output; a yq stub records the

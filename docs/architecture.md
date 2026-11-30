@@ -423,7 +423,10 @@ execution model than production is testing something else.
 3. Layers are cloned to `~/.local/share/tenon/layers/<name>/`.
 4. `capabilities.yml` files are merged into the bootstrap menu; selections are
    written to the same `machine.yml`.
-5. `ansible-pull` applies the orchestrator with that file and the cache path.
+5. `bootstrap.sh` renders the `tenon` command (`ansible-pull --tags cli`: the
+   command and its helpers only), then runs the first apply through it, so that
+   run has the lock, progress, history and state files like every later one.
+   `tenon apply` owns the `ansible-pull` argument set from then on.
 6. Thereafter the scheduled agents refresh the orchestrator and the layer cache
    before every check, so drift covers layer content too.
 
@@ -504,6 +507,14 @@ every reader of the run summary to re-check its version.
 version number (above): bump it on a breaking change and update the contract
 tests in `check.sh` ("Run state contract", "Manifest contract"), exactly as
 layers do. Readers tolerate added fields.
+
+Every `--json` output of the CLI carries a top-level integer `schema`. Outputs
+that wrap a state file reuse that file's version; the outputs that are the CLI's
+own (`version`, `history`, `progress`, `log --list`) start at 1 and are bumped on
+a breaking change. `status --json` keeps `schema_version` as well. `tenon
+version --json` reports the engine commit, the runtime against `runtime.yml`
+(`runtime.behind`), the layer `schema_version` and the four state-file versions,
+read from the pulled checkout, so a reader need not copy those numbers.
 
 Two properties are load-bearing:
 

@@ -121,6 +121,13 @@ FINISHED                   MODE     RESULT    CHANGED   FAILED  DURATION
 Each entry records the path to that run's own log, so `history` answers *when*
 something happened and `tenon log` answers *what*. History keeps
 roughly the last 500 runs; logs are pruned on a separate schedule.
+`tenon history [n] --json` prints `{"schema": 1, "entries": [...]}`, each entry
+a history line as written (with its own `schema_version`).
+
+`tenon version` shows the engine commit, the runtime's Python, ansible-core and
+mitogen against their pins in `runtime.yml` (it says `BEHIND` and names the fix
+when they differ), and the layer schema version. `--json` adds the state-file
+schema versions and `runtime.behind` (`null` when the pins cannot be read).
 
 Clone repositories that are listed but missing:
 
@@ -288,7 +295,10 @@ Every run writes its own file, named for when it started and what it was:
 tenon log          # the most recent run, last 100 lines
 tenon log 500      # more of it
 tenon log --list   # every run kept, newest first
+tenon log --list --json   # the same as {"schema", "logs": [{path, mode}]}
 ```
+
+`log --json` alone is an error (64): log content is text; use `--list --json`.
 
 Interactive runs are logged too. They still print to your terminal exactly as
 before, and are kept as well — a run launched from the menu bar has no terminal
@@ -338,6 +348,10 @@ It reports `starting` during the layer sync and `ansible-pull` fetch, before the
 first task exists, and says so plainly if a run was interrupted rather than
 animating a bar for a process that died.
 
+`tenon progress --json` prints `{"schema": 1, "current_run", "head", "last"}`: the
+`current_run` object of `status --json`, and the first and last lines of
+`progress.jsonl` (`null` when absent or half-written).
+
 ## Machine-readable interface
 
 Supported for other programs (versioned; a breaking change bumps `schema_version`).
@@ -348,6 +362,7 @@ Everything else in the state directory is internal.
 | Field | Meaning |
 |---|---|
 | `schema_version` | `1` |
+| `schema` | `1`, the same number under the name every `--json` output uses |
 | `current_run` | `null` when idle, else the object below |
 | `last_success`, `days_since_success`, `stale` | last successful scheduled run (`null`, `null`, `false` if none) |
 | `days_since_upgrade_success` | days since the last scheduled upgrade, `null` if none |
@@ -506,6 +521,10 @@ bootstrap.sh --answers ./work-macbook-machine.yml
 
 so a restore from the wrong machine is a deleted file rather than a reconfigured
 laptop.
+
+`bootstrap.sh --answers` applies through `tenon apply`. Without a terminal that run
+is non-interactive: interactive logins are skipped, and the output goes only to
+the run log, whose path bootstrap prints (with its tail on failure).
 
 The repo is **private** and holds git identity and a per-machine software
 inventory. Do not make it public, and do not use a secret gist for it — a secret

@@ -595,20 +595,62 @@ for bool_default in true false; do
     assert_eq "  n answers false" "false" "$(bool_answer n)"
 done
 
-# The play gets the pull flags and the repo URL on the apply call.
+# The first apply goes through the rendered `tenon` command; ansible-pull only renders it.
 mkdir -p "$WORK/fake-bin"
-# shellcheck disable=SC2016 # the stub's $* and $PULL_LOG expand when it runs, not here
+# shellcheck disable=SC2016 # the stubs' $* and $PULL_LOG expand when they run, not here
 printf '#!/bin/bash\necho "$*" >> "$PULL_LOG"\n' > "$WORK/fake-bin/ansible-pull"
-chmod +x "$WORK/fake-bin/ansible-pull"
-PULL_LOG="$WORK/pull.log" RUNTIME_BIN="$WORK/fake-bin" ANSWERS_FILE=x MACHINE_FILE=/m.yml \
-    run_playbook >/dev/null 2>&1
-assert_eq "run_playbook passes the repo, branch, pull dir and repo URL to ansible-pull" "1|1|1|1" \
-    "$(l="$(<"$WORK/pull.log")"
-       printf '%s|%s|%s|%s' \
+# shellcheck disable=SC2016
+printf '#!/bin/bash\necho "$*" >> "$CALLS"\nif [[ "$1" == log ]]; then echo "$LOG_PATH"; exit 0; fi\nif [[ "$1" == check ]]; then exit "${TENON_CHECK_RC:-0}"; fi\necho "tenon $*" >> "$PULL_LOG"\nexit "${TENON_RC:-0}"\n' > "$WORK/fake-bin/tenon"
+chmod +x "$WORK/fake-bin/ansible-pull" "$WORK/fake-bin/tenon"
+: > "$WORK/run.log"
+PULL_LOG="$WORK/pull.log" CALLS="$WORK/calls.log" RUNTIME_BIN="$WORK/fake-bin" TENON_BIN_DIR="$WORK/fake-bin" ANSWERS_FILE=x MACHINE_FILE=/m.yml LOG_PATH="$WORK/run.log" \
+    run_playbook >"$WORK/playbook.out" 2>&1
+assert_eq "run_playbook renders the command with the repo, branch, pull dir and repo URL" "1|1|1|1|1" \
+    "$(l="$(head -n 1 "$WORK/pull.log")"
+       printf '%s|%s|%s|%s|%s' \
         "$([[ "$l" == "-U $REPO_URL -C $REPO_BRANCH "* ]] && echo 1)" \
         "$([[ "$l" == *"-d $PULL_DIR "* ]] && echo 1)" \
         "$([[ "$l" == *"-e tenon_repo_url=$REPO_URL"* ]] && echo 1)" \
-        "$([[ "$l" == *" local.yml" ]] && echo 1)")"
+        "$([[ "$l" == *" --tags cli local.yml" ]] && echo 1)" \
+        "$([[ "$(wc -l < "$WORK/pull.log" | tr -d ' ')" == 2 ]] && echo 1)")"
+assert_eq "run_playbook then applies through the tenon command, not ansible-pull" "tenon apply" \
+    "$(tail -n 1 "$WORK/pull.log")"
+assert_eq "  --answers prints the run log path" "1" \
+    "$([[ "$(<"$WORK/playbook.out")" == *"Run log: $WORK/run.log"* ]] && echo 1)"
+# Runs run_playbook in a subshell; $1 = ANSWERS_FILE, stdin = the prompt answers.
+# Sets pb_rc, and pb_out (stdout+stderr) and pb_calls (every `tenon` call).
+pb_run() {
+    local answers="$1"
+    rm -f "$WORK/calls.log"; : > "$WORK/calls.log"
+    pb_rc=0
+    pb_out="$( PULL_LOG="$WORK/pull.log" CALLS="$WORK/calls.log" RUNTIME_BIN="$WORK/fake-bin" TENON_BIN_DIR="$WORK/fake-bin" \
+        ANSWERS_FILE="$answers" MACHINE_FILE=/m.yml LOG_PATH="$WORK/run.log" run_playbook 2>&1 )" || pb_rc=$?
+    pb_calls="$(<"$WORK/calls.log")"
+}
+printf 'TAILMARK\n' > "$WORK/run.log"
+
+# Another run holds the lock: apply says so and stops before reading the log.
+TENON_RC=75 pb_run x < /dev/null
+assert_eq "  apply exit 75: stops with 75" "75" "$pb_rc"
+assert_eq "  apply exit 75: says another run is in progress" "1" "$([[ "$pb_out" == *"Another tenon run is in progress"* ]] && echo 1)"
+assert_eq "  apply exit 75: nothing runs after the refusal" "apply" "$pb_calls"
+
+# Same for the dry-run: no apply prompt, no apply.
+TENON_CHECK_RC=75 pb_run "" <<< "y" 
+assert_eq "  check exit 75: stops with 75" "75" "$pb_rc"
+assert_eq "  check exit 75: says another run is in progress" "1" "$([[ "$pb_out" == *"Another tenon run is in progress"* ]] && echo 1)"
+assert_eq "  check exit 75: no apply after the refusal" "check" "$pb_calls"
+
+# Any other apply failure: its code and the log tail reach the caller.
+TENON_RC=1 pb_run x < /dev/null
+assert_eq "  apply exit 1: exits 1" "1" "$pb_rc"
+assert_eq "  apply exit 1: prints the log tail and the failure" "1|1" \
+    "$([[ "$pb_out" == *TAILMARK* ]] && echo -n 1)|$([[ "$pb_out" == *"tenon apply failed (exit 1)"* ]] && echo -n 1)"
+
+# A dry-run that merely warns does not stop the apply.
+TENON_CHECK_RC=1 pb_run "" <<< $'y\ny\n\n'
+assert_eq "  check exit 1: only warns, apply still runs and succeeds" "0|1|1" \
+    "$pb_rc|$([[ "$pb_out" == *"Dry-run completed with warnings"* ]] && echo -n 1)|$([[ "$pb_calls" == *apply* ]] && echo -n 1)"
 
 # ── 13. load_questions merges layers by descending priority, dedup by id ─────
 (
