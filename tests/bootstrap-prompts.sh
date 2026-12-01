@@ -1,10 +1,8 @@
 #!/bin/bash
-# Regression tests for bootstrap.sh's interactive prompt path, the one code path
-# that only runs on a fresh machine. Each assertion maps to a way selection can rot:
-#   - the capability loop and `ask_yn` both reading stdin (every prompt ate the
-#     next capability, so nothing was ever selected);
-#   - a trailing failed test making the loop return 1, which `set -e` turns into
-#     an exit before write_machine.
+# Regression tests for what bootstrap.sh still owns: the restore offer, the hand-offs
+# to the module and to the `tenon` command (layers stage, setup, apply), the
+# checkout detection and the fork override. The prompts themselves live in
+# `tenon setup` and are tested by tests/setup.py.
 
 # The assertions run in subshells; shellcheck cannot see their globals consumed
 # by the sourced functions. File-scoped, so it must stay above the first command.
@@ -44,455 +42,125 @@ assert_eq() {
     fi
 }
 
-# The merged JSON the prompts read, written as the merge module would: the three
-# lists as JSON arrays (default empty).
-stub_merged() {
-    printf '{"capabilities": %s, "questions": %s, "presets": %s, "presets_dropped": []}\n' \
-        "${2:-[]}" "${3:-[]}" "${4:-[]}" > "$1"
-}
+echo "==> bootstrap hand-offs"
+printf -- '---\nanswers:\n  editor: "zed"\n' > "$WORK/answers.yml"
 
-# `vscode` precedes `ext-pack` to exercise the in-run unlock; `zzz-last` is last
-# and not `vscode`, the shape that made the loop return 1.
-# $1 (optional): "true" when `vscode` is already present on the machine.
-make_caps() {
-    printf '[{"id": "alpha", "desc": "Alpha tool", "requires": "", "present": false},
-        {"id": "vscode", "desc": "Visual Studio Code", "requires": "", "present": %s},
-        {"id": "ext-pack", "desc": "Editor extension pack", "requires": "vscode", "present": false},
-        {"id": "zzz-last", "desc": "Last capability", "requires": "", "present": false},
-        {"id": "feat-gated", "desc": "Config-only tool", "requires": "vscode", "present": false}]' "${1:-false}"
-}
-
-# Drive gather_optional_tools with a scripted answer file and echo the result.
-#   $1 answers file, $2 prior-selection string, $3 "true"/"false" HAS_PRIOR_MACHINE
-# Prints: "<rc>|<space separated selections>"
-run_prompts() {
-    local answers="$1" prior="${2:- }" has_prior="${3:-false}"
-    (
-        PRIOR_SELECTED_IDS="$prior"
-        HAS_PRIOR_MACHINE="$has_prior"
-        INTERACTIVE=1
-        MERGED_FILE="$WORK/merged.json"
-        # The registry alone resolves `requires:`; an empty cache dir makes a
-        # reintroduced cache lookup fail here.
-        LAYER_CACHE="$WORK/empty-cache"
-        SELECTED_CAPABILITIES=()
-        # Answers come on stdin; the capabilities come from the merged file, never stdin.
-        gather_optional_tools < "$answers" >/dev/null 2>&1
-        printf '%s|%s\n' "$?" "${SELECTED_CAPABILITIES[*]+${SELECTED_CAPABILITIES[*]}}"
-    )
-}
-
-echo "==> bootstrap prompt loop"
-stub_merged "$WORK/merged.json" "$(make_caps)"
-TOTAL=5
-
-# ── 1. Answering yes must select EVERY capability ────────────────────────────
-printf 'y\ny\ny\ny\ny\ny\ny\n' > "$WORK/all-yes"
-result="$(run_prompts "$WORK/all-yes")"
-rc="${result%%|*}"; sel="${result#*|}"
-count=$(printf '%s' "$sel" | wc -w | tr -d ' ')
-assert_eq "answering yes selects every capability ($TOTAL)" "$TOTAL" "$count"
-assert_eq "  selections are the capability ids, in capability order" \
-    "alpha vscode ext-pack zzz-last feat-gated" "$sel"
-
-# ── 2. The function must return success ──────────────────────────────────────
-# A trailing failed test made the loop return 1, which `set -e` turns into an
-# exit before write_machine.
-assert_eq "returns 0 after selecting a non-vscode capability last" "0" "$rc"
-
-# ── 3. Answering no must select nothing (and still return success) ───────────
-printf 'n\nn\nn\nn\nn\nn\n' > "$WORK/all-no"
-result="$(run_prompts "$WORK/all-no")"
-assert_eq "answering no selects nothing" "0|" "$result"
-
-# ── 4. Bare Enter defaults to no on a first run ──────────────────────────────
-printf '\n\n\n\n\n\n' > "$WORK/all-enter"
-result="$(run_prompts "$WORK/all-enter")"
-assert_eq "Enter defaults to no when there is no prior machine file" "0|" "$result"
-
-# ── 5. Bare Enter keeps prior answers on a re-run ────────────────────────────
-result="$(run_prompts "$WORK/all-enter" " alpha zzz-last " true)"
-assert_eq "Enter keeps prior selections on re-run" "0|alpha zzz-last" "$result"
-
-# ── 6. `requires:` gating ────────────────────────────────────────────────────
-# Selecting `vscode` in-run must unlock the later entry that requires it.
-# Answers: alpha=n, vscode=y, ext-pack=y, zzz-last=n
-printf 'n\ny\ny\nn\n' > "$WORK/vscode-yes"
-result="$(run_prompts "$WORK/vscode-yes")"
-assert_eq "selecting a capability in-run unlocks entries requiring it" \
-    "0|vscode ext-pack" "$result"
-
-# Declining vscode, with nothing present to satisfy the requirement, must SKIP
-# the gated entry without consuming an answer for it. Answers: alpha=y,
-# vscode=n, zzz-last=y — only three, because ext-pack is never offered.
-printf 'y\nn\ny\n' > "$WORK/vscode-no"
-result="$(run_prompts "$WORK/vscode-no")"
-assert_eq "entries are skipped when their requirement is unmet" \
-    "0|alpha zzz-last" "$result"
-
-# A second gated entry after the last ungated one must stay gated too. The
-# trailing `y` is the trap: correct gating never offers feat-gated, so it goes unread.
-printf 'y\nn\ny\ny\n' > "$WORK/vscode-no-trap"
-result="$(run_prompts "$WORK/vscode-no-trap")"
-assert_eq "  a later gated capability stays gated" \
-    "0|alpha zzz-last" "$result"
-
-# An ALREADY-INSTALLED requirement satisfies the gate via the module's `present`
-# flag (the capability's own adopt_if_present, probed by the merge).
-# The vscode entry is present here.
-stub_merged "$WORK/merged.json" "$(make_caps true)"
-printf 'y\nn\ny\nn\n' > "$WORK/vscode-present"
-result="$(run_prompts "$WORK/vscode-present")"
-assert_eq "an already-present requirement satisfies the gate" \
-    "0|alpha ext-pack" "$result"
-
-# The same probe must report ABSENT when it is not present, or every gate
-# would silently open.
-stub_merged "$WORK/merged.json" "$(make_caps false)"
-printf 'y\nn\ny\n' > "$WORK/vscode-absent"
-result="$(run_prompts "$WORK/vscode-absent")"
-assert_eq "  and does not when it is absent" \
-    "0|alpha zzz-last" "$result"
-
-# ── 7. A dependent merged AFTER its requirement is offered ───────────────────
-# The merge module orders a capability after the one it requires (the order is
-# pinned in tests/layer-merge.sh); the single forward pass then offers it.
-echo "==> capability requires-ordering"
-stub_merged "$WORK/merged.json" '[
-    {"id": "alpha", "desc": "Alpha tool", "requires": "", "present": false},
-    {"id": "vscode", "desc": "Visual Studio Code", "requires": "", "present": false},
-    {"id": "ext-early", "desc": "Extension", "requires": "vscode", "present": false}]'
-printf 'y\ny\ny\n' > "$WORK/reorder-yes"
-result="$(run_prompts "$WORK/reorder-yes")"
-assert_eq "a dependent listed after its requirement is offered" \
-    "0|alpha vscode ext-early" "$result"
-
-# ── 8. An empty capability list is a no-op, not a crash ──────────────────────
-stub_merged "$WORK/merged.json"
-result="$(run_prompts "$WORK/all-yes")"
-assert_eq "empty capability list selects nothing and returns 0" "0|" "$result"
-
-# ── 9. write_machine must be reachable and emit parseable YAML ─────────────────
-# Selections must reach the machine file the playbook consumes.
-echo "==> bootstrap machine file"
-stub_merged "$WORK/merged.json" "$(make_caps)"
+# The layer prompts and setup are the module's and the command's; bootstrap only forwards --answers.
 (
-    PRIOR_SELECTED_IDS=" "
-    HAS_PRIOR_MACHINE=false
-    INTERACTIVE=1
-    MERGED_FILE="$WORK/merged.json"
-    MACHINE_FILE="$WORK/machine.yml"
-    gather_optional_tools < "$WORK/all-yes" >/dev/null 2>&1 \
-        && write_machine >/dev/null 2>&1
-) || fail "write_machine is reachable after the prompt loop" "the chain aborted"
+    run_module() { echo "run_module $*"; }
+    ANSWERS_FILE=""; choose_layers
+    ANSWERS_FILE="$WORK/answers.yml"; choose_layers
+) > "$WORK/layers.out"
+assert_eq "the layers stage runs the module's setup --stage layers, forwarding --answers" \
+    "run_module setup --stage layers|run_module setup --stage layers --answers $WORK/answers.yml" \
+    "$(paste -sd'|' "$WORK/layers.out")"
 
-if [[ -f "$WORK/machine.yml" ]]; then
-    pass "write_machine is reachable after the prompt loop"
-    got="$(yq -r '.selected_capabilities | join(" ")' "$WORK/machine.yml" 2>/dev/null)"
-    assert_eq "  machine file records every selection" "alpha vscode ext-pack zzz-last feat-gated" "$got"
-    # Identity is an ordinary answer now, so the machine file must NOT carry a
-    # top-level git_user_* key — that shape was the old special case.
-    assert_eq "  machine file has no top-level git identity keys" "false false" \
-        "$(yq -r '[has("git_user_name"), has("git_user_email")] | join(" ")' "$WORK/machine.yml" 2>/dev/null)"
-    mode="$(file_mode "$WORK/machine.yml")"
-    assert_eq "  machine file is created 0600" "600" "$mode"
-else
-    fail "write_machine is reachable after the prompt loop" "no machine file was written"
-fi
+# run_module itself: the module's flags come after its subcommand and carry the layer cache and platform.
+mkdir -p "$WORK/fake-bin"
+# shellcheck disable=SC2016 # the stub's $* and $MODULE_ARGS expand when it runs, not here
+printf '#!/bin/bash\necho "$*" > "$MODULE_ARGS"\n' > "$WORK/fake-bin/python"
+chmod +x "$WORK/fake-bin/python"
+( RUNTIME_PY="$WORK/fake-bin/python" MODULE_ARGS="$WORK/module.args" MACHINE_FILE=/m.yml LAYER_CACHE=/cache SCRIPT_DIR="$REPO_ROOT" \
+    run_module setup --stage layers ) >/dev/null 2>&1
+assert_eq "run_module passes the subcommand first, then manifest, cache, platform and schema version" "1|1|1|1" \
+    "$(a="$(<"$WORK/module.args")"
+       printf '%s|%s|%s|%s' \
+        "$([[ "$a" == "$REPO_ROOT/scripts/tenon_machine.py setup --manifest /m.yml --cache /cache "* ]] && echo 1)" \
+        "$([[ "$a" == *"--schema-version $SCHEMA_VERSION_MAX --platform $TENON_OS "* ]] && echo 1)" \
+        "$([[ "$a" == *" --stage layers" ]] && echo 1)" \
+        "$([[ "$a" == *"--layers-script $REPO_ROOT/scripts/tenon-layers"* ]] && echo 1)")"
 
-# ── 10. An empty selection set must still produce a valid machine file ──────────
-(
-    PRIOR_SELECTED_IDS=" "; HAS_PRIOR_MACHINE=false; INTERACTIVE=1
-    MERGED_FILE="$WORK/merged.json"
-    MACHINE_FILE="$WORK/machine-empty.yml"
-    gather_optional_tools < "$WORK/all-no" >/dev/null 2>&1 && write_machine >/dev/null 2>&1
-)
-assert_eq "empty selection still writes a valid selected_capabilities list" \
-    "0" "$(yq -r '.selected_capabilities | length' "$WORK/machine-empty.yml" 2>/dev/null)"
+# shellcheck disable=SC2016 # the stubs' $* and $PULL_LOG expand when they run, not here
+printf '#!/bin/bash\necho "ansible-pull $*" >> "$ORDER"\n' > "$WORK/fake-bin/ansible-pull"
+# shellcheck disable=SC2016
+printf '#!/bin/bash\necho "$*" >> "$CALLS"\nif [[ "$1" == log ]]; then echo "$LOG_PATH"; exit 0; fi\nif [[ "$1" == check ]]; then exit "${TENON_CHECK_RC:-0}"; fi\necho "tenon $*" >> "$ORDER"\nexit "${TENON_RC:-0}"\n' > "$WORK/fake-bin/tenon"
+chmod +x "$WORK/fake-bin/ansible-pull" "$WORK/fake-bin/tenon"
+: > "$WORK/run.log"
+export ORDER="$WORK/order.log" CALLS="$WORK/calls.log" LOG_PATH="$WORK/run.log"
 
-# ── 11. load_merged merges layers by descending priority, dedup by id ───────
-# Reuses the contract fixtures: `nvm` is defined in both layers and the
-# higher-priority definition must win, as in the engine.
-echo "==> bootstrap capability merge"
-# The merge for one platform ($1; $2 cache and $3 manifest default to the contract
-# fixtures), printed as the JSON the prompts read.
-load_for() {
+( RUNTIME_BIN="$WORK/fake-bin" MACHINE_FILE=/m.yml render_cli ) >"$WORK/render.out" 2>&1
+assert_eq "render_cli renders only the command, with the repo, branch, pull dir and repo URL" "1|1|1|1|1" \
+    "$(l="$(head -n 1 "$ORDER")"
+       printf '%s|%s|%s|%s|%s' \
+        "$([[ "$l" == "ansible-pull -U $REPO_URL -C $REPO_BRANCH "* ]] && echo 1)" \
+        "$([[ "$l" == *"-d $PULL_DIR "* ]] && echo 1)" \
+        "$([[ "$l" == *"-e tenon_repo_url=$REPO_URL"* ]] && echo 1)" \
+        "$([[ "$l" == *" --tags cli local.yml" ]] && echo 1)" \
+        "$([[ "$(wc -l < "$ORDER" | tr -d ' ')" == 1 ]] && echo 1)")"
+
+# Runs a function in a subshell against the stub `tenon`; sets hs_rc, hs_out, hs_calls.
+hand_off() {
+    local fn="$1" answers="$2"
+    : > "$CALLS"; : > "$ORDER"
+    hs_rc=0
+    hs_out="$( TENON_BIN_DIR="$WORK/fake-bin" RUNTIME_BIN="$WORK/fake-bin" ANSWERS_FILE="$answers" MACHINE_FILE=/m.yml "$fn" 2>&1 )" || hs_rc=$?
+    hs_calls="$(paste -sd'|' "$CALLS")"
+}
+hand_off run_setup ""
+assert_eq "run_setup runs plain \`tenon setup\` when asking" "0|setup" "$hs_rc|$hs_calls"
+hand_off run_setup "$WORK/answers.yml"
+assert_eq "  and forwards --answers" "0|setup --answers $WORK/answers.yml" "$hs_rc|$hs_calls"
+TENON_RC=75 hand_off run_setup ""
+assert_eq "  a busy lock (75) stops with 75 and says so" "75|1" \
+    "$hs_rc|$([[ "$hs_out" == *"Another tenon run is in progress"* ]] && echo 1)"
+TENON_RC=64 hand_off run_setup ""
+assert_eq "  any other failure stops with its code" "64|1" \
+    "$hs_rc|$([[ "$hs_out" == *"tenon setup failed (exit 64)"* ]] && echo 1)"
+
+# The whole sequence: layers, clone, render, setup, backup offer, apply.
+main_order() {
+    : > "$ORDER"; : > "$CALLS"
     (
-        TENON_OS="$1"
-        LAYER_CACHE="${2:-$REPO_ROOT/tests/fixtures/layers_cache}"
-        MACHINE_FILE="${3:-$REPO_ROOT/tests/fixtures/machine.yml}"
-        load_merged >/dev/null 2>&1 && cat "$MERGED_FILE"
-        cleanup_merge_files
+        reattach_stdin() { INTERACTIVE=0; }
+        install_xcode_clt() { :; }; install_homebrew() { :; }; ensure_prereqs() { :; }
+        install_runtime() { :; }; install_galaxy_collections() { :; }; ensure_gh_auth() { :; }
+        offer_restore() { echo "offer_restore" >> "$ORDER"; }
+        choose_layers() { echo "choose_layers" >> "$ORDER"; }
+        clone_layers() { echo "clone_layers" >> "$ORDER"; }
+        offer_backup() { echo "offer_backup" >> "$ORDER"; }
+        TENON_BIN_DIR="$WORK/fake-bin" RUNTIME_BIN="$WORK/fake-bin" MACHINE_FILE=/m.yml
+        main "$@" >/dev/null 2>&1
     )
+    paste -sd'|' "$ORDER" | sed 's/ansible-pull [^|]*/render_cli/'
 }
-# One yq expression over that JSON.
-merged_query() {
-    load_for "$1" "${3:-}" "${4:-}" | yq -p json -r "$2"
-}
-merged_ids="$(merged_query Darwin '[.capabilities[].id] | join(" ")')"
-assert_eq "layers merge highest-priority-first, deduped by id (pacman-only hidden on Darwin)" \
-    "nvm vscode dbt vscode-peacock ripgrep opencode zed adopted" "$merged_ids"
-assert_eq "  the higher-priority layer's definition wins" \
-    "Node Version Manager (override wins)" "$(merged_query Darwin '.capabilities[] | select(.id == "nvm") | .desc')"
+assert_eq "main hands off in order: restore, layers, clone, render, setup --answers, backup offer, apply" \
+    "offer_restore|choose_layers|clone_layers|render_cli|tenon setup --answers $WORK/answers.yml|offer_backup|tenon apply" \
+    "$(main_order --answers "$WORK/answers.yml")"
 
-# ── 11b. The menu hides what this platform cannot install ───────────────────
-# Names come from the platform profile; config-only capabilities always stay.
-echo "==> bootstrap platform filtering"
-offered_on() {
-    merged_query "$1" '[.capabilities[].id] | join(" ")' "${2:-}" "${3:-}"
-}
-assert_eq "Linux keeps config-only, pacman and flatpak items; hides brew/cask-only" \
-    "dbt vscode-peacock ripgrep pacman-only" "$(offered_on Linux)"
-assert_eq "Darwin hides pacman-only" \
-    "nvm vscode dbt vscode-peacock ripgrep opencode zed adopted" "$(offered_on Darwin)"
-
-# A temp layer: an option implying a cask-only capability, as a default, plus a preset.
-FILTER_CACHE="$WORK/filter-cache"
-mkdir -p "$FILTER_CACHE/lay"
-cat > "$FILTER_CACHE/lay/capabilities.yml" <<'YML'
-capabilities:
-  - {id: caskapp, desc: "Cask app", packages: {cask: x}}
-  - {id: cfg, desc: "Config only", config: [{src: a, dest: /tmp/a}]}
-  - {id: paru-app, desc: "AUR app", packages: {aur: y}}
-  - {id: cask, desc: "Prefix of caskapp", packages: {aur: z}}
-YML
-cat > "$FILTER_CACHE/lay/questions.yml" <<'YML'
-questions:
-  - id: prefix
-    type: select
-    desc: Prefix
-    default: a
-    options:
-      - {value: a, implies: [caskapp]}
-      - {value: b, implies: [paru-app]}
-  - id: editor
-    type: select
-    desc: Editor
-    default: gui
-    options:
-      - {value: gui, implies: [caskapp]}
-      - {value: zed}
-      - {value: none}
-  - id: other
-    type: select
-    desc: Other
-    default: zed
-    options:
-      - {value: gui, implies: [caskapp]}
-      - {value: zed}
-YML
-cat > "$FILTER_CACHE/lay/presets.yml" <<'YML'
-presets:
-  - {id: p, desc: P, capabilities: [caskapp, cfg, paru-app]}
-YML
-printf -- 'layers:\n  - {name: lay, repo: r, priority: 10}\n' > "$WORK/filter-machine.yml"
-assert_eq "Linux offers the config-only and AUR capabilities of a layer" \
-    "cfg paru-app cask" "$(offered_on Linux "$FILTER_CACHE" "$WORK/filter-machine.yml")"
-assert_eq "Darwin offers the cask one and the config-only one" \
-    "caskapp cfg" "$(offered_on Darwin "$FILTER_CACHE" "$WORK/filter-machine.yml")"
-
-# `platforms:` overrides derivation, a platform-scoped config entry narrows a
-# config-only capability, and a requirement's platforms narrow its dependents.
-CLOSURE_CACHE="$WORK/closure-cache"
-mkdir -p "$CLOSURE_CACHE/lay"
-cat > "$CLOSURE_CACHE/lay/capabilities.yml" <<'YML'
-capabilities:
-  - {id: cask-app, desc: "Cask", packages: {cask: x}}
-  - {id: child, desc: "Child", packages: {uv: y}, requires: cask-app}
-  - {id: explicit, desc: "Explicit", platforms: [Linux], packages: {brew: z}}
-  - {id: darwin-cfg, desc: "Darwin config", config: [{src: a, dest: /tmp/a, platform: Darwin}]}
-YML
-assert_eq "Darwin: a dependent follows its requirement; explicit platforms: Linux is hidden" \
-    "cask-app child darwin-cfg" "$(offered_on Darwin "$CLOSURE_CACHE" "$WORK/filter-machine.yml")"
-assert_eq "Linux: only the explicit one; the dependent follows its requirement out" \
-    "explicit" "$(offered_on Linux "$CLOSURE_CACHE" "$WORK/filter-machine.yml")"
-# Hidden `cask` is a prefix of the offered `caskapp`: matching is by whole id.
-assert_eq "an option implying caskapp survives hiding its prefix id cask (Darwin)" "a" \
-    "$(merged_query Darwin '.questions[] | select(.id == "prefix") | .options | join(",")' "$FILTER_CACHE" "$WORK/filter-machine.yml")"
-filter_json="$(load_for Linux "$FILTER_CACHE" "$WORK/filter-machine.yml")"
-filter_get() { printf '%s' "$filter_json" | yq -p json -r "$1"; }
-assert_eq "Linux hides an option implying a cask-only capability" \
-    "zed,none" "$(filter_get '.questions[] | select(.id == "editor") | .options | join(",")')"
-assert_eq "  and a hidden default falls back to the first remaining option" \
-    "zed" "$(filter_get '.questions[] | select(.id == "editor") | .default')"
-assert_eq "  a visible default is kept" "zed" "$(filter_get '.questions[] | select(.id == "other") | .default')"
-assert_eq "presets drop capabilities the platform cannot offer" "cfg,paru-app" \
-    "$(filter_get '.presets[] | select(.id == "p") | .capabilities | join(",")')"
-
-# ── 12. Questions: the single-select prompt path ────────────────────────────
-# ask_select prints its result on stdout, so prompt text leaking there would
-# corrupt the answer.
-echo "==> bootstrap question prompts"
-
-MAKE_QUESTIONS='[
-    {"id": "editor", "type": "select", "desc": "Default editor", "default": "vscode", "options": ["vscode", "zed", "none"], "validate": ""},
-    {"id": "scratch", "type": "text", "desc": "Scratch dir", "default": "/tmp/scratch", "options": [], "validate": ""}]'
-
-# A validated text question, with a regex whose backslash must survive the JSON.
-MAKE_VALIDATED_QUESTION='[
-    {"id": "email", "type": "text", "desc": "Git email", "default": "default@example.com", "options": [], "validate": "^[^ @]+@[^ @]+\\.[^ @]+$"}]'
-stub_merged "$WORK/questions.json" "[]" "$MAKE_QUESTIONS"
-
-# Drive gather_answers with a scripted answer file. Prints "<rc>|id=value;..."
-run_questions() {
+# The first apply goes through the rendered `tenon` command. $1 = ANSWERS_FILE, stdin = the prompt answers.
+# Sets pb_rc, and pb_out (stdout+stderr) and pb_calls (every `tenon` call).
+pb_run() {
     local answers="$1"
-    (
-        INTERACTIVE=1
-        MERGED_FILE="$WORK/questions.json"
-        MACHINE_FILE="$WORK/no-such-machine.yml"
-        ANSWER_IDS=(); ANSWER_VALUES=()
-        gather_answers < "$answers" >/dev/null 2>&1
-        local rc=$? out="" i
-        for i in $(seq 0 $((${#ANSWER_IDS[@]} - 1))); do
-            out="${out}${ANSWER_IDS[$i]}=${ANSWER_VALUES[$i]};"
-        done
-        printf '%s|%s\n' "$rc" "$out"
-    )
+    rm -f "$WORK/calls.log"; : > "$WORK/calls.log"
+    pb_rc=0
+    pb_out="$( RUNTIME_BIN="$WORK/fake-bin" TENON_BIN_DIR="$WORK/fake-bin" \
+        ANSWERS_FILE="$answers" MACHINE_FILE=/m.yml run_playbook 2>&1 )" || pb_rc=$?
+    pb_calls="$(<"$WORK/calls.log")"
 }
+printf 'TAILMARK\n' > "$WORK/run.log"
 
-# Choosing by number, then a typed text answer.
-printf '2\n/tmp/mine\n' > "$WORK/q-number"
-assert_eq "select by number returns the option VALUE, not the number" \
-    "0|editor=zed;scratch=/tmp/mine;" "$(run_questions "$WORK/q-number")"
+# Another run holds the lock: apply says so and stops before reading the log.
+TENON_RC=75 pb_run x < /dev/null
+assert_eq "apply exit 75: stops with 75" "75" "$pb_rc"
+assert_eq "  apply exit 75: says another run is in progress" "1" "$([[ "$pb_out" == *"Another tenon run is in progress"* ]] && echo 1)"
+assert_eq "  apply exit 75: nothing runs after the refusal" "apply" "$pb_calls"
 
-# Choosing by typing the value itself.
-printf 'none\n\n' > "$WORK/q-value"
-assert_eq "select accepts the option value typed literally" \
-    "0|editor=none;scratch=/tmp/scratch;" "$(run_questions "$WORK/q-value")"
+# Same for the dry-run: no apply prompt, no apply.
+TENON_CHECK_RC=75 pb_run "" <<< "y"
+assert_eq "  check exit 75: stops with 75" "75" "$pb_rc"
+assert_eq "  check exit 75: says another run is in progress" "1" "$([[ "$pb_out" == *"Another tenon run is in progress"* ]] && echo 1)"
+assert_eq "  check exit 75: no apply after the refusal" "check" "$pb_calls"
 
-# Bare Enter must take the declared default, not an empty answer. An empty
-# answer would fail the engine's select validation on the very next run.
-printf '\n\n' > "$WORK/q-enter"
-assert_eq "Enter takes the declared default for both types" \
-    "0|editor=vscode;scratch=/tmp/scratch;" "$(run_questions "$WORK/q-enter")"
+# Any other apply failure: its code and the log tail reach the caller.
+TENON_RC=1 pb_run x < /dev/null
+assert_eq "  apply exit 1: exits 1" "1" "$pb_rc"
+assert_eq "  apply exit 1: prints the log tail and the failure" "1|1" \
+    "$([[ "$pb_out" == *TAILMARK* ]] && echo -n 1)|$([[ "$pb_out" == *"tenon apply failed (exit 1)"* ]] && echo -n 1)"
 
-# An out-of-range choice must re-prompt rather than be accepted or crash.
-printf '99\nzed\n/tmp/x\n' > "$WORK/q-bad"
-assert_eq "an invalid choice re-prompts instead of being accepted" \
-    "0|editor=zed;scratch=/tmp/x;" "$(run_questions "$WORK/q-bad")"
-
-# ── validate: a text answer must match the pattern its layer declares ───────
-# Without this, a mistyped git address is written straight into the managed
-# gitconfig and every commit carries it. The engine re-checks on apply, because
-# the machine file is editable by hand.
-stub_merged "$WORK/questions-validated.json" "[]" "$MAKE_VALIDATED_QUESTION"
-run_validated() {
-    (
-        INTERACTIVE=1
-        MERGED_FILE="$WORK/questions-validated.json"
-        MACHINE_FILE="$WORK/no-such-machine.yml"
-        ANSWER_IDS=(); ANSWER_VALUES=()
-        gather_answers < "$1" >/dev/null 2>&1
-        printf '%s' "${ANSWER_VALUES[0]}"
-    )
-}
-
-printf 'me@example.com\n' > "$WORK/v-good"
-assert_eq "a valid answer is accepted" "me@example.com" "$(run_validated "$WORK/v-good")"
-
-# The first answer violates the pattern and must be re-prompted, not stored.
-printf 'not-an-email\nsecond@example.com\n' > "$WORK/v-bad"
-assert_eq "  an answer failing validate re-prompts instead of being accepted" \
-    "second@example.com" "$(run_validated "$WORK/v-bad")"
-
-# Enter takes the default, which must itself satisfy the pattern.
-printf '\n' > "$WORK/v-enter"
-assert_eq "  Enter still takes the declared default" "default@example.com" \
-    "$(run_validated "$WORK/v-enter")"
-
-# A templated default must survive its own question's validate pattern. The
-# `repositories-dir` question defaults to `{{ home_dir }}/Projects` so it
-# resolves per-machine; that literal contains spaces inside the braces, so
-# `^[^ ]+$` rejected it and the first real fresh-machine bootstrap had to be
-# answered by hand. bootstrap does not render Jinja, so it must not validate it.
-printf '\n' > "$WORK/tmpl-default"
-result="$(ask_text "Where repos go" '{{ home_dir }}/Projects' '^[^ ]+$' < "$WORK/tmpl-default" 2>/dev/null)"
-assert_eq "  a templated default is accepted, not rejected by its own validate" \
-    "{{ home_dir }}/Projects" "$result"
-
-# The pattern must still bite on a real, non-templated answer.
-printf 'has space\nok-value\n' > "$WORK/tmpl-real"
-result="$(ask_text "Where repos go" '/tmp/x' '^[^ ]+$' < "$WORK/tmpl-real" 2>/dev/null)"
-assert_eq "  a non-templated answer is still validated" "ok-value" "$result"
-
-# Answers must survive write_machine and come BACK as the defaults on a re-run.
-# A one-way write would silently reset every decision on the next bootstrap.
-(
-    MACHINE_FILE="$WORK/machine-answers.yml"
-    SELECTED_CAPABILITIES=(alpha)
-    ANSWER_IDS=(editor scratch); ANSWER_VALUES=(zed "/tmp/mine")
-    write_machine >/dev/null 2>&1
-)
-assert_eq "machine file records the answers" "zed" \
-    "$(yq -r '.answers.editor' "$WORK/machine-answers.yml" 2>/dev/null)"
-assert_eq "  answers survive a yq round-trip as valid YAML" "/tmp/mine" \
-    "$(yq -r '.answers.scratch' "$WORK/machine-answers.yml" 2>/dev/null)"
-assert_eq "  a stored answer is read back as the next run's default" "zed" \
-    "$(MACHINE_FILE="$WORK/machine-answers.yml" HAS_PRIOR_MACHINE=true prior_answer editor)"
-
-# A first run's machine.yml holds layers only (Phase 1 wrote it), so it must not
-# count as a prior machine; one carrying answers or selections must, however few.
-printf -- '---\nlayers:\n  - name: "a"\n    repo: "r"\n    priority: 10\nanswers: {}\nselected_capabilities: []\n' \
-    > "$WORK/prior-layers-only.yml"
-printf -- '---\nlayers: []\nanswers:\n  editor: "zed"\nselected_capabilities: []\n' \
-    > "$WORK/prior-answers.yml"
-printf -- '---\nlayers: []\nselected_capabilities:\n  - alpha\n' \
-    > "$WORK/prior-selections.yml"
-printf -- '---\nlayers: []\nanswers:\nselected_capabilities:\n' \
-    > "$WORK/prior-null-keys.yml"
-prior_flag() {
-    (
-        HAS_PRIOR_MACHINE=false
-        PRIOR_SELECTED_IDS=" "
-        MACHINE_FILE="$1"
-        load_prior_machine
-        printf '%s' "$HAS_PRIOR_MACHINE"
-    )
-}
-assert_eq "a layers-only machine file is not a prior machine" "false" \
-    "$(prior_flag "$WORK/prior-layers-only.yml")"
-assert_eq "  null answers and selections are not a prior machine" "false" \
-    "$(prior_flag "$WORK/prior-null-keys.yml")"
-assert_eq "  a missing machine file is not a prior machine" "false" \
-    "$(prior_flag "$WORK/no-such-machine.yml")"
-assert_eq "  a file with answers is a prior machine" "true" \
-    "$(prior_flag "$WORK/prior-answers.yml")"
-assert_eq "  a file with only selections is a prior machine" "true" \
-    "$(prior_flag "$WORK/prior-selections.yml")"
-
-# ── manage_layers: with and without layers; machine_write creates the directory ─
-echo "==> bootstrap layer manifest"
-run_layers() {
-    (
-        INTERACTIVE=1
-        ANSWERS_FILE=""
-        MACHINE_FILE="$2"
-        manage_layers < "$1" >/dev/null 2>&1
-    )
-}
-printf 'n\n' > "$WORK/layers-none"
-run_layers "$WORK/layers-none" "$WORK/new-config/machine.yml"
-assert_eq "declining every layer still writes a manifest with none" "0|0" \
-    "$(yq -r '(.layers // [] | length | tostring) + "|" + (.selected_capabilities | length | tostring)' \
-        "$WORK/new-config/machine.yml" 2>/dev/null)"
-printf 'y\npub\ngit@github.com:o/r.git\n\nn\n' > "$WORK/layers-one"
-run_layers "$WORK/layers-one" "$WORK/new-config/machine-one.yml"
-assert_eq "  one layer is written with the default priority" "pub|10" \
-    "$(yq -r '.layers[0].name + "|" + (.layers[0].priority | tostring)' "$WORK/new-config/machine-one.yml" 2>/dev/null)"
-printf -- '---\nlayers:\n  - name: "a"\n    repo: "r"\n    priority: 10\nanswers:\n  editor: "zed"\nselected_capabilities: []\n' \
-    > "$WORK/new-config/machine-reconf.yml"
-printf 'y\nn\n' > "$WORK/layers-reconf"
-run_layers "$WORK/layers-reconf" "$WORK/new-config/machine-reconf.yml"
-assert_eq "  reconfiguring layers keeps the answers on disk" "zed" \
-    "$(yq -r '.answers.editor' "$WORK/new-config/machine-reconf.yml" 2>/dev/null)"
-
-# A `ref:` pin survives a rewrite; dropping it silently moved a pinned layer
-# back to its default branch on the next sync.
-printf -- 'layers:\n  - {name: a, repo: r, priority: 10, ref: some-branch}\n  - {name: b, repo: s, priority: 20}\n' \
-    > "$WORK/new-config/machine-ref.yml"
-( MACHINE_FILE="$WORK/new-config/machine-ref.yml"; machine_write ) >/dev/null 2>&1
-assert_eq "  a layer's ref: pin survives a rewrite, and no ref is invented" "some-branch|false" \
-    "$(yq -r '.layers[0].ref + "|" + (.layers[1] | has("ref") | tostring)' "$WORK/new-config/machine-ref.yml" 2>/dev/null)"
+# A dry-run that merely warns does not stop the apply.
+TENON_CHECK_RC=1 pb_run "" <<< $'y\ny\n\n'
+assert_eq "  check exit 1: only warns, apply still runs and succeeds" "0|1|1" \
+    "$pb_rc|$([[ "$pb_out" == *"Dry-run completed with warnings"* ]] && echo -n 1)|$([[ "$pb_calls" == *apply* ]] && echo -n 1)"
 
 # main must refuse before installing anything when there is neither a terminal
 # nor an --answers file. Every first Phase 0 step (macOS: Xcode CLT; Linux:
@@ -509,206 +177,11 @@ no_tty_main() {
 out="$(no_tty_main)"; rc=$?
 assert_eq "no terminal and no --answers exits 1 with the hint, before phase 0" "1|1" \
     "$rc|$([[ "$out" == *"No terminal available for prompts."* && "$out" != *"reached phase 0"* ]] && echo 1 || echo "$out")"
-out="$(no_tty_main --answers "$WORK/prior-answers.yml")"; rc=$?
+out="$(no_tty_main --answers "$WORK/answers.yml")"; rc=$?
 assert_eq "  --answers needs no terminal" "0|reached phase 0" \
     "$rc|$([[ "$out" == *"reached phase 0"* ]] && echo "reached phase 0" || echo "$out")"
 
-# With prior answers present, bare Enter must keep them rather than revert to
-# the layer's declared default.
-printf '\n\n' > "$WORK/q-enter2"
-result="$(
-    INTERACTIVE=1
-    MERGED_FILE="$WORK/questions.json"
-    MACHINE_FILE="$WORK/machine-answers.yml"
-    HAS_PRIOR_MACHINE=true
-    ANSWER_IDS=(); ANSWER_VALUES=()
-    gather_answers < "$WORK/q-enter2" >/dev/null 2>&1
-    printf '%s=%s' "${ANSWER_IDS[0]}" "${ANSWER_VALUES[0]}"
-)"
-assert_eq "Enter keeps the prior answer instead of the declared default" \
-    "editor=zed" "$result"
-
-# bool questions: the declared default is what Enter keeps, in both directions.
-bool_answer() {
-    (
-        INTERACTIVE=1
-        MERGED_FILE="$WORK/q-bool.json"
-        MACHINE_FILE="$WORK/no-such-machine.yml"
-        ANSWER_IDS=(); ANSWER_VALUES=()
-        gather_answers <<< "$1" >/dev/null 2>&1
-        printf '%s' "${ANSWER_VALUES[0]}"
-    )
-}
-for bool_default in true false; do
-    stub_merged "$WORK/q-bool.json" "[]" \
-        "[{\"id\": \"flag\", \"type\": \"bool\", \"desc\": \"A flag\", \"default\": \"$bool_default\", \"options\": [], \"validate\": \"\"}]"
-    assert_eq "bool default ${bool_default}: Enter keeps it" "$bool_default" "$(bool_answer '')"
-    assert_eq "  y answers true" "true" "$(bool_answer y)"
-    assert_eq "  n answers false" "false" "$(bool_answer n)"
-done
-
-# The first apply goes through the rendered `tenon` command; ansible-pull only renders it.
-mkdir -p "$WORK/fake-bin"
-# shellcheck disable=SC2016 # the stubs' $* and $PULL_LOG expand when they run, not here
-printf '#!/bin/bash\necho "$*" >> "$PULL_LOG"\n' > "$WORK/fake-bin/ansible-pull"
-# shellcheck disable=SC2016
-printf '#!/bin/bash\necho "$*" >> "$CALLS"\nif [[ "$1" == log ]]; then echo "$LOG_PATH"; exit 0; fi\nif [[ "$1" == check ]]; then exit "${TENON_CHECK_RC:-0}"; fi\necho "tenon $*" >> "$PULL_LOG"\nexit "${TENON_RC:-0}"\n' > "$WORK/fake-bin/tenon"
-chmod +x "$WORK/fake-bin/ansible-pull" "$WORK/fake-bin/tenon"
-: > "$WORK/run.log"
-PULL_LOG="$WORK/pull.log" CALLS="$WORK/calls.log" RUNTIME_BIN="$WORK/fake-bin" TENON_BIN_DIR="$WORK/fake-bin" ANSWERS_FILE=x MACHINE_FILE=/m.yml LOG_PATH="$WORK/run.log" \
-    run_playbook >"$WORK/playbook.out" 2>&1
-assert_eq "run_playbook renders the command with the repo, branch, pull dir and repo URL" "1|1|1|1|1" \
-    "$(l="$(head -n 1 "$WORK/pull.log")"
-       printf '%s|%s|%s|%s|%s' \
-        "$([[ "$l" == "-U $REPO_URL -C $REPO_BRANCH "* ]] && echo 1)" \
-        "$([[ "$l" == *"-d $PULL_DIR "* ]] && echo 1)" \
-        "$([[ "$l" == *"-e tenon_repo_url=$REPO_URL"* ]] && echo 1)" \
-        "$([[ "$l" == *" --tags cli local.yml" ]] && echo 1)" \
-        "$([[ "$(wc -l < "$WORK/pull.log" | tr -d ' ')" == 2 ]] && echo 1)")"
-assert_eq "run_playbook then applies through the tenon command, not ansible-pull" "tenon apply" \
-    "$(tail -n 1 "$WORK/pull.log")"
-# Runs run_playbook in a subshell; $1 = ANSWERS_FILE, stdin = the prompt answers.
-# Sets pb_rc, and pb_out (stdout+stderr) and pb_calls (every `tenon` call).
-pb_run() {
-    local answers="$1"
-    rm -f "$WORK/calls.log"; : > "$WORK/calls.log"
-    pb_rc=0
-    pb_out="$( PULL_LOG="$WORK/pull.log" CALLS="$WORK/calls.log" RUNTIME_BIN="$WORK/fake-bin" TENON_BIN_DIR="$WORK/fake-bin" \
-        ANSWERS_FILE="$answers" MACHINE_FILE=/m.yml LOG_PATH="$WORK/run.log" run_playbook 2>&1 )" || pb_rc=$?
-    pb_calls="$(<"$WORK/calls.log")"
-}
-printf 'TAILMARK\n' > "$WORK/run.log"
-
-# Another run holds the lock: apply says so and stops before reading the log.
-TENON_RC=75 pb_run x < /dev/null
-assert_eq "  apply exit 75: stops with 75" "75" "$pb_rc"
-assert_eq "  apply exit 75: says another run is in progress" "1" "$([[ "$pb_out" == *"Another tenon run is in progress"* ]] && echo 1)"
-assert_eq "  apply exit 75: nothing runs after the refusal" "apply" "$pb_calls"
-
-# Same for the dry-run: no apply prompt, no apply.
-TENON_CHECK_RC=75 pb_run "" <<< "y" 
-assert_eq "  check exit 75: stops with 75" "75" "$pb_rc"
-assert_eq "  check exit 75: says another run is in progress" "1" "$([[ "$pb_out" == *"Another tenon run is in progress"* ]] && echo 1)"
-assert_eq "  check exit 75: no apply after the refusal" "check" "$pb_calls"
-
-# Any other apply failure: its code and the log tail reach the caller.
-TENON_RC=1 pb_run x < /dev/null
-assert_eq "  apply exit 1: exits 1" "1" "$pb_rc"
-assert_eq "  apply exit 1: prints the log tail and the failure" "1|1" \
-    "$([[ "$pb_out" == *TAILMARK* ]] && echo -n 1)|$([[ "$pb_out" == *"tenon apply failed (exit 1)"* ]] && echo -n 1)"
-
-# A dry-run that merely warns does not stop the apply.
-TENON_CHECK_RC=1 pb_run "" <<< $'y\ny\n\n'
-assert_eq "  check exit 1: only warns, apply still runs and succeeds" "0|1|1" \
-    "$pb_rc|$([[ "$pb_out" == *"Dry-run completed with warnings"* ]] && echo -n 1)|$([[ "$pb_calls" == *apply* ]] && echo -n 1)"
-
-# ── 13. load_merged merges questions by descending priority, dedup by id ─────
-fixture_json="$(load_for Darwin)"
-assert_eq "questions merge deduped by id" \
-    "editor unanswered repositories-dir drift-agents git-email" \
-    "$(printf '%s' "$fixture_json" | yq -p json -r '[.questions[].id] | join(" ")')"
-assert_eq "  the higher-priority layer's question wins" \
-    "Default editor (override)" \
-    "$(printf '%s' "$fixture_json" | yq -p json -r '.questions[] | select(.id == "editor") | .desc')"
-
-# ── 14. Presets ──────────────────────────────────────────────────────────────
-# A preset is a pure prefill. The risks are that it loads nothing (a merge that
-# silently yields no presets looks identical to "no presets declared"), or that
-# declining the review still blocks on a prompt.
-echo "==> bootstrap presets"
-assert_eq "presets load from layers" "everything nothing" \
-    "$(printf '%s' "$fixture_json" | yq -p json -r '[.presets[].id] | join(" ")')"
-assert_eq "  capabilities survive as a list" "alpha,zzz-last" \
-    "$(printf '%s' "$fixture_json" | yq -p json -r '.presets[] | select(.id == "everything") | .capabilities | join(",")')"
-printf '%s\n' "$fixture_json" > "$WORK/fixture-merged.json"
-assert_eq "  preset_answer extracts one answer" "picked" \
-    "$(MERGED_FILE="$WORK/fixture-merged.json" PRESET_ID=everything preset_answer editor)"
-assert_eq "  preset_answer is empty for an unset question" "" \
-    "$(MERGED_FILE="$WORK/fixture-merged.json" PRESET_ID=nothing preset_answer unanswered)"
-
-# Declining the review must consume NO stdin at all. Feeding it /dev/null means
-# any stray `read` turns into an empty answer or a hang, both of which fail here.
-stub_merged "$WORK/preset-merged.json" "$(make_caps)" "$MAKE_QUESTIONS" \
-    "$(printf '%s' "$fixture_json" | yq -p json -o json -I0 '.presets')"
-result="$(
-    MERGED_FILE="$WORK/preset-merged.json"
-    MACHINE_FILE="$WORK/no-such-machine.yml"
-    PRESET_ID=everything
-    REVIEW_ANSWERS=false
-    ANSWER_IDS=(); ANSWER_VALUES=()
-    gather_answers < /dev/null >/dev/null 2>&1
-    printf '%s=%s' "${ANSWER_IDS[0]}" "${ANSWER_VALUES[0]}"
-)"
-assert_eq "declining review takes preset answers without prompting" \
-    "editor=picked" "$result"
-
-# The preset, not the machine's prior selections, defines the default set.
-result="$(
-    MERGED_FILE="$WORK/preset-merged.json"
-    PRIOR_SELECTED_IDS=" ext-pack "
-    HAS_PRIOR_MACHINE=true
-    PRESET_ID=everything
-    PRESET_CAPS=" alpha zzz-last "
-    REVIEW_ANSWERS=false
-    SELECTED_CAPABILITIES=()
-    gather_optional_tools < /dev/null >/dev/null 2>&1
-    printf '%s' "${SELECTED_CAPABILITIES[*]+${SELECTED_CAPABILITIES[*]}}"
-)"
-assert_eq "preset capabilities replace prior selections" "alpha zzz-last" "$result"
-
-# ── 15. --answers: the zero-touch rebuild path ───────────────────────────────
-echo "==> bootstrap answers file"
-cat > "$WORK/answers.yml" <<'ANSWERS'
----
-answers:
-  git-name: File User
-  git-email: file@example.com
-  editor: zed
-  drift-agents: false
-selected_capabilities:
-  - alpha
-  - ripgrep
-ANSWERS
-result="$(
-    load_answers_file "$WORK/answers.yml" >/dev/null 2>&1
-    printf '%s|%s' "${ANSWER_IDS[*]}" "${SELECTED_CAPABILITIES[*]}"
-)"
-assert_eq "an answers file supplies answers (identity included) and selections" \
-    "git-name git-email editor drift-agents|alpha ripgrep" "$result"
-
-# Identity travels as an ordinary answer, so it needs no special handling on
-# either side of the round trip.
-result="$(
-    load_answers_file "$WORK/answers.yml" >/dev/null 2>&1
-    printf '%s|%s' "${ANSWER_VALUES[0]}" "${ANSWER_VALUES[1]}"
-)"
-assert_eq "  the identity answers survive as ordinary answers" \
-    "File User|file@example.com" "$result"
-
-# A YAML bool must survive as the string the engine's `| bool` filter reads,
-# not as an empty value.
-result="$(
-    load_answers_file "$WORK/answers.yml" >/dev/null 2>&1
-    printf '%s' "${ANSWER_VALUES[3]}"
-)"
-assert_eq "  a YAML bool answer is preserved as a string" "false" "$result"
-
-# The file bootstrap WRITES must be usable as the file it READS — that
-# round-trip is the whole point of "rebuild this machine in one command".
-(
-    MACHINE_FILE="$WORK/machine-roundtrip.yml"
-    SELECTED_CAPABILITIES=(alpha zzz-last)
-    ANSWER_IDS=(git-email editor); ANSWER_VALUES=(rt@example.com zed)
-    write_machine >/dev/null 2>&1
-)
-result="$(
-    load_answers_file "$WORK/machine-roundtrip.yml" >/dev/null 2>&1
-    printf '%s|%s|%s' "${ANSWER_VALUES[0]}" "${ANSWER_VALUES[1]}" "${SELECTED_CAPABILITIES[*]}"
-)"
-assert_eq "a written machine file is a valid --answers file" \
-    "rt@example.com|zed|alpha zzz-last" "$result"
-
-# ── 16. offer_restore / offer_backup ─────────────────────────────────────────
+# ── offer_restore / offer_backup ─────────────────────────────────────────────
 # Runs only on a genuinely fresh machine; each guard below is a way it could
 # wrongly fire and hijack a working setup.
 echo "==> bootstrap machine restore"
@@ -845,9 +318,18 @@ else
     fail "the repo URL is passed to the play" "extra_args lost tenon_repo_url"
 fi
 
+# No prompt or writer is left behind in bash: the questions, presets and the
+# machine.yml writer are the module's alone.
+for gone in manage_layers gather_answers gather_optional_tools choose_preset ask_select ask_text machine_write write_machine load_merged load_answers_file yaml_quote; do
+    if grep -q "^${gone}()" "$REPO_ROOT/bootstrap.sh"; then
+        fail "bootstrap.sh no longer defines ${gone}" "it is still defined"
+    fi
+done
+pass "bootstrap.sh defines no prompt or writer function of the old phase 2"
+
 echo
 if [[ "$FAILURES" -gt 0 ]]; then
-    echo "bootstrap prompt tests: ${FAILURES} failure(s)" >&2
+    echo "bootstrap tests: ${FAILURES} failure(s)" >&2
     exit 1
 fi
-echo "bootstrap prompt tests passed"
+echo "bootstrap tests passed"

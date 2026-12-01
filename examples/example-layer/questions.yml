@@ -13,14 +13,13 @@
 # Schema per item:
 #   id:       stable token (primary key; never rename — it keys the stored answer)
 #   type:     select | bool | text | path
-#   desc:     label shown in the bootstrap prompt
+#   desc:     label shown in the `tenon setup` prompt
 #   default:  answer used when unanswered (fresh machine, or a question added
 #             after this machine's machine.yml was written)
 #   set_var:  (optional) assign the raw answer to this variable
-#   validate: (optional, text/path only) a regex the answer must match. It is
-#             checked by TWO different regex engines, so only their common
-#             subset is safe — see "The question model" in docs/architecture.md
-#             before writing one.
+#   validate: (optional, text/path only) a Python regex (`re.match`) the answer
+#             must match, at the `tenon setup` prompt and again on apply. A
+#             value containing `{{ … }}` is not checked at the prompt.
 #   options:  (select only) list of:
 #               value:   the stored answer
 #               desc:    label

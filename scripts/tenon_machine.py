@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Read and write machine.yml, and merge the layers' capabilities, questions and presets.
+"""Read and write machine.yml, ask the setup questions, and merge the layers' capabilities, questions and presets.
 
 Run with the pinned runtime's Python (PyYAML ships with ansible-core, which reads the same YAML 1.1).
 Output is JSON on stdout; an error is a message on stderr and a non-zero exit (64 for a bad argument or value).
 """
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -21,6 +22,7 @@ import yaml
 
 SCHEMA = 1
 EXIT_USAGE = 64
+EXIT_BUSY = 75
 HOME_DIR = re.compile(r"\{\{\s*home_dir\s*\}\}")
 HOMEBREW_PREFIX = re.compile(r"\{\{\s*homebrew_prefix\s*\}\}")
 TEMPLATED = re.compile(r"\{\{.*\}\}")
@@ -560,6 +562,313 @@ def validate(args: argparse.Namespace) -> None:
     load_machine(args.manifest)
 
 
+@dataclass(frozen=True)
+class SetupPlan:
+    answers: dict[str, str]
+    selected_capabilities: tuple[str, ...]
+    dropped: tuple[str, ...]
+
+
+def has_terminal() -> bool:
+    return sys.stdin.isatty()
+
+
+def ask(prompt: str) -> str:
+    try:
+        return input(prompt)
+    except EOFError as error:
+        raise MachineError("input ended before setup finished") from error
+
+
+def notify(kind: str, message: str, stream: Any = None) -> None:
+    stream = stream or sys.stdout
+    glyph, color = {"info": ("▶", "36"), "ok": ("✓", "32"), "warn": ("⚠", "1;33")}[kind]
+    print(f"\033[{color}m{glyph}\033[0m {message}" if stream.isatty() else f"{glyph} {message}", file=stream)
+
+
+def ask_yes_no(prompt: str, default: bool) -> bool:
+    reply = ask(f"{prompt} [{'Y/n' if default else 'y/N'}]: ") or ("y" if default else "n")
+    return reply[0] in "Yy"
+
+
+def ask_select(prompt: str, default: str, options: list[str]) -> str:
+    if not options:
+        return default
+    print(f"  {prompt}:")
+    for number, option in enumerate(options, 1):
+        print(f"    {'*' if option == default else ' '} {number}) {option}")
+    while True:
+        reply = ask(f"    Choice [{default}]: ")
+        if not reply:
+            return default
+        if re.fullmatch(r"[0-9]+", reply):
+            if 1 <= int(reply) <= len(options):
+                return options[int(reply) - 1]
+        elif reply in options:
+            return reply
+        print("    Not one of the offered options.", file=sys.stderr)
+
+
+def ask_text(prompt: str, default: str, validate_pattern: str) -> str:
+    """Free text; the layer that declares the question owns the pattern. A templated reply is not checked: the engine renders it, and the pattern would reject the braces."""
+    while True:
+        reply = ask(f"  {prompt} [{default}]: ") or default
+        if not validate_pattern or TEMPLATED.search(reply):
+            return reply
+        try:
+            matches = re.match(validate_pattern, reply)
+        except re.error as error:
+            raise MachineError(f"the pattern for '{prompt}' is not a valid regex: {error}") from error
+        if matches:
+            return reply
+        notify("warn", f"  '{reply}' does not match the expected format ({validate_pattern})", sys.stderr)
+
+
+def ask_nonempty(prompt: str, label: str) -> str:
+    while True:
+        reply = ask(prompt)
+        if reply:
+            return reply
+        notify("warn", f"  {label} cannot be empty")
+
+
+def ask_layer(taken: list[Layer]) -> Layer:
+    default_priority = (len(taken) + 1) * 10
+    while True:
+        name = ask_nonempty("  Layer name (e.g. public, personal, work): ", "Name")
+        repo = ask_nonempty("  Git repo URL (SSH; 'github.com:owner/repo' is completed to git@): ", "Repo URL")
+        priority = ask(f"  Priority (higher wins on scalar conflicts) [{default_priority}]: ") or str(default_priority)
+        try:
+            if not re.fullmatch(r"[0-9]+", priority):
+                raise MachineError("priority must be a whole number of 0 or more")
+            layer = Layer(name, repo, int(priority))
+            check_layer(layer, 1)
+            if any(other.name == name for other in taken):
+                raise MachineError(f"Layer '{name}' is already defined")
+        except MachineError as error:
+            notify("warn", f"  {error}")
+            continue
+        return layer
+
+
+def show_layers(machine: Machine) -> None:
+    for layer in sorted(machine.layers, key=lambda layer: layer.priority):
+        print(f"    • {layer.name} (priority {layer.priority}) → {layer.repo}")
+    if not machine.layers:
+        print("    (none)")
+
+
+def setup_layers(args: argparse.Namespace) -> None:
+    """The first-run layer prompts: keep the layers on disk, or replace them, leaving answers and selections alone."""
+    machine = load_machine(args.manifest)
+    if args.answers is not None:
+        if not machine.layers:
+            raise MachineError(f"--answers needs an existing layer manifest at {args.manifest}. Run bootstrap.sh once interactively to configure layers.")
+        notify("ok", f"Using existing layer manifest ({args.manifest})")
+        return
+    if not has_terminal():
+        raise MachineError("tenon setup --stage layers needs a terminal; pass --answers FILE to keep the layers on disk", EXIT_USAGE)
+    print()
+    notify("info", "Content layers — pluggable repos that supply capabilities, vars, and files.")
+    print("  Current manifest:")
+    show_layers(machine)
+    print()
+    if machine.layers and not ask_yes_no("Reconfigure layers?", False):
+        notify("ok", "Keeping existing layer manifest")
+        return
+    layers: list[Layer] = []
+    while ask_yes_no("Add another layer?" if layers else "Add a content layer?", not layers):
+        layers.append(ask_layer(layers))
+    pins = {layer.name: layer.ref for layer in machine.layers}
+    updated = replace(machine, layers=tuple(replace(layer, ref=pins.get(layer.name, "")) for layer in layers))
+    write_machine(args.manifest, updated)
+    if layers:
+        notify("ok", f"Wrote layer manifest ({len(layers)} layer(s)) to {args.manifest}")
+    else:
+        notify("warn", "No layers defined — orchestrator will run on safe empty defaults.")
+    print()
+    notify("info", "Active layers:")
+    show_layers(updated)
+
+
+def describe_menus(args: argparse.Namespace, menus: dict[str, Any]) -> None:
+    if not args.manifest.exists():
+        notify("warn", "No layer manifest — no capabilities offered.")
+        return
+    if menus["capabilities"]:
+        notify("ok", f"Capabilities: {len(menus['capabilities'])} optional item(s) across layers")
+    else:
+        notify("warn", "No capabilities declared by any layer — no optional tools to offer.")
+    if menus["questions"]:
+        notify("ok", f"Questions: {len(menus['questions'])} decision(s) across layers")
+    if menus["presets_dropped"]:
+        notify("info", f"Presets leave out what {args.platform} cannot offer: {' '.join(menus['presets_dropped'])}")
+
+
+def choose_preset(presets: list[dict[str, Any]], has_prior: bool) -> dict[str, Any] | None:
+    """A preset is a prefill only: it seeds the prompts and is never recorded."""
+    if not presets:
+        return None
+    print()
+    notify("info", "Presets — a starting point you can then review:")
+    for number, preset in enumerate(presets, 1):
+        print(f"    {number}) {preset['desc']}")
+    custom = len(presets) + 1
+    print(f"    {custom}) Custom — start from {'your previous answers' if has_prior else 'the defaults'}")
+    print()
+    while True:
+        reply = ask(f"  Preset [{custom}]: ") or str(custom)
+        if re.fullmatch(r"[0-9]+", reply) and 1 <= int(reply) <= custom:
+            return presets[int(reply) - 1] if int(reply) < custom else None
+        print("    Not one of the offered options.", file=sys.stderr)
+
+
+def gather_answers(questions: list[dict[str, Any]], prior: dict[str, str], preset: dict[str, Any] | None, review: bool, talk: bool) -> dict[str, str]:
+    """Precedence for a starting value: the layer's default, then this machine's prior answer, then the preset's."""
+    if not questions:
+        return {}
+    if talk:
+        print()
+        notify("info", "Setup decisions — press Enter to accept the shown default:")
+        print()
+    answers: dict[str, str] = {}
+    for question in questions:
+        default = prior.get(question["id"]) or question["default"]
+        default = (preset["answers"].get(question["id"]) if preset else None) or default
+        if not review:
+            answers[question["id"]] = default
+        elif question["type"] == "select":
+            answers[question["id"]] = ask_select(question["desc"], default, question["options"])
+        elif question["type"] == "bool":
+            answers[question["id"]] = "true" if ask_yes_no(f"  {question['desc']}?", default == "true") else "false"
+        else:
+            answers[question["id"]] = ask_text(question["desc"], default, question["validate"])
+    return answers
+
+
+def gather_capabilities(capabilities: list[dict[str, Any]], prior: tuple[str, ...], preset: dict[str, Any] | None, review: bool, talk: bool, has_prior: bool) -> tuple[str, ...]:
+    """A capability is offered once what it requires is selected earlier in this run or already present; a preset's list replaces the prior selection."""
+    if not capabilities:
+        return ()
+    if talk:
+        print()
+        if has_prior:
+            notify("info", "Optional tools — your previous answers are pre-filled (press Enter to keep):")
+        else:
+            notify("info", "Optional tools — answer y/n for each:")
+            print("  (Press Enter to skip = no)")
+        print()
+    present = {capability["id"]: capability["present"] for capability in capabilities}
+    satisfied: set[str] = set()
+    selected: list[str] = []
+    for capability in capabilities:
+        required = capability["requires"]
+        if required and required not in satisfied:
+            if not present.get(required):
+                continue
+            satisfied.add(required)
+        default = capability["id"] in (preset["capabilities"] if preset else prior)
+        if (default if not review else ask_yes_no(f"  Enable {capability['desc']}?", default)):
+            selected.append(capability["id"])
+            satisfied.add(capability["id"])
+    return tuple(selected)
+
+
+def plan_from_file(path: Path, declared: set[str], talk: bool) -> SetupPlan:
+    """A partial file is valid: unanswered questions keep their layer default at apply and an empty file selects nothing."""
+    try:
+        document = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    except (OSError, yaml.YAMLError) as error:
+        raise MachineError(f"Answers file is not valid YAML: {path}") from error
+    given = document.get("answers") or {} if isinstance(document, dict) else None
+    if not isinstance(given, dict):
+        raise MachineError(f"Answers file is not valid YAML: {path}")
+    answers = {str(key): text(value) for key, value in given.items()}
+    selected = tuple(str(capability) for capability in document.get("selected_capabilities") or [])
+    if talk:
+        notify("ok", f"Answers loaded from {path} ({len(answers)} answer(s), {len(selected)} capability selection(s))")
+    return SetupPlan({k: v for k, v in answers.items() if k in declared}, selected, tuple(k for k in answers if k not in declared))
+
+
+def plan_setup(args: argparse.Namespace) -> SetupPlan:
+    machine = load_machine(args.manifest)
+    menus = merged(args)
+    talk = not args.json
+    if talk:
+        describe_menus(args, menus)
+    if args.answers is not None:
+        return plan_from_file(args.answers, {q["id"] for q in menus["questions"]}, talk)
+    has_prior = bool(machine.answers or machine.selected_capabilities)
+    interactive = talk
+    preset, review = None, interactive
+    if args.preset is not None:
+        preset = next((p for p in menus["presets"] if p["id"] == args.preset), None)
+        if preset is None:
+            raise MachineError(f"No layer declares a preset '{args.preset}'", EXIT_USAGE)
+        if interactive:
+            notify("ok", f"Preset '{preset['id']}' selected")
+            review = ask_yes_no("  Review every individual answer?", False)
+    elif interactive:
+        if has_prior:
+            notify("ok", f"Found existing machine declaration at {args.manifest} — using prior answers as defaults")
+            print()
+        preset = choose_preset(menus["presets"], has_prior)
+        if preset:
+            notify("ok", f"Preset '{preset['id']}' selected")
+            review = ask_yes_no("  Review every individual answer?", False)
+        if menus["presets"]:
+            print()
+    answers = gather_answers(menus["questions"], machine.answers, preset, review, talk)
+    selected = gather_capabilities(menus["capabilities"], machine.selected_capabilities, preset, review, talk, has_prior)
+    return SetupPlan(answers, selected, ())
+
+
+def save_setup(manifest: Path, plan: SetupPlan, json_output: bool) -> None:
+    """Record the plan's answers and selections, leaving the layers as they are now; a no-change run writes nothing."""
+    updated = replace(load_machine(manifest), answers=plan.answers, selected_capabilities=plan.selected_capabilities)
+    target = manifest.resolve()
+    written = not target.exists() or target.read_text(encoding="utf-8") != emit_machine(updated)
+    if not json_output:
+        notify("info", f"Writing machine declaration to {manifest}")
+    if written:
+        write_machine(manifest, updated)
+    if json_output:
+        print(json.dumps({"schema": SCHEMA, "written": written, "answers": plan.answers,
+                          "selected_capabilities": list(plan.selected_capabilities), "dropped": list(plan.dropped)}))
+    else:
+        notify("ok", "Machine declaration saved")
+
+
+def machine_digest(manifest: Path) -> str:
+    target = manifest.resolve()
+    return hashlib.sha256(target.read_bytes()).hexdigest() if target.exists() else "absent"
+
+
+def setup(args: argparse.Namespace) -> None:
+    if args.stage == "layers":
+        setup_layers(args)
+        return
+    if args.answers is not None and (args.preset is not None or not args.answers.is_file()):
+        raise MachineError("--answers takes an existing file and no --preset", EXIT_USAGE)
+    if not args.json and args.answers is None and not has_terminal():
+        raise MachineError("tenon setup needs a terminal to prompt on; pass --answers FILE or --json", EXIT_USAGE)
+    digest = machine_digest(args.manifest)
+    plan = plan_setup(args)
+    if args.plan_out is None:
+        save_setup(args.manifest, plan, args.json)
+        return
+    args.plan_out.write_text(json.dumps({"answers": plan.answers, "selected_capabilities": list(plan.selected_capabilities),
+                                         "dropped": list(plan.dropped), "json": args.json, "digest": digest}), encoding="utf-8")
+
+
+def setup_commit(args: argparse.Namespace) -> None:
+    """The write half of `setup --plan-out`, which the CLI runs under run.lock; refuses a plan made from an older machine.yml."""
+    plan = json.loads(args.plan.read_text(encoding="utf-8"))
+    if plan["digest"] != machine_digest(args.manifest):
+        raise MachineError("machine.yml changed while setup was open; re-run tenon setup", EXIT_BUSY)
+    save_setup(args.manifest, SetupPlan(plan["answers"], tuple(plan["selected_capabilities"]), tuple(plan["dropped"])), plan["json"])
+
+
 class ArgumentParser(argparse.ArgumentParser):
     def error(self, message: str) -> NoReturn:
         self.print_usage(sys.stderr)
@@ -615,6 +924,12 @@ def main() -> None:
     command("select", [manifest_only], lambda args: change_selection(args, add=True), "add capability ids to the selection").add_argument("ids", nargs="+")
     command("deselect", [manifest_only], lambda args: change_selection(args, add=False), "remove capability ids from the selection").add_argument("ids", nargs="+")
     command("validate", [manifest_only], validate, "check every layer entry of the manifest")
+    prompts = command("setup", [environment], setup, "prompt for the layers or for the answers and capability selection, then record them")
+    prompts.add_argument("--stage", choices=("layers", "answers"), default="answers")
+    prompts.add_argument("--answers", type=Path)
+    prompts.add_argument("--preset")
+    prompts.add_argument("--plan-out", type=Path)
+    command("setup-commit", [environment], setup_commit, "record the plan `setup --plan-out` wrote").add_argument("--plan", type=Path, required=True)
     command("layer-name", [], lambda args: check_layer_name(args.name, EXIT_USAGE), "check a layer name").add_argument("name")
 
     args = parser.parse_args()
@@ -623,6 +938,10 @@ def main() -> None:
     except MachineError as error:
         print(f"ERROR: {error}", file=sys.stderr)
         sys.exit(error.code)
+    except KeyboardInterrupt:
+        print(file=sys.stderr)
+        print("setup cancelled, nothing written", file=sys.stderr)
+        sys.exit(130)
 
 
 if __name__ == "__main__":

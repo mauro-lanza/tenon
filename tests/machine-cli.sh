@@ -348,6 +348,55 @@ expect_rc 0 tn layers remove beta --json
 [[ "$(field '.pruned.answers | join(",")')|$(field '.pruned.capabilities | join(",")')" == "beta-q|cap-b" ]] || fail "remove after repair over-pruned: $out"
 echo "  ok  layers remove aborts untouched over an unreadable remaining layer, and prunes only beta's ids once it is readable"
 
+# setup: prompting takes no lock, only the write does (the module records its plan under run.lock).
+printf 'answers:\n  editor: zed\n  email: set@x.org\nselected_capabilities: [cap-a]\n' > "$T/answers.yml"
+expect_rc 64 tn setup < /dev/null
+[[ "$out" == *"needs a terminal"* ]] || fail "setup without a terminal or --answers: $out"
+expect_rc 0 tn setup --answers "$T/answers.yml" --json < /dev/null
+[[ "$(field '.schema')|$(field '.written')|$(field '.answers.editor')|$(field '.selected_capabilities | join(",")')" == "1|true|zed|cap-a" ]] || fail "setup --answers --json: $out"
+[[ "$(yq -r '.answers.email' "$MACHINE")" == "set@x.org" && "$(file_mode "$MACHINE")" == 600 && -z "$(find "$T" -maxdepth 1 -name '.none.yml.*')" ]] \
+    || fail "setup did not record the answers cleanly: $(cat "$MACHINE")"
+expect_rc 0 tn setup --answers "$T/answers.yml" --json < /dev/null
+[[ "$(field '.written')" == false ]] || fail "an unchanged setup rewrote the file: $out"
+printf 'answers:\n  editor: vim\n' > "$T/answers.yml"
+mkdir "$LOCK"
+sleep 30 &
+holder=$!
+echo "$holder" > "$LOCK/pid"
+snapshot
+expect_rc 75 tn setup --answers "$T/answers.yml" < /dev/null
+[[ "$out" == *"pid $holder"* ]] || fail "setup under a live lock: $out"
+unchanged "a busy setup"
+expect_rc 75 tn setup --stage layers --answers "$T/answers.yml" < /dev/null
+unchanged "a busy layers stage"
+kill "$holder"
+wait "$holder" 2>/dev/null || true
+holder=""
+expect_rc 0 tn setup --stage=layers --answers "$T/answers.yml" < /dev/null
+[[ "$out" == *"Using existing layer manifest"* ]] || fail "--stage=layers was not taken as the layers stage: $out"
+unchanged "the --stage=layers spelling"
+
+# An aborted setup leaves no plan file behind and releases the lock.
+mkdir "$T/plans"
+"$PY" - "$T/bin/tenon" "$T/home" "$T/plans" "$T/state/run.lock" <<'PY'
+import os, pty, select, signal, subprocess, sys, time
+tenon, home, plans, lock = sys.argv[1:]
+master, slave = pty.openpty()
+env = {**os.environ, "HOME": home, "TMPDIR": plans}
+child = subprocess.Popen([tenon, "setup"], stdin=slave, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, start_new_session=True)
+deadline = time.time() + 15
+while time.time() < deadline and not os.listdir(plans):
+    time.sleep(0.2)
+time.sleep(0.5)
+assert os.listdir(plans), ("no plan file while prompting", os.listdir(os.path.dirname(plans)), os.environ.get("TMPDIR"))
+os.killpg(child.pid, signal.SIGINT)
+child.communicate(timeout=15)
+assert child.returncode == 130, child.returncode
+assert os.listdir(plans) == [], os.listdir(plans)
+assert not os.path.exists(lock)
+PY
+echo "  ok  setup: 64 without a terminal, plan recorded under the lock, no-op run writes nothing, busy lock refuses (75) after prompting, --stage=layers spelling, Ctrl-C leaves no plan file"
+
 # An unknown key in a layer entry is a clear error through the CLI too.
 printf -- '---\nlayers:\n  - {name: a, repo: r, priority: 1, private: true}\n' > "$MACHINE"
 expect_rc 1 tn layers list

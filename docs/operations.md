@@ -88,7 +88,25 @@ tenon layers remove NAME [--json]
 tenon questions --json                   # {"schema": 1, "questions": [{id, type, desc, default, options, validate, layer, answer}]}
 tenon answer KEY VALUE [--json]          # {"schema": 1, "id", "value"}
 tenon presets --json                     # {"schema": 1, "presets": [{id, desc, capabilities, answers, layer}], "dropped": [...]}
+tenon setup                              # prompts for the presets, answers and capabilities
+tenon setup --answers FILE | --preset ID [--json]   # headless; --json: {"schema": 1, "written", "answers", "selected_capabilities", "dropped"}
+tenon setup --stage layers               # the first-run layer prompts
 ```
+
+`setup` is what `bootstrap.sh` runs after it has rendered the command (bootstrap
+asks the layer questions itself, through the same module, because the command does
+not exist yet). On a terminal it asks what bootstrap used to ask: the preset (and
+whether to review every answer), each question, then each capability, with the
+layer default, then this machine's previous answer, then the preset as the starting
+value; options a capability this platform cannot install would imply are hidden,
+and a `validate` failure re-asks. `--answers FILE` takes the answers and selections
+from a file shaped like `machine.yml` (a partial or empty file is valid; answers to
+undeclared questions are dropped and listed under `dropped`); `--json` and
+`--preset ID` run without prompts, taking defaults, previous answers and the
+preset's values. Without a terminal and without `--answers` or `--json` it exits
+64. Prompting takes no lock, the write takes `run.lock` (busy: 75), and a run that
+changes nothing writes nothing (`"written": false`). A preset is only a prefill and
+is never stored. `--answers` drops answers to undeclared questions and checks nothing else (apply checks `validate` and select options), so a backup from another platform still restores. Reconfiguring in `--stage layers` keeps the `ref` of every layer that stays (by name); pins are managed with `tenon layers pin`.
 
 `add` and `pin` sync the layer first (`tenon-layers sync` on that one entry, so
 its `layer.yml` is checked too) and record it only if that succeeds; on failure
@@ -490,7 +508,7 @@ Files in `~/.local/state/tenon/` (see [architecture.md](architecture.md)):
 | 1 | failure (a failed run returns ansible-pull's code; an unreachable repo, a missing terminal, a missing path; `orphans remove` skipped or failed an item) |
 | 64 | usage error: bad arguments, unknown capability, orphan, layer or question id, a value its question refuses, an invalid layer entry, `apply --check`, a flag the platform does not use |
 | 65 | `--password-stdin` got a wrong sudo password; nothing ran |
-| 75 | `apply`, `check`, `upgrade`, `orphans remove|forget`, `layers add|pin|remove`, `answer` or `capabilities select|deselect` refused because another run holds `run.lock` (stderr names its pid) |
+| 75 | `apply`, `check`, `upgrade`, `orphans remove|forget`, `layers add|pin|remove`, `answer`, `setup` or `capabilities select|deselect` refused because another run holds `run.lock` (stderr names its pid) |
 
 ### Log directory
 

@@ -177,7 +177,7 @@ acquire_lock() {
     for _ in 1 2; do
         if mkdir "$LOCK_DIR" 2>/dev/null; then
             echo "$$" > "$LOCK_DIR/pid"
-            trap 'rm -rf -- "$LOCK_DIR"' EXIT
+            trap 'rm -rf -- "$LOCK_DIR" ${SETUP_PLAN:+"$SETUP_PLAN"}' EXIT
             return 0
         fi
         LOCK_HOLDER="$(cat "$LOCK_DIR/pid" 2>/dev/null || true)"
@@ -294,6 +294,9 @@ tenon — operate this machine's configuration.
   answer KEY VALUE [--json]
                    Record the answer to a question; refuses a value its question does not allow.
   presets [--json] The layers' presets (a prefill, never stored).
+  setup [--answers FILE | --preset ID] [--json] [--stage layers]
+                   Choose the answers and capabilities (prompts on a terminal; --answers or
+                   --json run headless, a partial FILE is valid). --stage layers asks for the layers.
   capabilities --json | select ID... | deselect ID...
                    List the capability registry; edit machine.yml's selection (runs nothing).
   layers lint      Check that layer cross-references actually resolve.
@@ -1269,6 +1272,37 @@ cmd_questions() { machine_module questions "$@"; }
 cmd_presets() { machine_module presets "$@"; }
 cmd_answer() { machine_module_locked answer "$@"; }
 
+# Prompting needs no lock; only the write does, so a wizard waiting on a person
+# never blocks a scheduled run. The module writes its plan to a file, then
+# records it here under the lock. The layers stage writes straight away.
+cmd_setup() {
+    local arg previous="" stage=answers plan rc=0
+    for arg in "$@"; do
+        [[ "$previous" == --stage ]] && stage="$arg"
+        [[ "$arg" == --stage=* ]] && stage="${arg#--stage=}"
+        previous="$arg"
+    done
+    if [[ "$stage" == layers ]]; then
+        machine_module_locked setup "$@"
+        return
+    fi
+    plan="$(mktemp "${TMPDIR:-/tmp}/tenon-setup.XXXXXX")" || return 1
+    # One cleanup for every exit path: acquire_lock's EXIT trap removes this too.
+    SETUP_PLAN="$plan"
+    trap 'rm -f -- "$SETUP_PLAN"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    machine_module setup --plan-out "$plan" "$@" || rc=$?
+    if [[ $rc -eq 0 ]]; then
+        require_lock || rc=$?
+    fi
+    if [[ $rc -eq 0 ]]; then
+        machine_module setup-commit --plan "$plan" || rc=$?
+    fi
+    rm -f "$plan"
+    return "$rc"
+}
+
 # ─── Dispatch ────────────────────────────────────────────────────────────────
 COMMAND="${1:-}"
 shift 2>/dev/null || true
@@ -1294,6 +1328,7 @@ case "$COMMAND" in
     questions)          cmd_questions "$@" ;;
     presets)            cmd_presets "$@" ;;
     answer)             cmd_answer "$@" ;;
+    setup)              cmd_setup "$@" ;;
     _scheduled-check)   run_scheduled check "$@" ;;
     _scheduled-upgrade) run_scheduled upgrade "$@" ;;
     -h|--help|help|"")  usage ;;

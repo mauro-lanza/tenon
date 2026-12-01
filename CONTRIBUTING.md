@@ -33,7 +33,7 @@ tenon apply --tags runtime    # the pinned ansible-core and mitogen
 ./scripts/check.sh
 ```
 
-This runs everything: bash and Jinja syntax, `shellcheck`, the bootstrap prompt
+This runs everything: bash and Jinja syntax, `shellcheck`, the `tenon setup` and bootstrap
 tests, the callback plugin, the layer contract and the run-state contract with
 their negative paths, and `ansible-lint`. Both linters are **required** — the
 script fails if either is absent rather than skipping it, because a fresh
@@ -50,11 +50,12 @@ applies.
 
 Extend the tests when you touch what they cover:
 
-- **`tests/bootstrap-prompts.sh`** — the prompt flow, driven from the merged JSON the module produces, and the first apply through the rendered `tenon` command (busy 75, failed apply, failed check). That path only executes on
+- **`tests/setup.py`** — `tenon setup` driven with scripted answers: the capability and question prompts, the precedence (default < prior < preset), a preset that is never persisted, hidden unofferable options, `validate` re-prompts, `--answers`/`--json`/`--preset`, the no-terminal exit (64), the layers stage, and that the file written is canonical. That path only executes on
   a fresh machine, which is exactly where nobody is watching: it once shipped a
   capability menu that selected nothing at all, silently, because the prompt and
-  the capability list were both reading stdin. `bash -n` cannot see that class of
-  bug; only driving the loop with scripted answers can.
+  the capability list were both reading stdin. Only driving the prompts with
+  scripted answers can see that class of bug.
+- **`tests/bootstrap-prompts.sh`** — what bootstrap still owns: the hand-offs (layers stage, `tenon setup` with `--answers` forwarded, then the first apply through the rendered `tenon` command: busy 75, failed apply, failed check), the restore offer, checkout detection and the fork override.
 - **`tests/runner.sh`** — the rendered runner with `git`/`ansible-pull`/`brew` stubbed: connectivity retry, run lock, success stamps, `status`, `history`/`log`/`progress`/`version` and their `--json` shapes, `layers new`, `layers lint` through the real module, `orphans`.
 - **`tests/{robustness,repositories,logins,upgrade}.yml`** — roles against scratch HOME/repos and a stub `brew`.
 - **`tests/{state,manifest,orphans,truncation,failure,scheduled-agents}.yml`** and `tests/packages-record.yml` —

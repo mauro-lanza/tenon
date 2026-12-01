@@ -7,7 +7,7 @@ shopt -s extglob
 
 # Section names, in run order. Each is a function of the same name with `-`
 # turned into `_`, defined below.
-SECTIONS=(shellcheck bootstrap layer-merge templates syntax contract machine machine-cli run-state
+SECTIONS=(shellcheck bootstrap layer-merge templates syntax contract machine machine-cli setup run-state
           manifest progress roles runner negative layers agreement ansible-lint)
 
 verbose="${TENON_CHECK_VERBOSE:-0}"
@@ -183,15 +183,21 @@ shellcheck -S style -x bootstrap.sh scripts/!(tenon-orphans|tenon_machine.py) te
 echo "  ok  no findings"
 }
 
-# `bash -n` proves bootstrap.sh parses, not that the prompt loop works — and
-# that loop only runs on a fresh machine, where nobody is watching it fail.
-# These drive it with scripted answers.
+# `bash -n` proves bootstrap.sh parses, not that its hand-offs (layers stage, setup,
+# apply) run in order, nor that restore works. These drive them with stubs.
 section_bootstrap() {
-echo "==> Bootstrap prompt behaviour"
+echo "==> Bootstrap hand-offs and restore"
 ./tests/bootstrap-prompts.sh
 }
 
-# The layer merge exists twice: scripts/tenon_machine.py (the menus bootstrap.sh
+# The prompts moved into the CLI: `tenon setup` is driven with scripted answers, and
+# that file is the one place the precedence, validation and headless modes are tested.
+section_setup() {
+echo "==> tenon setup: prompts, precedence, headless"
+"$TENON_PY" tests/setup.py
+}
+
+# The layer merge exists twice: scripts/tenon_machine.py (the menus `tenon setup`
 # offers) and the core role (the registries a run uses). Both run over one fixture
 # and must agree; see the header of tests/layer-merge.sh.
 section_layer_merge() {

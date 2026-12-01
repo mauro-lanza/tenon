@@ -8,9 +8,9 @@ set -euo pipefail
 # prerequisites, define/clone content layers, and kick off the Ansible playbook.
 #
 #   Phase 0  Prerequisites + GitHub auth (no repo access required)
-#   Phase 1  Layer selection & fetch (define manifest, clone to layer cache)
-#   Phase 2  Build the machine declaration (merge capabilities → prompts → ~/.config/tenon/machine.yml)
-#   Phase 3  Run Ansible (render the tenon command, then `tenon apply`)
+#   Phase 1  Layer selection & fetch (`tenon_machine.py setup --stage layers`, then clone to the layer cache)
+#   Phase 2  Render the tenon command, then `tenon setup` asks the questions and writes ~/.config/tenon/machine.yml
+#   Phase 3  `tenon apply`
 #
 # Usage: curl -fsSL <raw-url>/bootstrap.sh | bash
 #    or: ./bootstrap.sh
@@ -31,6 +31,7 @@ PULL_DIR="$HOME/.ansible/pull/tenon"
 # Must match `tenon_runtime_dir` in local.yml; versions come from runtime.yml.
 RUNTIME_DIR="$HOME/.local/share/tenon/runtime"
 RUNTIME_BIN="$RUNTIME_DIR/bin"
+RUNTIME_PY="$RUNTIME_DIR/tools/ansible-core/bin/python"
 # Must match `tenon_bin_dir` in local.yml.
 TENON_BIN_DIR="$HOME/.local/bin"
 
@@ -64,27 +65,12 @@ RAW_BASE="https://raw.githubusercontent.com/${ORCH_OWNER}/${ORCH_NAME}/${REPO_BR
 # check.sh asserts all three agree.
 SCHEMA_VERSION_MAX=2
 
-# Field separator for the --answers rows: not a tab, which `read` collapses
-# when a middle field is empty (architecture.md, "Bootstrap internals").
-FS_U=$'\037'
-
 export HOMEBREW_NO_ANALYTICS=1
 
 # Mutable run state, declared once so every function can rely on it being set.
 INTERACTIVE=1
-# 0 until Phase 2 has gathered answers. Guards machine_write against emitting
-# empty answers over a reconfigured machine's existing ones.
-MACHINE_ANSWERS_LOADED=0
-# Set by --answers, or by offer_restore: skips every prompt (see load_answers_file).
+# Set by --answers, or by offer_restore: skips every prompt (`tenon setup --answers`).
 ANSWERS_FILE=""
-PRIOR_SELECTED_IDS=" "
-HAS_PRIOR_MACHINE=false
-# A preset is a pure prefill: it seeds the prompts and is never recorded.
-PRESET_ID=""
-PRESET_CAPS=" "
-REVIEW_ANSWERS=true
-ANSWER_IDS=()
-ANSWER_VALUES=()
 
 # Under `curl … | bash` stdin IS the script source, so every `read` would
 # consume the unparsed remainder of this file. Re-point stdin at the terminal
@@ -151,14 +137,6 @@ ask_yn() {
         yn="${yn:-n}"
     fi
     [[ "$yn" =~ ^[Yy] ]]
-}
-
-# ─── Helper: YAML-safe single-line string ────────────────────────────────────
-yaml_quote() {
-    local s="$1"
-    s="${s//\\/\\\\}"   # escape backslashes
-    s="${s//\"/\\\"}"   # escape double quotes
-    printf '"%s"' "$s"
 }
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -342,93 +320,35 @@ ensure_gh_auth() {
 # PHASE 1 — Layer selection & fetch
 # ═════════════════════════════════════════════════════════════════════════════
 
-# Does the manifest exist and declare at least one layer? Asked at three points
-# in the layer-management flow; an empty `layers:` list is not a manifest.
-manifest_has_layers() {
-    [[ -f "$MACHINE_FILE" ]] || return 1
-    [[ "$(yq -r '.layers | length' "$MACHINE_FILE" 2>/dev/null || echo 0)" -gt 0 ]]
+# Run scripts/tenon_machine.py (the one reader and writer of machine.yml, and the
+# setup prompts) with the pinned runtime: from the checkout or a download. $1 is
+# the subcommand, the rest its arguments. Returns the module's status.
+run_module() {
+    [[ -x "$RUNTIME_PY" ]] || { error "The engine runtime is missing ($RUNTIME_PY); it is installed in Phase 0, re-run bootstrap."; return 1; }
+    local rc=0
+    RM_MODULE="$(fetch_repo_file scripts/tenon_machine.py)" || return 1
+    RM_LAYERS="$(fetch_repo_file scripts/tenon-layers)" || {
+        [[ -n "$SCRIPT_DIR" && "$RM_MODULE" == "$SCRIPT_DIR/"* ]] || rm -f "$RM_MODULE"
+        return 1
+    }
+    # Bootstrap sets no other trap; this one covers Ctrl-C while the module prompts.
+    # Globals, because a trap may fire after the function's locals are gone.
+    trap '[[ -n "$SCRIPT_DIR" && "$RM_MODULE" == "$SCRIPT_DIR/"* ]] || rm -f "$RM_MODULE"; [[ -n "$SCRIPT_DIR" && "$RM_LAYERS" == "$SCRIPT_DIR/"* ]] || rm -f "$RM_LAYERS"' EXIT
+    "$RUNTIME_PY" "$RM_MODULE" "$1" \
+        --manifest "$MACHINE_FILE" --cache "$LAYER_CACHE" --layers-script "$RM_LAYERS" \
+        --schema-version "$SCHEMA_VERSION_MAX" --platform "$TENON_OS" --homebrew-prefix "$HOMEBREW_PREFIX" \
+        "${@:2}" || rc=$?
+    trap - EXIT
+    [[ -n "$SCRIPT_DIR" && "$RM_MODULE" == "$SCRIPT_DIR/"* ]] || rm -f "$RM_MODULE"
+    [[ -n "$SCRIPT_DIR" && "$RM_LAYERS" == "$SCRIPT_DIR/"* ]] || rm -f "$RM_LAYERS"
+    return "$rc"
 }
 
-show_layers() {
-    if manifest_has_layers; then
-        yq -r '.layers | sort_by(.priority) | .[] | "    • \(.name) (priority \(.priority)) → \(.repo)"' "$MACHINE_FILE"
-    else
-        echo "    (none)"
-    fi
-}
-
-# Interactively define/modify the layer list, persisted to machine.yml.
-manage_layers() {
-    # A non-interactive run cannot answer "which layers?". An existing manifest
-    # is used as-is; a missing one is fatal rather than a silently empty setup.
-    if [[ -n "$ANSWERS_FILE" ]]; then
-        if manifest_has_layers; then
-            ok "Using existing layer manifest (${MACHINE_FILE})"
-            return
-        fi
-        error "--answers needs an existing layer manifest at ${MACHINE_FILE}."
-        error "Run bootstrap.sh once interactively to configure layers."
-        exit 1
-    fi
-
-    echo
-    info "Content layers — pluggable repos that supply capabilities, vars, and files."
-    echo "  Current manifest:"
-    show_layers
-    echo
-
-    if manifest_has_layers; then
-        if ! ask_yn "Reconfigure layers?" "n"; then
-            ok "Keeping existing layer manifest"
-            return
-        fi
-    fi
-
-    # Entries only — machine_write supplies the `layers:` key and the rest of
-    # the file around them.
-    local tmp; tmp="$(mktemp)"
-
-    local added=0 name repo prio
-    while true; do
-        if [[ $added -eq 0 ]]; then
-            ask_yn "Add a content layer?" "y" || break
-        else
-            ask_yn "Add another layer?" "n" || break
-        fi
-
-        while true; do
-            read -rp "  Layer name (e.g. public, personal, work): " name
-            [[ -n "$name" ]] && break
-            warn "  Name cannot be empty"
-        done
-        while true; do
-            read -rp "  Git repo URL (SSH; 'github.com:owner/repo' is completed to git@): " repo
-            [[ -n "$repo" ]] && break
-            warn "  Repo URL cannot be empty"
-        done
-        read -rp "  Priority (higher wins on scalar conflicts) [$(( (added + 1) * 10 ))]: " prio
-        prio="${prio:-$(( (added + 1) * 10 ))}"
-
-        {
-            echo "  - name: $(yaml_quote "$name")"
-            echo "    repo: $(yaml_quote "$repo")"
-            echo "    priority: ${prio}"
-        } >> "$tmp"
-        added=$((added + 1))
-    done
-
-    # Runs before answers exist and writes the same file as Phase 2, so the other
-    # sections are carried across from disk rather than blanked.
-    machine_write "$tmp"
-    rm -f "$tmp"
-    if [[ $added -gt 0 ]]; then
-        ok "Wrote layer manifest ($added layer(s)) to ${MACHINE_FILE}"
-    else
-        warn "No layers defined — orchestrator will run on safe empty defaults."
-    fi
-    echo
-    info "Active layers:"
-    show_layers
+# The layer prompts. The CLI does not exist yet, so they run through the module.
+choose_layers() {
+    local -a args=(setup --stage layers)
+    [[ -z "$ANSWERS_FILE" ]] || args+=(--answers "$ANSWERS_FILE")
+    run_module "${args[@]}"
 }
 
 # ── Machine backup / restore ─────────────────────────────────────────────────
@@ -447,7 +367,7 @@ machine_helper() {
         --machine-file "$MACHINE_FILE"
 }
 
-# Offer to rebuild from a backup. Runs before manage_layers, because a restored
+# Offer to rebuild from a backup. Runs before the layer prompts, because a restored
 # declaration names its own layers. Skipped when non-interactive, when --answers
 # was passed, when a declaration exists already, or when no backup repo is set.
 offer_restore() {
@@ -485,7 +405,7 @@ offer_restore() {
 
     local picked="${list[$((choice - 1))]}"
     mkdir -p "$(dirname "$MACHINE_FILE")"
-    # Pulled straight into machine.yml; ANSWERS_FILE makes Phase 2 validate it and not prompt.
+    # Pulled straight into machine.yml; ANSWERS_FILE makes `tenon setup` take it as its answers and not prompt.
     if ! machine_helper pull "$picked" "$MACHINE_FILE" >/dev/null; then
         rm -f "$MACHINE_FILE"
         warn "Could not fetch '${picked}' — continuing without it."
@@ -524,169 +444,35 @@ clone_layers() {
 }
 
 # ═════════════════════════════════════════════════════════════════════════════
-# PHASE 2 — Build the machine declaration
+# PHASE 2 — Render the tenon command, then record the setup through it
 # ═════════════════════════════════════════════════════════════════════════════
 
-# ─── Layer merge ─────────────────────────────────────────────────────────────
-# scripts/tenon_machine.py merges every layer's capabilities, questions and
-# presets ("Layer merge" in docs/architecture.md). Its JSON is kept in
-# MERGED_FILE; the accessors below read it with yq, the prerequisite this file
-# already relies on (`-oy` because yq warns when `-p json` has no explicit output).
-MERGED_FILE=""
-RUNTIME_PY="$RUNTIME_DIR/tools/ansible-core/bin/python"
-EMPTY_MERGE='{"capabilities": [], "questions": [], "presets": [], "presets_dropped": []}'
-
-# Run the merge module, fetched like the helper scripts, with the pinned runtime's Python.
-run_merge_module() {
-    local module layers rc=0
-    module="$(fetch_repo_file scripts/tenon_machine.py)" || return 1
-    layers="$(fetch_repo_file scripts/tenon-layers)" || {
-        [[ -n "$SCRIPT_DIR" && "$module" == "$SCRIPT_DIR/"* ]] || rm -f "$module"
-        return 1
-    }
-    "$RUNTIME_PY" "$module" merged \
-        --manifest "$MACHINE_FILE" --cache "$LAYER_CACHE" --platform "$TENON_OS" \
-        --homebrew-prefix "$HOMEBREW_PREFIX" --layers-script "$layers" || rc=$?
-    [[ -n "$SCRIPT_DIR" && "$module" == "$SCRIPT_DIR/"* ]] || rm -f "$module"
-    [[ -n "$SCRIPT_DIR" && "$layers" == "$SCRIPT_DIR/"* ]] || rm -f "$layers"
-    return "$rc"
-}
-
-# Item count of one merged list: capabilities, questions or presets.
-merged_count() {
-    yq -p json -oy -r ".$1 | length" "$MERGED_FILE"
-}
-
-# One row per item of merged list $1: the expressions in $2 joined with FS_U, so an
-# empty field stays empty. One yq call per list.
-merged_rows() {
-    FS="$FS_U" yq -p json -oy -r ".$1[] | [$2] | join(strenv(FS))" "$MERGED_FILE"
-}
-
-# Build MERGED_FILE from the synced layers.
-load_merged() {
-    MERGED_FILE="$(mktemp)"
-
-    if [[ ! -f "$MACHINE_FILE" ]]; then
-        warn "No layer manifest — no capabilities offered."
-        printf '%s\n' "$EMPTY_MERGE" > "$MERGED_FILE"
-        return 0
-    fi
-
-    run_merge_module > "$MERGED_FILE" || {
-        error "Cannot merge the layers (see the message above)."
-        exit 1
-    }
-
-    local count dropped
-    count="$(merged_count capabilities)"
-    if [[ "$count" -eq 0 ]]; then
-        warn "No capabilities declared by any layer — no optional tools to offer."
-    else
-        ok "Capabilities: ${count} optional item(s) across layers"
-    fi
-    count="$(merged_count questions)"
-    [[ "$count" -gt 0 ]] && ok "Questions: ${count} decision(s) across layers"
-    dropped="$(yq -p json -oy -r '.presets_dropped | join(" ")' "$MERGED_FILE")"
-    if [[ -n "$dropped" ]]; then
-        info "Presets leave out what ${TENON_OS} cannot offer: ${dropped}"
-    fi
-    # A bare [[ ]] as the last statement returns 1 when no layer declares a
-    # question, which under `set -e` would abort main().
-    return 0
-}
-
-# The preset's answer for one question id, empty when the preset does not set it.
-preset_answer() {
-    [[ -z "$PRESET_ID" ]] && return 0
-    PRESET="$PRESET_ID" QUESTION="$1" yq -p json -oy -r \
-        '.presets[] | select(.id == strenv(PRESET)) | .answers[strenv(QUESTION)] // ""' "$MERGED_FILE"
-}
-
-# ─── Presets ─────────────────────────────────────────────────────────────────
-# A named bundle of answers + capability selections, and a PURE PREFILL: it only
-# seeds the prompts and is never recorded in machine.yml. The engine has no
-# concept of them; the merge module is the one place presets are read. See
-# "Presets" in docs/architecture.md.
-
-choose_preset() {
-    [[ "$(merged_count presets)" -eq 0 ]] && return 0
-
+# Only the command is rendered here; every run, the first apply included, goes
+# through it so it takes the lock and writes progress, history and state.
+render_cli() {
     echo
-    info "Presets — a starting point you can then review:"
-    local -a ids=()
-    local id desc n=1
-    while IFS="$FS_U" read -r id desc; do
-        ids+=("$id")
-        echo "    ${n}) ${desc}"
-        n=$((n + 1))
-    done < <(merged_rows presets '.id, .desc')
-    echo "    ${n}) Custom — start from $($HAS_PRIOR_MACHINE && echo "your previous answers" || echo "the defaults")"
-    echo
-
-    local reply idx
-    while true; do
-        read -rp "  Preset [${n}]: " reply
-        reply="${reply:-$n}"
-        if [[ "$reply" =~ ^[0-9]+$ ]]; then
-            idx=$((reply - 1))
-            if [[ $idx -ge 0 && $idx -lt ${#ids[@]} ]]; then
-                PRESET_ID="${ids[$idx]}"
-                break
-            elif [[ $idx -eq ${#ids[@]} ]]; then
-                PRESET_ID=""
-                break
-            fi
-        fi
-        echo "    Not one of the offered options." >&2
-    done
-
-    if [[ -n "$PRESET_ID" ]]; then
-        PRESET_CAPS=" $(PRESET="$PRESET_ID" yq -p json -oy -r \
-            '.presets[] | select(.id == strenv(PRESET)) | .capabilities | join(" ")' "$MERGED_FILE") "
-        ok "Preset '${PRESET_ID}' selected"
-        # Reviewing is opt-IN: the whole point of picking a preset is not being
-        # asked 50 questions. Answering yes walks the same prompts, prefilled.
-        if ask_yn "  Review every individual answer?" "n"; then
-            REVIEW_ANSWERS=true
-        else
-            REVIEW_ANSWERS=false
-        fi
-    fi
-    echo
+    info "Installing the tenon command..."
+    "$RUNTIME_BIN/ansible-pull" \
+        -U "$REPO_URL" \
+        -C "$REPO_BRANCH" \
+        -d "$PULL_DIR" \
+        -e "@${MACHINE_FILE}" \
+        -e "tenon_layer_cache=${LAYER_CACHE}" \
+        -e "tenon_machine_file=${MACHINE_FILE}" \
+        -e "tenon_repo_url=${REPO_URL}" \
+        -e "tenon_repo_branch=${REPO_BRANCH}" \
+        --tags cli local.yml
 }
 
-# ─── Non-interactive answers (zero-touch rebuild) ────────────────────────────
-# `--answers <file>` skips every prompt and takes the whole preference set from a
-# file with the same shape write_machine emits, so a previous machine's machine.yml
-# works directly. Nothing in it is required: unknown answers are dropped and
-# unanswered questions fall back to their layer default, so a partial file is
-# valid and an empty one means "take every layer default".
-
-load_answers_file() {
-    local f="$1"
-    # Existence is already checked in parse_args, so the run fails before any
-    # prerequisite is installed. Only validity is re-checked here.
-    if ! yq '.' "$f" >/dev/null 2>&1; then
-        error "Answers file is not valid YAML: $f"
-        exit 1
-    fi
-
-    ANSWER_IDS=(); ANSWER_VALUES=()
-    local k v
-    while IFS="$FS_U" read -r k v; do
-        [[ -z "$k" ]] && continue
-        ANSWER_IDS+=("$k")
-        ANSWER_VALUES+=("$v")
-    done < <(yq -r '(.answers // {}) | to_entries | .[] | [.key, (.value | tostring)] | @tsv' "$f" | tr '\t' "$FS_U")
-
-    SELECTED_CAPABILITIES=()
-    local cap
-    while IFS= read -r cap; do
-        [[ -n "$cap" ]] && SELECTED_CAPABILITIES+=("$cap")
-    done < <(yq -r '.selected_capabilities[]?' "$f")
-
-    ok "Answers loaded from ${f} (${#ANSWER_IDS[@]} answer(s), ${#SELECTED_CAPABILITIES[@]} capability selection(s))"
+# The questions, presets and capability selection are `tenon setup`'s; with
+# --answers it takes them from the file and asks nothing.
+run_setup() {
+    local -a args=(setup)
+    [[ -z "$ANSWERS_FILE" ]] || args+=(--answers "$ANSWERS_FILE")
+    local rc=0
+    "$TENON_BIN_DIR/tenon" "${args[@]}" || rc=$?
+    refuse_if_busy "$rc"
+    [[ "$rc" -eq 0 ]] || { error "tenon setup failed (exit ${rc})"; exit "$rc"; }
 }
 
 usage() {
@@ -734,346 +520,11 @@ parse_args() {
     fi
 }
 
-# ─── Prior selections (re-run friendliness) ──────────────────────────────────
-is_prior_selected() {
-    [[ "$PRIOR_SELECTED_IDS" == *" $1 "* ]]
-}
-
-# Phase 1 writes a layers-only machine.yml on a first run, so the file existing
-# does not mean there is anything to pre-fill from.
-load_prior_machine() {
-    [[ -f "$MACHINE_FILE" ]] || return 0
-    local carried
-    carried="$(yq -r '((.answers // {}) | length) + ((.selected_capabilities // []) | length)' \
-        "$MACHINE_FILE" 2>/dev/null)" || carried=0
-    [[ "$carried" -gt 0 ]] && HAS_PRIOR_MACHINE=true
-    # Selections are just capability ids now — remember them directly.
-    local cap
-    while IFS= read -r cap; do
-        [[ -n "$cap" ]] && PRIOR_SELECTED_IDS="${PRIOR_SELECTED_IDS}${cap} "
-    done < <(yq -r '.selected_capabilities[]?' "$MACHINE_FILE" 2>/dev/null || true)
-}
-
-# Prior answer for one question id, empty when unanswered. Read on demand rather
-# than slurped into an array: bash 3.2 has no associative arrays.
-#
-# The id goes through `strenv`: mikefarah/yq has no `--arg`, and interpolating
-# would break on quoting.
-prior_answer() {
-    $HAS_PRIOR_MACHINE || return 0
-    TENON_ANSWER_KEY="$1" yq -r '.answers[strenv(TENON_ANSWER_KEY)] // ""' \
-        "$MACHINE_FILE" 2>/dev/null || true
-}
-
-
-# Is a capability already present? The merge module has expanded its
-# `adopt_if_present` (only `home_dir` and `homebrew_prefix`) and probed the path.
-cap_is_present() {
-    [[ "$(CAPABILITY="$1" yq -p json -oy -r \
-        '.capabilities[] | select(.id == strenv(CAPABILITY)) | .present' "$MERGED_FILE")" == true ]]
-}
-
-# ─── Optional tool selection ─────────────────────────────────────────────────
-# Records selected capability *ids* only. Packages, config, and gating are all
-# derived by the engine from the merged capability registry at apply time.
-gather_optional_tools() {
-    echo
-    # Always defined, including on the early return below, so write_machine never
-    # has to reason about an unset array (bash 3.2 + `set -u` is unforgiving).
-    SELECTED_CAPABILITIES=()
-
-    if [[ "$(merged_count capabilities)" -eq 0 ]]; then
-        return 0
-    fi
-    if $HAS_PRIOR_MACHINE; then
-        info "Optional tools — your previous answers are pre-filled (press Enter to keep):"
-    else
-        info "Optional tools — answer y/n for each:"
-        echo "  (Press Enter to skip = no)"
-    fi
-    echo
-
-    # Capabilities satisfied so far this run: anything already selected above,
-    # plus anything adopted (already installed) — see cap_is_present. Replaces a
-    # hardcoded `command -v code` probe and the vscode-only `requires_vscode`.
-    local satisfied=" "
-
-    # The merge module has already ordered the list so a capability follows the
-    # one it requires. The list is read on FD 3, not stdin, or every prompt eats
-    # the next list line.
-    local id desc requires default
-    while IFS="$FS_U" read -r -u 3 id desc requires; do
-
-        # A capability may require another. It is offered only when that one is
-        # satisfied — selected earlier in this run, or already present. Order in
-        # the merged list therefore matters, exactly as it did before.
-        if [[ -n "$requires" && "$satisfied" != *" $requires "* ]]; then
-            if ! cap_is_present "$requires"; then
-                continue
-            fi
-            satisfied="${satisfied}${requires} "
-        fi
-
-        # With a preset chosen, ITS capability list is the default set — not the
-        # machine's prior selections, which the preset is explicitly replacing.
-        if [[ -n "$PRESET_ID" ]]; then
-            if [[ "$PRESET_CAPS" == *" $id "* ]]; then default="y"; else default="n"; fi
-        elif is_prior_selected "$id"; then
-            default="y"
-        else
-            default="n"
-        fi
-
-        if ! $REVIEW_ANSWERS; then
-            if [[ "$default" == "y" ]]; then
-                SELECTED_CAPABILITIES+=("$id")
-                satisfied="${satisfied}${id} "
-            fi
-            continue
-        fi
-
-        if ask_yn "  Enable ${desc}?" "$default"; then
-            SELECTED_CAPABILITIES+=("$id")
-            # So capabilities requiring this one are offered later in this run.
-            satisfied="${satisfied}${id} "
-        fi
-    done 3< <(merged_rows capabilities '.id, .desc, .requires')
-
-    # The loop's last status would otherwise abort main() under `set -e`
-    # after the last prompt but before write_machine.
-    return 0
-}
-
-# ─── Questions (single-select / free-text decisions) ─────────────────────────
-# Answers are written to machine.yml as `answers:`. The engine turns them into
-# play-scope vars via each question's `set_var:` / each option's `set:` payload.
-
-gather_answers() {
-    ANSWER_IDS=()
-    ANSWER_VALUES=()
-    [[ "$(merged_count questions)" -eq 0 ]] && return 0
-
-    echo
-    info "Setup decisions — press Enter to accept the shown default:"
-    echo
-
-    local id type prompt default options validate prior preset reply
-    while IFS="$FS_U" read -r -u 3 id type prompt default options validate; do
-        # Precedence: layer default, prior answer, then preset (choosing a preset
-        # this run is a deliberate "start from that").
-        prior="$(prior_answer "$id")"
-        [[ -n "$prior" ]] && default="$prior"
-        preset="$(preset_answer "$id")"
-        [[ -n "$preset" ]] && default="$preset"
-
-        if ! $REVIEW_ANSWERS; then
-            ANSWER_IDS+=("$id")
-            ANSWER_VALUES+=("$default")
-            continue
-        fi
-
-        case "$type" in
-            select)
-                reply="$(ask_select "$prompt" "$default" "$options")"
-                ;;
-            bool)
-                # Stored as the strings true/false so the engine's `| bool`
-                # filter reads them, and so machine.yml stays valid YAML.
-                local yn=n
-                [[ "$default" == "true" ]] && yn=y
-                if ask_yn "  ${prompt}?" "$yn"; then reply=true; else reply=false; fi
-                ;;
-            *)
-                reply="$(ask_text "$prompt" "$default" "$validate")"
-                ;;
-        esac
-
-        ANSWER_IDS+=("$id")
-        ANSWER_VALUES+=("$reply")
-    done 3< <(merged_rows questions '.id, .type, .desc, .default, (.options | join(",")), .validate')
-
-    # The loop's last status would otherwise abort main() under `set -e`
-    # after the last prompt but before write_machine.
-    return 0
-}
-
-# Numbered single-select. Prints the chosen value on stdout, so every prompt it
-# writes must go to stderr or it would be captured as part of the answer.
-ask_select() {
-    local prompt="$1" default="$2" options="$3"
-    local -a opts=()
-    local IFS=','
-    for o in $options; do opts+=("$o"); done
-    unset IFS
-
-    if [[ ${#opts[@]} -eq 0 ]]; then
-        printf '%s' "$default"
-        return 0
-    fi
-
-    local i n=1 marker
-    echo "  ${prompt}:" >&2
-    for i in "${opts[@]}"; do
-        marker=" "
-        [[ "$i" == "$default" ]] && marker="*"
-        echo "    ${marker} ${n}) ${i}" >&2
-        n=$((n + 1))
-    done
-
-    local reply idx
-    while true; do
-        read -rp "    Choice [${default}]: " reply
-        if [[ -z "$reply" ]]; then
-            printf '%s' "$default"
-            return 0
-        fi
-        # Accept either the number or the value itself.
-        if [[ "$reply" =~ ^[0-9]+$ ]]; then
-            idx=$((reply - 1))
-            if [[ $idx -ge 0 && $idx -lt ${#opts[@]} ]]; then
-                printf '%s' "${opts[$idx]}"
-                return 0
-            fi
-        else
-            for i in "${opts[@]}"; do
-                if [[ "$i" == "$reply" ]]; then
-                    printf '%s' "$i"
-                    return 0
-                fi
-            done
-        fi
-        echo "    Not one of the offered options." >&2
-    done
-}
-
-# Free-text prompt. `validate` (optional) is an ERE the answer must match; the
-# layer that declares the question owns the pattern, so bootstrap enforces a
-# shape without knowing what the value means.
-ask_text() {
-    local prompt="$1" default="$2" validate="${3:-}" reply
-    while true; do
-        read -rp "  ${prompt} [${default}]: " reply
-        reply="${reply:-$default}"
-        [[ -z "$validate" ]] && break
-        # Skip validating a templated default: bootstrap does not render Jinja, and
-        # the pattern would reject it (`{{ home_dir }}/Projects` has spaces inside
-        # the braces). The engine re-validates the rendered value on every apply.
-        [[ "$reply" == *'{{'*'}}'* ]] && break
-        [[ "$reply" =~ $validate ]] && break
-        # Prompts go to stderr: this function's stdout IS the answer.
-        warn "  '${reply}' does not match the expected format (${validate})" >&2
-    done
-    printf '%s' "$reply"
-}
-
-# ─── Write the machine file ──────────────────────────────────────────────────
-yaml_list() {
-    local key="$1"; shift
-    echo "${key}:"
-    if [[ $# -eq 0 ]]; then
-        echo "  []"
-    else
-        for item in "$@"; do
-            echo "  - $(yaml_quote "$item")"
-        done
-    fi
-}
-
-# The one writer of machine.yml; whichever section the caller does not supply is
-# carried across from disk, so neither phase blanks the other's work.
-#
-# $1 — optional file of `layers:` ENTRIES (as written by manage_layers). Omit it
-#      to keep the layers already on disk.
-machine_write() {
-    local layers_src="${1:-}"
-    mkdir -p "$(dirname "$MACHINE_FILE")"
-    local tmp; tmp="$(mktemp)"
-    {
-        echo "---"
-        echo "# This machine's declaration. Generated by bootstrap.sh — $(date +%Y-%m-%d)"
-        echo "# Re-run bootstrap.sh to update; prior answers are remembered."
-        echo
-        echo "# Content layers, in merge-priority order (higher wins on conflicts)."
-        echo "layers:"
-        if [[ -n "$layers_src" ]]; then
-            [[ -s "$layers_src" ]] && cat "$layers_src"
-        else
-            machine_existing_layers
-        fi
-        echo
-        echo "# Answers to the layers' questions. The engine turns each into play-scope"
-        echo "# vars via the question's set_var / the chosen option's set payload."
-        if [[ "$MACHINE_ANSWERS_LOADED" -eq 1 ]]; then
-            echo "answers:"
-            if [[ ${#ANSWER_IDS[@]} -eq 0 ]]; then
-                echo "  {}"
-            else
-                local _i
-                for _i in $(seq 0 $((${#ANSWER_IDS[@]} - 1))); do
-                    echo "  ${ANSWER_IDS[$_i]}: $(yaml_quote "${ANSWER_VALUES[$_i]}")"
-                done
-            fi
-            echo
-            echo "# Selection tokens. Packages, config, and gating are derived from the"
-            echo "# merged capability registry (the layers' capabilities) at apply time."
-            yaml_list selected_capabilities "${SELECTED_CAPABILITIES[@]+"${SELECTED_CAPABILITIES[@]}"}"
-        else
-            machine_existing_answers
-        fi
-    } > "$tmp"
-
-    mv "$tmp" "$MACHINE_FILE"
-    chmod 600 "$MACHINE_FILE"
-}
-
-# The `layers:` entries already on disk, re-indented under the key the caller
-# just printed. A `ref:` pin is carried over: dropping it would move a pinned
-# layer back to its default branch on the next sync. Empty output is valid.
-machine_existing_layers() {
-    [[ -f "$MACHINE_FILE" ]] || return 0
-    yq -r '.layers // [] | .[] | "  - name: \"" + .name + "\"\n    repo: \"" + .repo + "\"\n    priority: " + (.priority | tostring)
-           + (((.ref // "") | select(. != "") | "\n    ref: \"" + . + "\"") // "")' \
-        "$MACHINE_FILE" 2>/dev/null || true
-}
-
-# The answers/selections already on disk, for the Phase 1 write that happens
-# before they have been gathered.
-machine_existing_answers() {
-    if [[ -f "$MACHINE_FILE" ]]; then
-        yq -r '{"answers": (.answers // {}), "selected_capabilities": (.selected_capabilities // [])}' \
-            "$MACHINE_FILE" 2>/dev/null && return 0
-    fi
-    echo "answers: {}"
-    echo "selected_capabilities: []"
-}
-
-write_machine() {
-    info "Writing machine declaration to ${MACHINE_FILE}"
-    MACHINE_ANSWERS_LOADED=1
-    machine_write
-    ok "Machine declaration saved"
-}
-
 # ═════════════════════════════════════════════════════════════════════════════
-# PHASE 3 — Run Ansible
+# PHASE 3 — Apply
 # ═════════════════════════════════════════════════════════════════════════════
 
 run_playbook() {
-    echo
-    info "Installing the tenon command..."
-    "$RUNTIME_BIN/ansible-pull" \
-        -U "$REPO_URL" \
-        -C "$REPO_BRANCH" \
-        -d "$PULL_DIR" \
-        -e "@${MACHINE_FILE}" \
-        -e "tenon_layer_cache=${LAYER_CACHE}" \
-        -e "tenon_machine_file=${MACHINE_FILE}" \
-        -e "tenon_repo_url=${REPO_URL}" \
-        -e "tenon_repo_branch=${REPO_BRANCH}" \
-        --tags cli local.yml
-
-    # Only the command is rendered above; every run, this first one included, goes
-    # through it so it takes the lock and writes progress, history and state.
     local tenon="$TENON_BIN_DIR/tenon"
 
     echo
@@ -1150,14 +601,8 @@ collect_sudo_password() {
 # ═════════════════════════════════════════════════════════════════════════════
 # Main
 # ═════════════════════════════════════════════════════════════════════════════
-# The merge file lives for the whole run, so it cannot be cleaned per-function.
-# Remove it on any exit path.
-cleanup_merge_files() {
-    rm -f "${MERGED_FILE:-}"
-}
 
 main() {
-    trap cleanup_merge_files EXIT
     parse_args "$@"
 
     reattach_stdin
@@ -1185,26 +630,14 @@ main() {
     ensure_gh_auth
 
     # ── Phase 1 ──────────────────────────────────────────────────────────────
-    # Before manage_layers: a restored declaration brings its own layers.
+    # Before the layer prompts: a restored declaration brings its own layers.
     offer_restore
-    manage_layers
+    choose_layers
     clone_layers
 
     # ── Phase 2 ──────────────────────────────────────────────────────────────
-    load_merged
-    load_prior_machine
-    if [[ -n "$ANSWERS_FILE" ]]; then
-        load_answers_file "$ANSWERS_FILE"
-    else
-        if $HAS_PRIOR_MACHINE; then
-            ok "Found existing machine declaration at ${MACHINE_FILE} — using prior answers as defaults"
-            echo
-        fi
-        choose_preset
-        gather_answers
-        gather_optional_tools
-    fi
-    write_machine
+    render_cli
+    run_setup
     offer_backup
 
     # ── Phase 3 ──────────────────────────────────────────────────────────────

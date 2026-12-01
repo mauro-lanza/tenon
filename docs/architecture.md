@@ -83,13 +83,20 @@ call, as do `layers add|pin`, so the rules exist once.
 comments and blank lines, and quotes by heuristic. Its output is the canonical
 text, which `load_machine` plus `emit_machine` reproduce byte for byte (the
 fixed header carries no date, so a rewrite of a canonical file is a no-op). A
-file in another layout, such as the dated one bootstrap wrote, keeps its data and
+file in another layout, such as the dated one an older bootstrap wrote, keeps its data and
 takes the canonical layout on its next write. `write_machine` checks that the
 text parses back to the same data, writes a temp file in the same directory
 (mode 0600), fsyncs and `os.replace`s it, and refuses control characters. The
 reserved-key guard stays in the Ansible merge: the writer emits only the three
 top-level keys, and `answers` are values of declared questions, never var names.
-`bootstrap.sh` still writes its own copy until `tenon setup` replaces its prompts.
+
+`tenon setup` is the one place the questions are asked. Its prompts are plain
+stdin/stdout in `tenon_machine.py` (a bash prompt in `tenon.j2` would duplicate
+the module's validation and merge). Prompting takes no lock; through the CLI the
+module writes its plan to a file and `tenon.j2` records it with `setup-commit`
+under `run.lock`, as a child process. Starting values follow the precedence
+below (declared default, prior answer, preset); `--json` and `--answers` run
+without prompts, and a run that changes nothing writes nothing.
 
 A layer added or pinned is synced before it is recorded, so a bad repo, ref or
 `layer.yml` never reaches `machine.yml`; a failed pin syncs the previous ref again
@@ -130,7 +137,7 @@ so the engine hardcodes no package names or paths:
 - a capability may declare `requires: <id>`, and is then **offered** only when
   that one is selected earlier in the run or already present (via its
   `adopt_if_present` path). This replaced a hardcoded `command -v code` probe.
-  Note the scope: `requires` is a *menu* gate, enforced in `bootstrap.sh`
+  Note the scope: `requires` is a *menu* gate, enforced in `tenon setup`
   against the merged registry. The engine does not re-check it, so a
   `selected_capabilities` list that names a gated id — hand-edited, or carried
   in via `--answers` from an older machine — still installs it. That is
@@ -198,7 +205,7 @@ the platforms whose managers (`MANAGERS_<platform>`, kept equal to the profiles'
 `extensions:` (every platform) and the `platform:` of its config entries; nothing
 platform-specific means both. Each list is then narrowed by the capability's
 `requires` chain. `capabilities list` reports it as `platforms` and `offerable`.
-Bootstrap (menu, preset entries, question options via `implies:`, through the
+Bootstrap's layer prompts and `tenon setup` (menu, preset entries, question options via `implies:`, through the
 merge module), `capabilities
 select` (exit 64) and `lint` (a capability offerable nowhere, or a preset naming
 one) all use it; apply only warns about a selected capability that is not
@@ -277,14 +284,14 @@ and lives under `answers:` in `~/.config/tenon/machine.yml`.
 `implies` is the generic dependency edge: choosing an editor selects the
 capability that installs it.
 
-`validate` is checked in three places: Python `re` by `tenon answer` and again
-on apply (Ansible's `is match`, because machine.yml is editable by hand and an
-`--answers` file can come from anywhere), and bash ERE at the bootstrap prompt
-(the merge module only passes the pattern through). Until bootstrap's prompts move
-into the CLI, patterns must therefore use the subset all of them understand:
-`[^ @]`, `+`, `*`, `?`, `^`, `$`, `\.` are safe; POSIX names like `[[:space:]]`
-are bash-only and `\s`/`\d`/`\w` are Python-only. A pattern only one engine
-understands passes the prompt and fails every apply.
+`validate` is a Python regex everywhere: `tenon setup` and `tenon answer` check
+it with `re.match` and apply checks it again with Ansible's `is match` (so a
+hand-edited machine.yml or an `--answers` file is held to it too); no bash
+evaluates it, so a pattern needs no common subset and may use `\s`, `\d` or `\w`.
+It is `re.match`, anchored at the start only, with no POSIX classes such as
+`[[:space:]]`: the same rule at the prompt and on apply.
+A value containing `{{ … }}` is not checked at the prompt, because the engine
+renders it later and the pattern would reject the braces.
 
 Resolution order, all in `pre_tasks`:
 
@@ -356,7 +363,7 @@ reason.
 ## Presets
 
 A fresh machine faces ~50 capability prompts plus every question. Presets make
-that survivable: bootstrap offers the layers' `presets.yml` entries, and
+that survivable: `tenon setup` offers the layers' `presets.yml` entries, and
 declining "review every individual answer?" accepts the bundle wholesale.
 
 A preset is a **pure prefill**. It supplies the defaults the prompts start from
@@ -370,16 +377,17 @@ machine's prior answer, then the preset. The preset wins because choosing one on
 a re-run is a deliberate "start from that instead".
 
 Presets are read by one place, the merge module (`scripts/tenon_machine.py`), and
-used by `bootstrap.sh` and `tenon presets --json`. The engine has no concept of them.
+only by `tenon setup` and `tenon presets --json`; they are never persisted, and
+no engine role reads them.
 
 **Layer merge.** `scripts/tenon_machine.py merged` is the one implementation of the menu-side
-merge; `tenon questions|presets|answer` read the same output. It walks the manifest in descending priority (on a tie the later manifest
+merge; `tenon setup|questions|presets|answer` read the same output. It walks the manifest in descending priority (on a tie the later manifest
 entry first, as the engine lets it win), takes the first declaration of each id
 wholesale, and prints one JSON document: `capabilities`, `questions`, `presets`
-(each item carrying its winning `layer`) and `presets_dropped`. Bootstrap runs it
-with the runtime's Python, which has PyYAML because ansible-core depends on it,
-and reads the result with `yq`. The script is obtained like the other helpers
-(checkout, else raw URL) and is deployed next to them with the `cli` tag.
+(each item carrying its winning `layer`) and `presets_dropped`. The module runs with
+the runtime's Python, which has PyYAML because ansible-core depends on it. The script
+is obtained like the other helpers (checkout, else raw URL) and is deployed next to them
+with the `cli` tag.
 
 It filters for display only: capabilities the platform cannot offer are dropped,
 options implying one are hidden and a default on one moves to the first shown
@@ -403,12 +411,14 @@ an error: `tenon_machine.py merged` fails on one among the offerable
 capabilities, and `tenon_machine.py cycles` (run by lint with the runtime's
 Python, the winning layer's `requires` over every capability) on any.
 
-`bootstrap.sh --answers <file>` skips every prompt and takes the whole
-preference set from a file with the same shape `write_machine` emits — so a
-previous machine's `~/.config/tenon/machine.yml` works directly, and
-"rebuild this machine" is one command — the file names its own layers, so
-nothing has to guess
-which layers a machine wants.
+`tenon setup --answers <file>` (which `bootstrap.sh --answers <file>` passes
+through) skips every prompt and takes the whole preference set from a file with
+the same shape `emit_machine` writes — so a previous machine's
+`~/.config/tenon/machine.yml` works directly, and "rebuild this machine" is one
+command — the file names its own layers, so nothing has to guess which layers a
+machine wants. Nothing in it is required: answers to questions no layer declares
+are dropped (reported as `dropped`), unanswered questions keep their layer
+default at apply, and an empty file selects nothing.
 
 ## The engine's own runtime
 
@@ -477,15 +487,20 @@ execution model than production is testing something else.
 ## Runtime flow
 
 1. `bootstrap.sh` installs prerequisites and authenticates GitHub over SSH.
-2. The user defines the layers in `~/.config/tenon/machine.yml`.
+2. The user defines the layers (`tenon_machine.py setup --stage layers`, run by
+   bootstrap before the CLI exists) in `~/.config/tenon/machine.yml`.
 3. Layers are cloned to `~/.local/share/tenon/layers/<name>/`.
-4. `capabilities.yml` files are merged into the bootstrap menu; selections are
-   written to the same `machine.yml`.
-5. `bootstrap.sh` renders the `tenon` command (`ansible-pull --tags cli`: the
-   command and its helpers only), then runs the first apply through it, so that
-   run has the lock, progress, history and state files like every later one.
-   `tenon apply` owns the `ansible-pull` argument set from then on.
-6. Thereafter the scheduled agents refresh the orchestrator and the layer cache
+4. `bootstrap.sh` renders the `tenon` command (`ansible-pull --tags cli`: the
+   command and its helpers only). That play reads `machine.yml` and each layer's
+   `layer.yml`, so the layers must be recorded and cloned first; it needs no
+   answers, since a question without one takes its default.
+5. `tenon setup` merges the layers' `capabilities.yml`, `questions.yml` and
+   `presets.yml`, prompts, and writes the answers and selections to the same
+   `machine.yml`.
+6. `bootstrap.sh` runs the first apply through `tenon apply`, so that run has the
+   lock, progress, history and state files like every later one. `tenon apply`
+   owns the `ansible-pull` argument set from then on.
+7. Thereafter the scheduled agents refresh the orchestrator and the layer cache
    before every check, so drift covers layer content too.
 
 ### Bootstrap internals
@@ -496,14 +511,14 @@ execution model than production is testing something else.
   if it holds `local.yml` and `scripts/tenon-layers`; otherwise every
   consumer downloads what it needs. `bash <(curl ...)` resolves to `/dev/fd`
   and takes the same path.
-- **`--answers` rows use ASCII Unit Separator, not tab.** Tab is IFS
-  whitespace, so `read` collapses an empty middle field and shifts every later
-  column left.
+- **Bootstrap owns no prompt but its own yes/no questions.** The layer prompts
+  and everything after run in `scripts/tenon_machine.py`, fetched like the other
+  helpers and run with the pinned runtime's Python; `--answers FILE` is passed
+  through to both. `bootstrap.sh` stays one curl-able file, and it needs no
+  `yq` for any of this.
 - **The GitHub readiness probe is an SSH operation**, not `gh auth status`,
   which passes on a token-only login and then fails on clone with
   `Permission denied (publickey)`.
-- **Prompt loops read the merged JSON with `yq` per item**, never from a
-  redirected file, so a prompt's `read` cannot consume the next list line.
 
 ### Probes under `--check`
 

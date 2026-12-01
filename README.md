@@ -81,7 +81,7 @@ your-layer/
   layer.yml         # manifest (required): name, schema_version
   capabilities.yml  # selectable capability bundles (menu + config + adopt)
   questions.yml     # optional single-select/free-text machine decisions
-  presets.yml       # optional named starting points for the bootstrap prompts
+  presets.yml       # optional named starting points for the `tenon setup` prompts
   vars.yml          # optional variable values (the role interface)
   files/            # optional static files roles resolve by key
   templates/        # optional templates roles resolve by key

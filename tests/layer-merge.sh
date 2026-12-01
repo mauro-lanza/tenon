@@ -1,22 +1,14 @@
 #!/bin/bash
-# The layer merge exists twice: scripts/tenon_machine.py (the menus bootstrap.sh
+# The layer merge exists twice: scripts/tenon_machine.py (the menus `tenon setup`
 # offers) and the core role (the registries a run uses). Both are run over
 # tests/fixtures/merge and compared field by field, so a change to either is
 # checked against the other. Differences are listed in EXPECTED_DIFFERENCES.
-
-# shellcheck disable=SC2034 # globals consumed by the sourced bootstrap functions
-# shellcheck source-path=SCRIPTDIR/..
 
 set -uo pipefail
 
 cd "$(dirname "$0")/.." || exit 1
 REPO_ROOT="$PWD"
 PY="${TENON_PY:-python3}"
-
-export TENON_BOOTSTRAP_LIB=1
-# shellcheck source=bootstrap.sh
-source "$REPO_ROOT/bootstrap.sh"
-set +e
 
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
@@ -44,44 +36,24 @@ engine_merge() {
 merged_module "$FIXTURE/machine.yml" > "$WORK/module.json" || { echo "ERROR: the merge module failed" >&2; exit 1; }
 engine_merge "$FIXTURE/machine.yml" "$WORK/engine.json"
 
-# What bootstrap.sh itself ends up reading must be exactly the module's output, and its
-# accessors must read the real thing (not stubs).
-(
-    HOME="$WORK/home" HOMEBREW_PREFIX="$WORK/brew" MACHINE_FILE="$FIXTURE/machine.yml" LAYER_CACHE="$FIXTURE/cache"
-    load_merged >/dev/null 2>&1 && cp "$MERGED_FILE" "$WORK/bootstrap.json" || exit 1
-    rows="$(merged_rows capabilities '.id, .desc, .requires')"
-    [[ "$(head -n 1 <<<"$rows")" == "shared${FS_U}from high${FS_U}" ]] || { echo "ERROR: first capability row: $rows" >&2; exit 1; }
-    grep -qxF "gamma${FS_U}high gamma${FS_U}beta" <<<"$rows" || { echo "ERROR: a row lost an empty or filled field: $rows" >&2; exit 1; }
-    grep -qxF "quoted${FS_U}say \"hi\"${FS_U}" <<<"$rows" || { echo "ERROR: a double quote did not survive the rows: $rows" >&2; exit 1; }
-    grep -qxF "tab${FS_U}back\\slash${FS_U}" <<<"$rows" || { echo "ERROR: a backslash did not survive the rows: $rows" >&2; exit 1; }
-    [[ "$(merged_rows questions '.id, .default, (.options | join(","))' | head -n 2 | tail -n 1)" == "editor${FS_U}b${FS_U}a,b" ]] \
-        || { echo "ERROR: question rows are wrong" >&2; exit 1; }
-    for present in present-tight present-spaced brew-present; do
-        cap_is_present "$present" || { echo "ERROR: $present should be present" >&2; exit 1; }
-    done
-    for absent in absent shared no-such-capability; do
-        ! cap_is_present "$absent" || { echo "ERROR: $absent should not be present" >&2; exit 1; }
-    done
-    [[ "$(PRESET_ID=mid-preset preset_answer port)" == 8080 && "$(PRESET_ID=base preset_answer editor)" == b \
-        && -z "$(PRESET_ID=base preset_answer port)" ]] || { echo "ERROR: preset_answer is wrong" >&2; exit 1; }
-    cleanup_merge_files
-) || { echo "ERROR: bootstrap.sh load_merged or its accessors failed" >&2; exit 1; }
+# The module's menus carry what the prompts read: `present` (the capability's own
+# adopt_if_present, probed) and each preset's answers.
+for present in present-tight present-spaced brew-present; do
+    [[ "$(yq -p json -r ".capabilities[] | select(.id == \"$present\") | .present" "$WORK/module.json")" == true ]] \
+        || { echo "ERROR: $present should be present" >&2; exit 1; }
+done
+for absent in absent shared; do
+    [[ "$(yq -p json -r ".capabilities[] | select(.id == \"$absent\") | .present" "$WORK/module.json")" == false ]] \
+        || { echo "ERROR: $absent should not be present" >&2; exit 1; }
+done
+[[ "$(yq -p json -r '.presets[] | select(.id == "mid-preset") | .answers.port' "$WORK/module.json")" == 8080 \
+    && "$(yq -p json -r '.presets[] | select(.id == "base") | .answers.editor' "$WORK/module.json")" == b ]] \
+    || { echo "ERROR: preset answers are wrong" >&2; exit 1; }
 
-# Under `curl | bash` there is no checkout: the module and tenon-layers are downloaded, then removed.
-mkdir "$WORK/dl-tmp"
-(
-    HOME="$WORK/home" HOMEBREW_PREFIX="$WORK/brew" MACHINE_FILE="$FIXTURE/machine.yml" LAYER_CACHE="$FIXTURE/cache"
-    SCRIPT_DIR="" RAW_BASE="file://$REPO_ROOT" TMPDIR="$WORK/dl-tmp"
-    load_merged >/dev/null 2>&1 && cp "$MERGED_FILE" "$WORK/download.json"
-    cleanup_merge_files
-) || { echo "ERROR: load_merged failed from a download" >&2; exit 1; }
-cmp -s "$WORK/download.json" "$WORK/bootstrap.json" || { echo "ERROR: a downloaded module merged differently" >&2; exit 1; }
-[[ -z "$(find "$WORK/dl-tmp" -type f)" ]] || { echo "ERROR: load_merged left downloads behind" >&2; exit 1; }
-
-if ! "$PY" - "$WORK/module.json" "$WORK/bootstrap.json" "$WORK/engine.json" "$(uname -s)" "$WORK/home" "$WORK/brew" <<'PY'
+if ! "$PY" - "$WORK/module.json" "$WORK/engine.json" "$(uname -s)" "$WORK/home" "$WORK/brew" <<'PY'
 import json, re, sys
 
-module_f, bootstrap_f, engine_f, platform, home, brew = sys.argv[1:]
+module_f, engine_f, platform, home, brew = sys.argv[1:]
 
 def text(v):
     return str(v).lower() if isinstance(v, bool) else str(v)
@@ -105,9 +77,6 @@ EXPECTED_DIFFERENCES = {
 module = json.load(open(module_f, encoding="utf-8"))
 engine = json.load(open(engine_f, encoding="utf-8"))
 failures = []
-
-if json.load(open(bootstrap_f, encoding="utf-8")) != module:
-    failures.append("bootstrap.sh read something other than the module's output")
 
 mod_caps = {c["id"]: {"desc": c["desc"], "requires": c["requires"], "adopt_if_present": expand(c["adopt_if_present"])}
             for c in module["capabilities"]}
@@ -230,19 +199,13 @@ assert engine["capabilities"] == {} and engine["questions"] == {}, engine
 PY
 echo "  ok  empty capabilities.yml, questions.yml and presets.yml are empty in both merges"
 
-# A requires cycle is an error naming the cycle, in the module and so in bootstrap.
+# A requires cycle is an error naming the cycle.
 if cycle_out="$(merged_module "$FIXTURE/machine-cycle.yml" 2>&1)"; then
     echo "ERROR: the module accepted a requires cycle" >&2
     exit 1
 fi
 [[ "$cycle_out" == *"requires cycle: cyc-a -> cyc-b -> cyc-a"* ]] || { echo "ERROR: cycle reported wrongly: $cycle_out" >&2; exit 1; }
-if cycle_out="$(HOME="$WORK/home" MACHINE_FILE="$FIXTURE/machine-cycle.yml" LAYER_CACHE="$FIXTURE/cache" load_merged 2>&1)"; then
-    echo "ERROR: bootstrap.sh load_merged accepted a requires cycle" >&2
-    exit 1
-fi
-[[ "$cycle_out" == *"requires cycle: cyc-a -> cyc-b -> cyc-a"* && "$cycle_out" == *"Cannot merge the layers"* ]] \
-    || { echo "ERROR: bootstrap did not surface the cycle: $cycle_out" >&2; exit 1; }
-echo "  ok  a requires cycle fails the module and bootstrap, naming the cycle"
+echo "  ok  a requires cycle fails the module, naming the cycle"
 "$PY" scripts/tenon_machine.py cycles "$FIXTURE/cache/low" "$FIXTURE/cache/mid" "$FIXTURE/cache/high" \
     || { echo "ERROR: the winning layers' requires have no cycle, but cycles reported one" >&2; exit 1; }
 echo "  ok  cycles reads the winning layer's requires"
