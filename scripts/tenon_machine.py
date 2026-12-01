@@ -1,32 +1,216 @@
 #!/usr/bin/env python3
-"""Merge the layers' capabilities, questions and presets into the menus bootstrap.sh offers.
+"""Read and write machine.yml, and merge the layers' capabilities, questions and presets.
 
 Run with the pinned runtime's Python (PyYAML ships with ansible-core, which reads the same YAML 1.1).
-Output is JSON on stdout; an error is a message on stderr and a non-zero exit.
+Output is JSON on stdout; an error is a message on stderr and a non-zero exit (64 for a bad argument or value).
 """
 
 import argparse
 import json
+import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 import yaml
 
 SCHEMA = 1
+EXIT_USAGE = 64
 HOME_DIR = re.compile(r"\{\{\s*home_dir\s*\}\}")
 HOMEBREW_PREFIX = re.compile(r"\{\{\s*homebrew_prefix\s*\}\}")
+TEMPLATED = re.compile(r"\{\{.*\}\}")
+LAYER_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+LAYER_REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]*")
+LAYER_KEYS = ("name", "repo", "priority", "ref")
+MACHINE_KEYS = ("layers", "answers", "selected_capabilities")
+PLAIN_KEY = re.compile(r"[A-Za-z][A-Za-z0-9._-]*")
+YAML_WORDS = {"y", "n", "yes", "no", "on", "off", "true", "false", "null"}
+# Intentionally not bootstrap.sh's old dated header: a fixed text keeps a rewrite of an unchanged declaration a no-op.
+HEADER = """---
+# This machine's declaration, written by tenon. Change it with `tenon layers`, `tenon answer` and `tenon capabilities`.
+
+# Content layers, in merge-priority order (higher wins on conflicts).
+"""
+ANSWERS_HEADER = """
+# Answers to the layers' questions. The engine turns each into play-scope
+# vars via the question's set_var / the chosen option's set payload.
+"""
+SELECTED_HEADER = """
+# Selection tokens. Packages, config, and gating are derived from the
+# merged capability registry (the layers' capabilities) at apply time.
+"""
+
+
+class MachineError(Exception):
+    def __init__(self, message: str, code: int = 1):
+        super().__init__(message)
+        self.code = code
+
+
+@dataclass(frozen=True)
+class Layer:
+    name: str
+    repo: str
+    priority: int
+    ref: str = ""
+
+
+@dataclass(frozen=True)
+class Machine:
+    layers: tuple[Layer, ...]
+    answers: dict[str, str]
+    selected_capabilities: tuple[str, ...]
+
+
+def check_layer_name(name: str, code: int) -> None:
+    if not LAYER_NAME.fullmatch(name):
+        raise MachineError(f"Layer name '{name}' is invalid — use letters, digits, '.', '_', '-' (must not start with '.' or '-')", code)
+    if ".." in name:
+        raise MachineError(f"Layer name '{name}' must not contain '..'", code)
+
+
+def check_layer(layer: Layer, code: int) -> None:
+    """The one definition of a valid layer entry, failing with `code`; the name becomes a path segment and repo and ref reach `git`."""
+    check_layer_name(layer.name, code)
+    if not layer.repo:
+        raise MachineError(f"Layer '{layer.name}' is missing repo", code)
+    if layer.repo.startswith("-"):
+        raise MachineError(f"Layer '{layer.name}' repo must not start with '-'", code)
+    if layer.priority < 0:
+        raise MachineError(f"Layer '{layer.name}' priority must be a whole number of 0 or more", code)
+    if layer.ref and not LAYER_REF.fullmatch(layer.ref):
+        raise MachineError(f"Layer '{layer.name}' ref '{layer.ref}' is invalid — use a tag, branch or commit sha", code)
+
+
+def parse_layer(entry: Any, index: int, path: Path) -> Layer:
+    if not isinstance(entry, dict):
+        raise MachineError(f"{path}: layer entry {index} is not a mapping")
+    for key in entry:
+        if key not in LAYER_KEYS:
+            raise MachineError(f"{path}: layer entry {index} has unknown key '{key}' (allowed: {', '.join(LAYER_KEYS)}). Remove it from {path}.")
+    name = entry.get("name")
+    if not isinstance(name, str) or not name:
+        raise MachineError(f"Layer entry {index} is missing name")
+    priority = entry.get("priority")
+    if isinstance(priority, str) and re.fullmatch(r"[0-9]+", priority):
+        priority = int(priority)
+    if isinstance(priority, bool) or not isinstance(priority, int):
+        raise MachineError(f"Layer '{name}' priority must be a whole number of 0 or more")
+    repo, ref = entry.get("repo") or "", entry.get("ref") or ""
+    if isinstance(ref, (int, float)) and not isinstance(ref, bool):
+        ref = str(ref)
+    if not isinstance(repo, str):
+        raise MachineError(f"Layer '{name}' is missing repo")
+    if not isinstance(ref, str):
+        raise MachineError(f"Layer '{name}' ref '{ref}' is invalid — use a tag, branch or commit sha")
+    layer = Layer(name, repo, priority, ref)
+    check_layer(layer, 1)
+    return layer
+
+
+def load_machine(path: Path) -> Machine:
+    """machine.yml as a value; a missing file is an empty declaration."""
+    if not path.exists():
+        return Machine((), {}, ())
+    try:
+        document = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    except yaml.YAMLError as error:
+        raise MachineError(f"{path} is not valid YAML: {error}") from error
+    if not isinstance(document, dict):
+        raise MachineError(f"{path}: expected a mapping at the top level")
+    for key in document:
+        if key not in MACHINE_KEYS:
+            raise MachineError(f"{path}: unknown key '{key}' (machine.yml holds only {', '.join(MACHINE_KEYS)}). Remove it from {path}.")
+    layers, answers, selected = document.get("layers") or [], document.get("answers") or {}, document.get("selected_capabilities") or []
+    if not isinstance(layers, list) or not isinstance(selected, list) or not isinstance(answers, dict):
+        raise MachineError(f"{path}: layers and selected_capabilities must be lists, answers a mapping")
+    parsed = tuple(parse_layer(entry, index, path) for index, entry in enumerate(layers))
+    names = [layer.name for layer in parsed]
+    for name in names:
+        if names.count(name) > 1:
+            raise MachineError(f"Duplicate layer name in manifest: {name}")
+    return Machine(parsed, {str(k): text(v) for k, v in answers.items()}, tuple(str(c) for c in selected))
+
+
+def quoted(value: str) -> str:
+    if any(ord(c) < 32 or ord(c) == 127 for c in value):
+        raise MachineError(f"{value!r} contains a control character", EXIT_USAGE)
+    return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def answer_key(key: str) -> str:
+    return key if PLAIN_KEY.fullmatch(key) and key.lower() not in YAML_WORDS else quoted(key)
+
+
+def machine_model(machine: Machine) -> dict[str, Any]:
+    return {
+        "layers": [{"name": l.name, "repo": l.repo, "priority": l.priority, **({"ref": l.ref} if l.ref else {})} for l in machine.layers],
+        "answers": dict(machine.answers),
+        "selected_capabilities": list(machine.selected_capabilities),
+    }
+
+
+def emit_machine(machine: Machine) -> str:
+    """The canonical text of machine.yml, which `load_machine` and this function round-trip byte for byte."""
+    lines = [HEADER]
+    if machine.layers:
+        lines.append("layers:\n")
+        for layer in machine.layers:
+            lines += [f"  - name: {quoted(layer.name)}\n", f"    repo: {quoted(layer.repo)}\n", f"    priority: {layer.priority}\n"]
+            if layer.ref:
+                lines.append(f"    ref: {quoted(layer.ref)}\n")
+    else:
+        lines.append("layers: []\n")
+    lines.append(ANSWERS_HEADER)
+    if machine.answers:
+        lines.append("answers:\n")
+        lines += [f"  {answer_key(key)}: {quoted(value)}\n" for key, value in machine.answers.items()]
+    else:
+        lines.append("answers: {}\n")
+    lines.append(SELECTED_HEADER)
+    if machine.selected_capabilities:
+        lines.append("selected_capabilities:\n")
+        lines += [f"  - {quoted(capability)}\n" for capability in machine.selected_capabilities]
+    else:
+        lines.append("selected_capabilities: []\n")
+    return "".join(lines)
+
+
+def write_machine(path: Path, machine: Machine) -> None:
+    """Replace machine.yml atomically with mode 0600, after checking the text parses back to the same data.
+
+    A symlinked machine.yml is written through: the temp file lives in the target's directory and the link survives.
+    """
+    content = emit_machine(machine)
+    try:
+        parsed = yaml.safe_load(content)
+    except yaml.YAMLError as error:
+        raise MachineError(f"cannot write {path}: the declaration is not representable as YAML ({error})", EXIT_USAGE) from error
+    if parsed != machine_model(machine):
+        raise MachineError(f"cannot write {path}: the text does not parse back to the same declaration", EXIT_USAGE)
+    target = path.resolve()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    handle, scratch = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.")
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8") as scratch_file:
+            scratch_file.write(content)
+            scratch_file.flush()
+            os.fsync(scratch_file.fileno())
+        os.replace(scratch, target)
+    except BaseException:
+        Path(scratch).unlink(missing_ok=True)
+        raise
 
 
 def layer_dirs_by_priority(manifest: Path, cache: Path) -> list[Path]:
     """Highest priority first; on a tie the later manifest entry first, as the engine lets it win."""
-    layers = (yaml.safe_load(manifest.read_text(encoding="utf-8")) or {}).get("layers") or []
-    for layer in layers:
-        if not layer.get("name") or not isinstance(layer.get("priority"), int):
-            sys.exit(f"{manifest}: every layer needs a name and a numeric priority, got {layer}")
-    return [cache / layer["name"] for layer in reversed(sorted(layers, key=lambda layer: layer["priority"]))]
+    layers = load_machine(manifest).layers
+    return [cache / layer.name for layer in reversed(sorted(layers, key=lambda layer: layer.priority))]
 
 
 def merge_layer_file(layers: list[Path], filename: str, key: str) -> list[dict[str, Any]]:
@@ -49,12 +233,17 @@ def merge_layer_file(layers: list[Path], filename: str, key: str) -> list[dict[s
     return list(merged.values())
 
 
+def layers_script_env() -> dict[str, str]:
+    """The environment tenon-layers needs to find this runtime and this module."""
+    return {**os.environ, "TENON_RUNTIME_PY": sys.executable, "TENON_MACHINE_MODULE": str(Path(__file__).resolve())}
+
+
 def unofferable_ids(layers_script: Path, manifest: Path, cache: Path, platform: str) -> set[str]:
     """Capabilities `tenon-layers capabilities list` marks as not offerable on the platform."""
     listing = subprocess.run(
         ["/bin/bash", str(layers_script), "capabilities", "list",
          "--manifest", str(manifest), "--cache", str(cache), "--platform", platform],
-        capture_output=True, text=True, check=False,
+        capture_output=True, text=True, check=False, env=layers_script_env(),
     )
     if listing.returncode != 0:
         sys.exit(f"Cannot read the capability registry:\n{listing.stderr}")
@@ -195,8 +384,191 @@ def cycles(args: argparse.Namespace) -> None:
     fail_on_requires_cycle(capabilities)
 
 
+def declared_ids(layer: Path) -> tuple[set[str], set[str]]:
+    """Ids a layer's questions.yml and capabilities.yml declare, on any platform; an unreadable file is an error, never an empty one."""
+    found = []
+    for filename, key in (("questions.yml", "questions"), ("capabilities.yml", "capabilities")):
+        path = layer / filename
+        ids: set[str] = set()
+        if path.is_file():
+            try:
+                document = yaml.safe_load(path.read_text(encoding="utf-8"))
+            except yaml.YAMLError as error:
+                raise MachineError(f"{path} is not valid YAML, so removal cannot tell what stays declared; nothing was changed: {error}") from error
+            if document is not None and not isinstance(document, dict):
+                raise MachineError(f"{path} has no '{key}' list, so removal cannot tell what stays declared; nothing was changed")
+            entries = (document or {}).get(key)
+            if not isinstance(entries or [], list):
+                raise MachineError(f"{path} has no '{key}' list, so removal cannot tell what stays declared; nothing was changed")
+            ids = {str(entry["id"]) for entry in entries or [] if isinstance(entry, dict) and entry.get("id")}
+        found.append(ids)
+    return found[0], found[1]
+
+
+def layer_row(layer: Layer) -> dict[str, Any]:
+    return {"name": layer.name, "repo": layer.repo, "priority": layer.priority, "ref": layer.ref or None}
+
+
+def report(args: argparse.Namespace, payload: dict[str, Any], summary: str) -> None:
+    print(json.dumps({"schema": SCHEMA, **payload}) if args.json else summary)
+
+
+def find_layer(machine: Machine, name: str) -> Layer:
+    for layer in machine.layers:
+        if layer.name == name:
+            return layer
+    raise MachineError(f"No layer named '{name}' in the manifest", EXIT_USAGE)
+
+
+def sync_layer(args: argparse.Namespace, layer: Layer) -> None:
+    """Sync one layer through tenon-layers, which also checks its layer.yml; raises with the reason on failure."""
+    with tempfile.TemporaryDirectory() as scratch:
+        single = Path(scratch) / "manifest.yml"
+        write_machine(single, Machine((layer,), {}, ()))
+        result = subprocess.run(
+            ["/bin/bash", str(args.layers_script), "sync", "--manifest", str(single), "--cache", str(args.cache),
+             "--schema-version", str(args.schema_version)],
+            capture_output=True, text=True, check=False, env=layers_script_env(),
+        )
+    if result.returncode != 0:
+        reason = (result.stderr.strip().splitlines() or ["tenon-layers sync failed"])[-1].removeprefix("ERROR: ")
+        raise MachineError(reason)
+
+
+def layers_list(args: argparse.Namespace) -> None:
+    rows = [{**layer_row(layer), "synced": (args.cache / layer.name / ".git").is_dir()}
+            for layer in sorted(load_machine(args.manifest).layers, key=lambda layer: layer.priority)]
+    summary = "\n".join(f"{r['name']} (priority {r['priority']}{', ref ' + r['ref'] if r['ref'] else ''}) -> {r['repo']}" for r in rows)
+    report(args, {"layers": rows}, summary or "No layers.")
+
+
+def layers_add(args: argparse.Namespace) -> None:
+    machine = load_machine(args.manifest)
+    if any(layer.name == args.name for layer in machine.layers):
+        raise MachineError(f"Layer '{args.name}' is already in the manifest", EXIT_USAGE)
+    priority = args.priority if args.priority is not None else max((layer.priority for layer in machine.layers), default=0) + 10
+    layer = Layer(args.name, args.repo, priority, args.ref or "")
+    check_layer(layer, EXIT_USAGE)
+    try:
+        sync_layer(args, layer)
+    except MachineError:
+        shutil.rmtree(args.cache / layer.name, ignore_errors=True)
+        raise
+    write_machine(args.manifest, replace(machine, layers=machine.layers + (layer,)))
+    report(args, {"layer": {**layer_row(layer), "synced": True}}, f"Added layer '{layer.name}' (priority {layer.priority}).")
+
+
+def layers_pin(args: argparse.Namespace) -> None:
+    if args.unpin == (args.ref is not None):
+        raise MachineError("give either a REF or --unpin", EXIT_USAGE)
+    machine = load_machine(args.manifest)
+    current = find_layer(machine, args.name)
+    pinned = replace(current, ref=args.ref or "")
+    check_layer(pinned, EXIT_USAGE)
+    try:
+        sync_layer(args, pinned)
+    except MachineError as error:
+        try:
+            sync_layer(args, current)
+        except MachineError:
+            raise MachineError(f"{error}; the previous ref could not be restored, run `tenon layers sync`") from error
+        raise
+    write_machine(args.manifest, replace(machine, layers=tuple(pinned if layer.name == pinned.name else layer for layer in machine.layers)))
+    report(args, {"layer": {**layer_row(pinned), "synced": True}},
+           f"Layer '{pinned.name}' pinned to {pinned.ref}." if pinned.ref else f"Layer '{pinned.name}' follows its branch.")
+
+
+def layers_remove(args: argparse.Namespace) -> None:
+    machine = load_machine(args.manifest)
+    removed = find_layer(machine, args.name)
+    remaining = tuple(layer for layer in machine.layers if layer != removed)
+    unsynced = [layer.name for layer in remaining if not (args.cache / layer.name).is_dir()]
+    if unsynced:
+        raise MachineError(f"Layer(s) {', '.join(unsynced)} are not synced; run `tenon layers sync` so removal can tell what stays declared")
+    still_declared = [set(), set()]
+    for layer in remaining:
+        for kept, ids in zip(still_declared, declared_ids(args.cache / layer.name)):
+            kept |= ids
+    removed_questions = {q["id"] for q in merge_layer_file([args.cache / removed.name], "questions.yml", "questions")}
+    removed_capabilities = {c["id"] for c in merge_layer_file([args.cache / removed.name], "capabilities.yml", "capabilities")}
+    gone_questions, gone_capabilities = removed_questions - still_declared[0], removed_capabilities - still_declared[1]
+    pruned_answers = [key for key in machine.answers if key in gone_questions]
+    pruned_capabilities = [capability for capability in machine.selected_capabilities if capability in gone_capabilities]
+    write_machine(args.manifest, Machine(
+        remaining,
+        {key: value for key, value in machine.answers.items() if key not in gone_questions},
+        tuple(capability for capability in machine.selected_capabilities if capability not in gone_capabilities),
+    ))
+    cache_dir = args.cache / removed.name
+    cache_deleted = cache_dir.is_dir()
+    if cache_deleted:
+        shutil.rmtree(cache_dir)
+    report(args, {"removed": removed.name, "cache_deleted": cache_deleted,
+                  "pruned": {"answers": pruned_answers, "capabilities": pruned_capabilities}},
+           f"Removed layer '{removed.name}'; pruned {len(pruned_answers)} answer(s) and {len(pruned_capabilities)} selection(s).")
+
+
+def questions(args: argparse.Namespace) -> None:
+    answers = load_machine(args.manifest).answers
+    rows = [{**q, "answer": answers.get(q["id"])} for q in merged(args)["questions"]]
+    report(args, {"questions": rows}, "\n".join(f"{r['id']} [{r['type']}] = {r['answer'] if r['answer'] is not None else r['default'] + ' (default)'}" for r in rows) or "No questions.")
+
+
+def presets(args: argparse.Namespace) -> None:
+    menus = merged(args)
+    report(args, {"presets": menus["presets"], "dropped": menus["presets_dropped"]},
+           "\n".join(f"{p['id']}: {p['desc']}" for p in menus["presets"]) or "No presets.")
+
+
+def check_answer(question: dict[str, Any], value: str) -> None:
+    """Stricter than apply: apply never checks a bool's value, and a select's options here exclude those implying a capability this platform cannot offer."""
+    kind, key = question["type"], question["id"]
+    if kind == "select" and value not in question["options"]:
+        raise MachineError(f"'{value}' is not one of the options for '{key}': {', '.join(question['options'])}", EXIT_USAGE)
+    if kind == "bool" and value not in ("true", "false"):
+        raise MachineError(f"'{key}' takes true or false, got '{value}'", EXIT_USAGE)
+    pattern = question["validate"]
+    if kind in ("text", "path") and pattern and not TEMPLATED.search(value):
+        try:
+            matches = re.match(pattern, value)
+        except re.error as error:
+            raise MachineError(f"the pattern of question '{key}' is not a valid regex: {error}") from error
+        if not matches:
+            raise MachineError(f"'{value}' does not match the pattern its layer declares for '{key}' ({pattern})", EXIT_USAGE)
+
+
+def answer(args: argparse.Namespace) -> None:
+    declared = {q["id"]: q for q in merged(args)["questions"]}
+    if args.key not in declared:
+        raise MachineError(f"No layer declares a question '{args.key}'", EXIT_USAGE)
+    check_answer(declared[args.key], args.value)
+    machine = load_machine(args.manifest)
+    write_machine(args.manifest, replace(machine, answers={**machine.answers, args.key: args.value}))
+    report(args, {"id": args.key, "value": args.value}, f"{args.key} = {args.value}")
+
+
+def change_selection(args: argparse.Namespace, add: bool) -> None:
+    machine = load_machine(args.manifest)
+    ids = list(dict.fromkeys(args.ids))
+    current = machine.selected_capabilities
+    selected = current + tuple(i for i in ids if i not in current) if add else tuple(c for c in current if c not in ids)
+    write_machine(args.manifest, replace(machine, selected_capabilities=selected))
+
+
+def validate(args: argparse.Namespace) -> None:
+    """Fail unless every layer entry of the manifest is valid; the check tenon-layers sync runs before touching git."""
+    load_machine(args.manifest)
+
+
+class ArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> NoReturn:
+        self.print_usage(sys.stderr)
+        print(f"{self.prog}: error: {message}", file=sys.stderr)
+        sys.exit(EXIT_USAGE)
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     merge = commands.add_parser("merged", help="the merged capabilities, questions and presets, as bootstrap.sh offers them")
     merge.add_argument("--manifest", type=Path, required=True)
@@ -208,8 +580,49 @@ def main() -> None:
     check = commands.add_parser("cycles", help="fail on a requires cycle; layer directories in ascending priority, the last winning")
     check.add_argument("layers", type=Path, nargs="+")
     check.set_defaults(run=cycles)
+
+    manifest_only = ArgumentParser(add_help=False)
+    manifest_only.add_argument("--manifest", type=Path, required=True)
+    environment = ArgumentParser(add_help=False, parents=[manifest_only])
+    environment.add_argument("--cache", type=Path, required=True)
+    environment.add_argument("--layers-script", type=Path, required=True)
+    environment.add_argument("--schema-version", type=int, required=True)
+    environment.add_argument("--platform", required=True)
+    environment.add_argument("--homebrew-prefix", required=True)
+    environment.add_argument("--json", action="store_true")
+
+    def command(name: str, parents: list[ArgumentParser], run: Any, summary: str) -> argparse.ArgumentParser:
+        sub = commands.add_parser(name, parents=parents, help=summary)
+        sub.set_defaults(run=run)
+        return sub
+
+    command("layers-list", [environment], layers_list, "the manifest's layers, lowest priority first")
+    add = command("layers-add", [environment], layers_add, "add a layer, syncing it first")
+    add.add_argument("name")
+    add.add_argument("repo")
+    add.add_argument("--priority", type=int)
+    add.add_argument("--ref")
+    pin = command("layers-pin", [environment], layers_pin, "pin a layer to a tag, branch or sha, or follow its branch again")
+    pin.add_argument("name")
+    pin.add_argument("ref", nargs="?")
+    pin.add_argument("--unpin", action="store_true")
+    command("layers-remove", [environment], layers_remove, "remove a layer, its cache and what only it declared").add_argument("name")
+    command("questions", [environment], questions, "the merged questions with this machine's answers")
+    command("presets", [environment], presets, "the merged presets, read-only")
+    reply = command("answer", [environment], answer, "record the answer to a question")
+    reply.add_argument("key")
+    reply.add_argument("value")
+    command("select", [manifest_only], lambda args: change_selection(args, add=True), "add capability ids to the selection").add_argument("ids", nargs="+")
+    command("deselect", [manifest_only], lambda args: change_selection(args, add=False), "remove capability ids from the selection").add_argument("ids", nargs="+")
+    command("validate", [manifest_only], validate, "check every layer entry of the manifest")
+    command("layer-name", [], lambda args: check_layer_name(args.name, EXIT_USAGE), "check a layer name").add_argument("name")
+
     args = parser.parse_args()
-    args.run(args)
+    try:
+        args.run(args)
+    except MachineError as error:
+        print(f"ERROR: {error}", file=sys.stderr)
+        sys.exit(error.code)
 
 
 if __name__ == "__main__":

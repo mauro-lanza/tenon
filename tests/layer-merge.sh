@@ -255,6 +255,6 @@ if bad_out="$(merged_module "$FIXTURE/machine-nopriority.yml" 2>&1)"; then
     echo "ERROR: the module accepted a layer without a priority" >&2
     exit 1
 fi
-[[ "$bad_out" == *"needs a name and a numeric priority"* && "$bad_out" != *Traceback* ]] \
+[[ "$bad_out" == *"priority must be a whole number"* && "$bad_out" != *Traceback* ]] \
     || { echo "ERROR: a missing priority was reported wrongly: $bad_out" >&2; exit 1; }
 echo "  ok  a manifest without layers is an empty menu; a layer without a priority is a clear error"

@@ -6,11 +6,9 @@ layers:
   - name: base
     repo: git@github.com:example/base.git
     priority: 10
-    private: false
   - name: override
     repo: git@github.com:example/override.git
     priority: 20
-    private: true
 
 # Answers to the layers' questions. `editor` is answered; `unanswered` is not
 # (it must fall back to its declared default); `phantom` refers to a question no

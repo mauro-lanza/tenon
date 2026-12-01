@@ -92,6 +92,7 @@ fi
 PULL_DIR="{{ tenon_pull_dir }}"
 BIN_DIR="{{ tenon_bin_dir }}"
 LAYER_SYNC="${BIN_DIR}/tenon-layers"
+MACHINE_MODULE="${BIN_DIR}/tenon_machine.py"
 MACHINE_SYNC="${BIN_DIR}/tenon-machine"
 CONNECTIVITY_TIMEOUT={{ drift_correction_connectivity_timeout }}
 # expanduser: a human answers this path, and `~` does not expand inside a quoted
@@ -281,6 +282,18 @@ tenon — operate this machine's configuration.
   capture [args]   Diff live macOS defaults against the declared values.
 {% endif %}
   layers sync      Refresh the content-layer cache.
+  layers list [--json]
+                   The layers of this machine's declaration, lowest priority first.
+  layers add NAME REPO [--priority N] [--ref REF] [--json]
+                   Sync a layer, then add it (priority defaults to the highest + 10).
+  layers pin NAME REF|--unpin [--json]
+                   Hold a layer at a tag, branch or sha, or return it to its branch.
+  layers remove NAME [--json]
+                   Remove a layer and its cache, and the answers and selections only it declared.
+  questions [--json]  The layers' questions with this machine's answers.
+  answer KEY VALUE [--json]
+                   Record the answer to a question; refuses a value its question does not allow.
+  presets [--json] The layers' presets (a prefill, never stored).
   capabilities --json | select ID... | deselect ID...
                    List the capability registry; edit machine.yml's selection (runs nothing).
   layers lint      Check that layer cross-references actually resolve.
@@ -295,7 +308,7 @@ EOF
 # Every mode does this, including `apply`.
 sync_layers() {
     [[ -f "$MACHINE_FILE" && -n "$LAYER_CACHE" ]] || return 0
-    "$LAYER_SYNC" sync --manifest "$MACHINE_FILE" --cache "$LAYER_CACHE" \
+    TENON_RUNTIME_PY="$RUNTIME_PY" "$LAYER_SYNC" sync --manifest "$MACHINE_FILE" --cache "$LAYER_CACHE" \
         --schema-version {{ tenon_schema_version }}
 }
 
@@ -1187,7 +1200,7 @@ has_arg() {
 
 cmd_layers_new() {
     local lname="${1:-}" ldir="${2:-}" src="${PULL_DIR}/examples/example-layer"
-    [[ "$lname" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] \
+    "$RUNTIME_PY" "$MACHINE_MODULE" layer-name "$lname" 2>/dev/null \
         || { echo "Usage: tenon layers new NAME [DIR]  (NAME: letters, digits, . _ -)" >&2; return 64; }
     [[ -n "$ldir" ]] || ldir="./${lname}"
     [[ -d "$src" ]] || { echo "No reference layer at ${src}; run \`tenon apply\` first." >&2; return 1; }
@@ -1202,6 +1215,10 @@ cmd_layers() {
     local sub="${1:-}"
     [[ $# -gt 0 ]] && shift
     [[ "$sub" == "new" ]] && { cmd_layers_new "$@"; return; }
+    case "$sub" in
+        list) machine_module layers-list "$@"; return ;;
+        add|pin|remove) machine_module_locked "layers-${sub}" "$@"; return ;;
+    esac
     local -a args=("$@")
 
     if [[ "$sub" == "sync" || "$sub" == "lint" ]]; then
@@ -1225,14 +1242,32 @@ cmd_capabilities() {
     [[ $# -gt 0 ]] && shift
     case "$sub" in
         --json|list) sub=list ;;
-        select|deselect) ;;
+        select|deselect) require_lock || return $? ;;
         *)
             printf '%s\n' "Usage: tenon capabilities --json | select ID... | deselect ID..." >&2
             return 64 ;;
     esac
-    "$LAYER_SYNC" capabilities "$sub" --manifest "$MACHINE_FILE" --cache "$LAYER_CACHE" \
+    TENON_RUNTIME_PY="$RUNTIME_PY" "$LAYER_SYNC" capabilities "$sub" --manifest "$MACHINE_FILE" --cache "$LAYER_CACHE" \
         --homebrew-prefix {{ tenon_platform.homebrew_prefix | quote }} --platform {{ tenon_platform.name | quote }} "$@"
 }
+
+# The machine.yml commands live in scripts/tenon_machine.py. Writers hold run.lock
+# like any run, so two of them cannot interleave their read-modify-write; the
+# module runs as a child so the lock is released when this script exits.
+machine_module() {
+    "$RUNTIME_PY" "$MACHINE_MODULE" "$1" --manifest "$MACHINE_FILE" --cache "$LAYER_CACHE" \
+        --layers-script "$LAYER_SYNC" --schema-version {{ tenon_schema_version }} \
+        --platform {{ tenon_platform.name | quote }} --homebrew-prefix {{ tenon_platform.homebrew_prefix | quote }} "${@:2}"
+}
+
+machine_module_locked() {
+    require_lock || return $?
+    machine_module "$@"
+}
+
+cmd_questions() { machine_module questions "$@"; }
+cmd_presets() { machine_module presets "$@"; }
+cmd_answer() { machine_module_locked answer "$@"; }
 
 # ─── Dispatch ────────────────────────────────────────────────────────────────
 COMMAND="${1:-}"
@@ -1256,6 +1291,9 @@ case "$COMMAND" in
 {% endif %}
     layers)             cmd_layers "$@" ;;
     capabilities)       cmd_capabilities "$@" ;;
+    questions)          cmd_questions "$@" ;;
+    presets)            cmd_presets "$@" ;;
+    answer)             cmd_answer "$@" ;;
     _scheduled-check)   run_scheduled check "$@" ;;
     _scheduled-upgrade) run_scheduled upgrade "$@" ;;
     -h|--help|help|"")  usage ;;

@@ -7,7 +7,7 @@ shopt -s extglob
 
 # Section names, in run order. Each is a function of the same name with `-`
 # turned into `_`, defined below.
-SECTIONS=(shellcheck bootstrap layer-merge templates syntax contract machine run-state
+SECTIONS=(shellcheck bootstrap layer-merge templates syntax contract machine machine-cli run-state
           manifest progress roles runner negative layers agreement ansible-lint)
 
 verbose="${TENON_CHECK_VERBOSE:-0}"
@@ -449,6 +449,13 @@ diff -q tests/fixtures/machine.yml "$cs_m_tmp/out.yml" >/dev/null || {
 cs_m_expect_failure "Refusing to overwrite" pull alpha "$cs_m_tmp/out.yml" "${cs_m_flags[@]}"
 cs_m_expect_failure "No backup named" pull nonexistent "$cs_m_tmp/x.yml" "${cs_m_flags[@]}"
 echo "  ok  push, idempotent re-push, list, names, pull, and both refusals"
+}
+
+# The one writer of machine.yml (tenon_machine.py) and the commands over it, through
+# the rendered runner; see the header of tests/machine-cli.sh.
+section_machine_cli() {
+echo "==> machine.yml writer and commands"
+TENON_PY="$TENON_PY" ./tests/machine-cli.sh
 }
 
 # The state file is a consumed interface (`tenon status`, and a UI later).

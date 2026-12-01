@@ -125,6 +125,8 @@
       changed_when: true
       failed_when: false
       check_mode: false
+      environment:
+        TENON_RUNTIME_PY: "{{ ansible_playbook_python }}"
       when:
         - _cs_layer_git.results | rejectattr('stat.exists') | list | length == 0
         - >-

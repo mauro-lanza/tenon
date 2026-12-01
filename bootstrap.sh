@@ -512,10 +512,14 @@ offer_backup() {
 # Clone/update each layer into the stable layer cache.
 clone_layers() {
     [[ ! -f "$MACHINE_FILE" ]] && return
-    run_repo_script scripts/tenon-layers sync \
+    local module rc=0
+    module="$(fetch_repo_file scripts/tenon_machine.py)" || return 1
+    TENON_RUNTIME_PY="$RUNTIME_PY" TENON_MACHINE_MODULE="$module" run_repo_script scripts/tenon-layers sync \
         --manifest "$MACHINE_FILE" \
         --cache "$LAYER_CACHE" \
-        --schema-version "$SCHEMA_VERSION_MAX"
+        --schema-version "$SCHEMA_VERSION_MAX" || rc=$?
+    [[ -n "$SCRIPT_DIR" && "$module" == "$SCRIPT_DIR/"* ]] || rm -f "$module"
+    [[ "$rc" -eq 0 ]] || return "$rc"
     ok "All layers fetched to ${LAYER_CACHE}"
 }
 

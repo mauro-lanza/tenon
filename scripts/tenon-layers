@@ -5,7 +5,8 @@ PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:${PATH:-}"
 
 # Lint runs the layer merge module with the engine runtime's Python; `tenon` exports its own path.
 RUNTIME_PY="${TENON_RUNTIME_PY:-$HOME/.local/share/tenon/runtime/tools/ansible-core/bin/python}"
-MACHINE_MODULE="$(dirname "${BASH_SOURCE[0]}")/tenon_machine.py"
+# bootstrap.sh runs this script from a download and points the override at its own copy of the module.
+MACHINE_MODULE="${TENON_MACHINE_MODULE:-$(dirname "${BASH_SOURCE[0]}")/tenon_machine.py}"
 
 usage() {
     cat <<'EOF'
@@ -16,8 +17,8 @@ Usage:
 
 capabilities  list prints the merged registry as JSON, with `offerable` for --platform
       (default: this machine); select/deselect edit selected_capabilities in the
-      manifest (machine.yml) and install or remove nothing. select refuses (64) an id
-      that is not offerable on the platform.
+      manifest (machine.yml) through tenon_machine.py and install or remove nothing.
+      select refuses (64) an id that is not offerable on the platform.
 
 sync  Synchronize content layers from a manifest into the layer cache. Repo URLs
       are used as written; a scheme-less github.com:owner/repo becomes SSH.
@@ -36,6 +37,12 @@ EOF
 log() { printf '%s\n' "$*"; }
 warn() { printf 'WARN: %s\n' "$*" >&2; }
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+
+# Layer entries are validated, and machine.yml written, by tenon_machine.py alone.
+machine_module() {
+    [[ -x "$RUNTIME_PY" ]] || die "the engine runtime ($RUNTIME_PY) is missing; run \`tenon apply --tags runtime\`"
+    "$RUNTIME_PY" "$MACHINE_MODULE" "$@"
+}
 
 # Normalize a manifest repo URL. A scheme-less `github.com:owner/repo` is
 # completed to SSH — it is not a usable URL as written, so there is no intent to
@@ -77,36 +84,6 @@ schema_problem() {
     fi
 }
 
-validate_manifest_entry() {
-    local manifest="$1" index="$2" seen_names="$3"
-    local name repo priority
-
-    name="$(yq -r ".layers[$index].name // \"\"" "$manifest")"
-    repo="$(yq -r ".layers[$index].repo // \"\"" "$manifest")"
-    priority="$(yq -r ".layers[$index].priority // \"\"" "$manifest")"
-
-    [[ -n "$name" ]] || die "Layer entry $index is missing name"
-    # The name becomes a path segment ("$cache/$name") and is interpolated into
-    # Ansible paths, so restrict it to a safe token. Without this, `../../.ssh`
-    # clones a repo over an arbitrary directory, and a name containing spaces
-    # silently word-splits in bootstrap's capability loader.
-    [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] \
-        || die "Layer name '$name' is invalid — use letters, digits, '.', '_', '-' (must not start with '.' or '-')"
-    [[ "$name" != *".."* ]] || die "Layer name '$name' must not contain '..'"
-    [[ -n "$repo" ]] || die "Layer '$name' is missing repo"
-    # Passed to `git clone`, where a leading '-' would be read as an option
-    # (e.g. --upload-pack=...). Also guarded with `--` at the clone sites.
-    [[ "$repo" != -* ]] || die "Layer '$name' repo must not start with '-'"
-    [[ "$priority" =~ ^[0-9]+$ ]] || die "Layer '$name' priority must be a number"
-    # Optional pin: a tag, branch or commit sha. Passed to `git fetch`, so it gets
-    # the same leading-dash rule as the repo URL.
-    local ref
-    ref="$(yq -r ".layers[$index].ref // \"\"" "$manifest")"
-    [[ -z "$ref" || "$ref" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]] \
-        || die "Layer '$name' ref '$ref' is invalid — use a tag, branch or commit sha"
-    [[ "$seen_names" != *" $name "* ]] || die "Duplicate layer name in manifest: $name"
-}
-
 sync_layers() {
     local manifest="" cache=""
     while [[ $# -gt 0 ]]; do
@@ -122,6 +99,7 @@ sync_layers() {
     [[ -n "$manifest" ]] || die "--manifest is required"
     [[ -n "$cache" ]] || die "--cache is required"
     [[ -f "$manifest" ]] || die "Layer manifest does not exist: $manifest"
+    machine_module validate --manifest "$manifest" || exit 1
 
     local n
     n="$(yq -r '.layers | length' "$manifest")"
@@ -132,11 +110,9 @@ sync_layers() {
 
     mkdir -p "$cache"
 
-    local i name repo dest branch ref seen_names=" "
+    local i name repo dest branch ref
     for ((i = 0; i < n; i++)); do
-        validate_manifest_entry "$manifest" "$i" "$seen_names"
         name="$(yq -r ".layers[$i].name" "$manifest")"
-        seen_names="${seen_names}${name} "
         repo="$(normalize_repo_url "$(yq -r ".layers[$i].repo" "$manifest")")"
         dest="$cache/$name"
         ref="$(yq -r ".layers[$i].ref // \"\"" "$manifest")"
@@ -633,7 +609,7 @@ capabilities() {
     registry="$(caps_registry "$manifest" "$cache" "$homebrew_prefix" "$platform")"
     case "$sub" in
         list)
-            printf '{"schema_version": 1, "capabilities": %s}\n' "$registry"
+            printf '{"schema": 1, "schema_version": 1, "capabilities": %s}\n' "$registry"
             ;;
         select|deselect)
             [[ ${#ids[@]} -gt 0 ]] || { echo "Usage: tenon capabilities $sub <id>..." >&2; exit 64; }
@@ -654,13 +630,7 @@ capabilities() {
                 printf 'ERROR: no layer declares capability %s\n' "'$id'" >&2
                 exit 64
             done
-            for id in "${ids[@]}"; do
-                if [[ "$sub" == select ]]; then
-                    id="$id" yq -i '.selected_capabilities = (((.selected_capabilities // []) + [strenv(id)]) | unique)' "$manifest"
-                else
-                    id="$id" yq -i 'del(.selected_capabilities[] | select(. == strenv(id)))' "$manifest"
-                fi
-            done
+            machine_module "$sub" --manifest "$manifest" "${ids[@]}"
             if [[ "$sub" == deselect ]]; then
                 echo "Deselected. Nothing is uninstalled: installed software and deployed files stay, and show as orphans in \`tenon manifest\`."
             else

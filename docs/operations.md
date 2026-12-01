@@ -65,7 +65,7 @@ Exit codes: see "Exit codes" below.
 The capability registry and the selection in `machine.yml`:
 
 ```bash
-tenon capabilities --json        # {"schema_version": 1, "capabilities": [{id, desc, layer, selected, active, offerable, platforms, requires?, packages?}]}
+tenon capabilities --json        # {"schema": 1, "schema_version": 1, "capabilities": [{id, desc, layer, selected, active, offerable, platforms, requires?, packages?}]}
 tenon capabilities select ID...  # edits selected_capabilities only; run `tenon apply` after
 tenon capabilities deselect ID...
 ```
@@ -77,6 +77,50 @@ machine's platform is one of them (`--platform Darwin|Linux` overrides it, for
 tests). Unknown ids, and ids not offerable here, exit 64 on `select` and change
 nothing. Deselecting never uninstalls: software and files stay, and show as
 orphans in `tenon orphans`.
+
+The layers, their questions and the answers, all in `machine.yml`:
+
+```bash
+tenon layers list --json                 # {"schema": 1, "layers": [{name, repo, priority, ref, synced}]}, lowest priority first
+tenon layers add NAME REPO [--priority N] [--ref REF] [--json]
+tenon layers pin NAME REF [--json]       # or: tenon layers pin NAME --unpin
+tenon layers remove NAME [--json]
+tenon questions --json                   # {"schema": 1, "questions": [{id, type, desc, default, options, validate, layer, answer}]}
+tenon answer KEY VALUE [--json]          # {"schema": 1, "id", "value"}
+tenon presets --json                     # {"schema": 1, "presets": [{id, desc, capabilities, answers, layer}], "dropped": [...]}
+```
+
+`add` and `pin` sync the layer first (`tenon-layers sync` on that one entry, so
+its `layer.yml` is checked too) and record it only if that succeeds; on failure
+nothing is recorded and the cache is put back (an added layer's directory is
+deleted; a pinned one is synced again at its previous ref, which is the previous
+ref's current commit, not necessarily the commit it was on). `add` defaults the
+priority to the highest present plus 10 and stores `REPO` as typed. `remove`
+deletes the layer's cache directory and drops the answers and selections whose
+questions and capabilities no remaining layer declares (`"pruned": {"answers":
+[...], "capabilities": [...]}`); ids that were already undeclared are left alone,
+and installed software stays (it shows as orphans). It refuses, changing nothing,
+when a remaining layer's `questions.yml` or `capabilities.yml` cannot be read,
+since unreadable would look like nothing declared. `answer` accepts a `select`
+value that is one of the options, a `bool` of `true` or `false`, and a
+`text`/`path` value that `re.match`es the question's `validate` (a value containing
+`{{ … }}` is not checked, as the engine renders it later); anything else exits 64
+and changes nothing. This is stricter than apply, which never checks a bool's value
+and counts every option of a select, including ones this platform hides. `questions`
+reports the stored `answer`, `null` while the default applies. `presets` is a
+read-only prefill and is never stored. Without `--json` each prints one line per item.
+
+`add`, `pin`, `remove`, `answer` and `capabilities select|deselect` write
+`machine.yml` and take `run.lock` (busy: 75); the others do not. A write replaces
+the file atomically (mode 0600; a symlinked `machine.yml` is written through, the
+link kept) in the canonical layout, so hand-written comments and spacing are
+dropped; the data is kept. It refuses values with control characters. A layer entry
+with a key other than `name`, `repo`, `priority` and `ref` (and a `machine.yml`
+with a top-level key other than `layers`, `answers` and `selected_capabilities`) is
+an error that names the key and the file and says to remove it, for every command
+that reads the file, `tenon-layers sync` and the scheduled runs included (their log
+carries the message). A numeric `ref` and a digit-only `priority` string are read
+as the old reader did.
 
 Ask what this system owns:
 
@@ -385,7 +429,7 @@ the same mode, `null` without history; `indeterminate` is true when `total` is
 null or `n` has passed it. In the instant between taking the lock and writing
 `launching`, `run_id`, `mode`, `started` and `log` are `null`.
 
-`tenon capabilities --json` carries `"schema_version": 1` beside `capabilities`.
+`tenon capabilities --json` carries `"schema": 1` and `"schema_version": 1` beside `capabilities`.
 
 `tenon orphans --json` lists what was once managed and is still present:
 
@@ -444,9 +488,9 @@ Files in `~/.local/state/tenon/` (see [architecture.md](architecture.md)):
 |---|---|
 | 0 | success; also a scheduled run skipped because another run holds the lock or the repo is unreachable |
 | 1 | failure (a failed run returns ansible-pull's code; an unreachable repo, a missing terminal, a missing path; `orphans remove` skipped or failed an item) |
-| 64 | usage error: bad arguments, unknown capability or orphan id, `apply --check`, a flag the platform does not use |
+| 64 | usage error: bad arguments, unknown capability, orphan, layer or question id, a value its question refuses, an invalid layer entry, `apply --check`, a flag the platform does not use |
 | 65 | `--password-stdin` got a wrong sudo password; nothing ran |
-| 75 | `apply`, `check`, `upgrade` or `orphans remove|forget` refused because another run holds `run.lock` (stderr names its pid) |
+| 75 | `apply`, `check`, `upgrade`, `orphans remove|forget`, `layers add|pin|remove`, `answer` or `capabilities select|deselect` refused because another run holds `run.lock` (stderr names its pid) |
 
 ### Log directory
 

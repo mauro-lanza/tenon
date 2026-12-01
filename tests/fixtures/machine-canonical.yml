@@ -1,0 +1,29 @@
+---
+# This machine's declaration, written by tenon. Change it with `tenon layers`, `tenon answer` and `tenon capabilities`.
+
+# Content layers, in merge-priority order (higher wins on conflicts).
+layers:
+  - name: "public"
+    repo: "git@github.com:example/public.git"
+    priority: 10
+  - name: "personal"
+    repo: "git@github.com:example/personal.git"
+    priority: 20
+    ref: "v1.2"
+
+# Answers to the layers' questions. The engine turns each into play-scope
+# vars via the question's set_var / the chosen option's set payload.
+answers:
+  git-name: "Ada \"Countess\" Lovelace"
+  git-email: "ada@example.com"
+  repositories-dir: "~/Projects"
+  drift-agents: "true"
+  "yes": "quoted key"
+  path-with-backslash: "C:\\tools"
+
+# Selection tokens. Packages, config, and gating are derived from the
+# merged capability registry (the layers' capabilities) at apply time.
+selected_capabilities:
+  - "nvm"
+  - "opencode"
+  - "zed"

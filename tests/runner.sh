@@ -146,6 +146,11 @@ args="$(cat "$T/pull-args")"
 echo "  ok  the play is told the repo url and branch"
 
 # 8. `layers new` scaffolds a lintable layer named as asked, and refuses to overwrite.
+# The name is checked by the module, run with the runtime's Python.
+cp "$ROOT/scripts/tenon_machine.py" "$T/bin/"
+mkdir -p "$T/tools/ansible-core/bin"
+printf '#!/bin/bash\nexec "%s" "$@"\n' "$RT_PY" > "$T/tools/ansible-core/bin/python"
+chmod +x "$T/tools/ansible-core/bin/python"
 mkdir -p "$T/pull/examples"
 cp -R "$ROOT/examples/example-layer" "$T/pull/examples/example-layer"
 (cd "$T" && run layers new acme >/dev/null) || fail "layers new failed"
@@ -696,11 +701,15 @@ fi
 rm -f "$T/state/managed-paths.json" "$T/brew-calls" "$T/brew-env" "$T/bin/brew" "$T/sudo-calls"
 echo "  ok  orphans remove: cask sudo via --password-stdin (65 on a wrong one)"
 
-# 16c. capabilities: merged list, select/deselect keep the rest of machine.yml, unknown ids change nothing.
+# 16c. capabilities: merged list, select/deselect rewrite machine.yml through the module without losing data, unknown ids change nothing.
 mkdir -p "$T/cache"
 cp -R "$ROOT"/tests/fixtures/capabilities/cache/. "$T/cache/"
 cp "$ROOT/tests/fixtures/capabilities/machine.yml" "$T/none.yml"
-cp "$ROOT/scripts/tenon-layers" "$T/bin/tenon-layers"
+cp "$ROOT/scripts/tenon-layers" "$ROOT/scripts/tenon_machine.py" "$T/bin/"
+# A wrapper, not a symlink: a venv's python only finds its packages by its own path.
+rm -f "$T/tools/ansible-core/bin/python"
+printf '#!/bin/bash\nexec "%s" "$@"\n' "$RT_PY" > "$T/tools/ansible-core/bin/python"
+chmod +x "$T/tools/ansible-core/bin/python"
 js="$(runc capabilities --json)"
 [[ "$(yq -p json -r '.capabilities | length' <<<"$js")" == 3 ]] || fail "capabilities list wrong: $js"
 [[ "$(yq -p json -r '.capabilities[] | select(.id == "x") | .layer + " " + .desc + " " + (.selected | tostring)' <<<"$js")" == "b override x true" ]] || fail "highest-priority layer did not win: $js"
@@ -712,7 +721,7 @@ runc capabilities select flag y --platform Linux >/dev/null || fail "select fail
 before="$(cat "$T/none.yml")"
 rc=0; err="$(runc capabilities select y --platform Darwin 2>&1)" || rc=$?
 [[ "$rc" == 64 && "$err" == *"'y' is not offerable on Darwin"* && "$err" == *"Linux"* && "$(cat "$T/none.yml")" == "$before" ]] || fail "non-offerable select: rc=$rc $err"
-grep -q '^# keep this comment' "$T/none.yml" || fail "select dropped a comment"
+[[ "$(yq -r '[.layers[].name] | join(",")' "$T/none.yml")" == "b,a" ]] || fail "select dropped the layers: $(cat "$T/none.yml")"
 out="$(runc capabilities deselect x flag)" || fail "deselect failed"
 [[ "$out" == *"Nothing is uninstalled"* ]] || fail "deselect did not say it removes nothing: $out"
 [[ "$(yq -o=json -I0 '.selected_capabilities' "$T/none.yml")" == '["y"]' ]] || fail "deselect wrong: $(cat "$T/none.yml")"

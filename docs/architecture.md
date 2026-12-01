@@ -65,7 +65,37 @@ commit would survive and drift checks would run against modified layer content.
 For a layer you do not control, set `ref:`
 in its `machine.yml` entry (a tag, branch or commit sha). The cache is then held
 at exactly that commit and moves only when the `ref:` is edited. A pinned layer
-is always a detached checkout, so unpinning returns it to the branch.
+is always a detached checkout, so unpinning returns it to the branch
+(`tenon layers pin NAME REF|--unpin`).
+
+### machine.yml has one writer and one validator
+
+`scripts/tenon_machine.py` reads and writes `machine.yml`; nothing else does.
+`load_machine` rejects, naming the key, a layer-entry key other than `name`,
+`repo`, `priority`, `ref` and a top-level key other than `layers`, `answers`,
+`selected_capabilities`; it also holds the only definition of a valid entry
+(`check_layer`: a name that becomes a path segment, a `repo` and `ref` that may
+not start with `-` because they reach `git`, a numeric priority, no duplicate
+names). `tenon-layers sync` calls it (`tenon_machine.py validate`) before any git
+call, as do `layers add|pin`, so the rules exist once.
+
+`emit_machine` is a hand emitter: PyYAML's dump cannot place the section
+comments and blank lines, and quotes by heuristic. Its output is the canonical
+text, which `load_machine` plus `emit_machine` reproduce byte for byte (the
+fixed header carries no date, so a rewrite of a canonical file is a no-op). A
+file in another layout, such as the dated one bootstrap wrote, keeps its data and
+takes the canonical layout on its next write. `write_machine` checks that the
+text parses back to the same data, writes a temp file in the same directory
+(mode 0600), fsyncs and `os.replace`s it, and refuses control characters. The
+reserved-key guard stays in the Ansible merge: the writer emits only the three
+top-level keys, and `answers` are values of declared questions, never var names.
+`bootstrap.sh` still writes its own copy until `tenon setup` replaces its prompts.
+
+A layer added or pinned is synced before it is recorded, so a bad repo, ref or
+`layer.yml` never reaches `machine.yml`; a failed pin syncs the previous ref again
+(its current commit, not necessarily the one it was on). Removing a layer deletes its cache and
+drops the answers and selections that only it declared (ids no remaining layer
+declares, on any platform); ids that were already undeclared are left for lint.
 
 ## Merge rules
 
@@ -247,13 +277,14 @@ and lives under `answers:` in `~/.config/tenon/machine.yml`.
 `implies` is the generic dependency edge: choosing an editor selects the
 capability that installs it.
 
-`validate` is checked in two places by two different regex engines — bash ERE at
-the bootstrap prompt (the merge module only passes the pattern through), Python
-`re` on apply, because machine.yml is editable by
-hand and an `--answers` file can come from anywhere. Patterns must therefore use
-the subset both understand: `[^ @]`, `+`, `*`, `?`, `^`, `$`, `\.` are safe;
-POSIX names like `[[:space:]]` are bash-only and `\s`/`\d`/`\w` are Python-only.
-A pattern only one engine understands passes the prompt and fails every apply.
+`validate` is checked in three places: Python `re` by `tenon answer` and again
+on apply (Ansible's `is match`, because machine.yml is editable by hand and an
+`--answers` file can come from anywhere), and bash ERE at the bootstrap prompt
+(the merge module only passes the pattern through). Until bootstrap's prompts move
+into the CLI, patterns must therefore use the subset all of them understand:
+`[^ @]`, `+`, `*`, `?`, `^`, `$`, `\.` are safe; POSIX names like `[[:space:]]`
+are bash-only and `\s`/`\d`/`\w` are Python-only. A pattern only one engine
+understands passes the prompt and fails every apply.
 
 Resolution order, all in `pre_tasks`:
 
@@ -339,10 +370,10 @@ machine's prior answer, then the preset. The preset wins because choosing one on
 a re-run is a deliberate "start from that instead".
 
 Presets are read by one place, the merge module (`scripts/tenon_machine.py`), and
-used only by `bootstrap.sh`. The engine has no concept of them.
+used by `bootstrap.sh` and `tenon presets --json`. The engine has no concept of them.
 
 **Layer merge.** `scripts/tenon_machine.py merged` is the one implementation of the menu-side
-merge. It walks the manifest in descending priority (on a tie the later manifest
+merge; `tenon questions|presets|answer` read the same output. It walks the manifest in descending priority (on a tie the later manifest
 entry first, as the engine lets it win), takes the first declaration of each id
 wholesale, and prints one JSON document: `capabilities`, `questions`, `presets`
 (each item carrying its winning `layer`) and `presets_dropped`. Bootstrap runs it
