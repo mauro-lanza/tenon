@@ -1,0 +1,8 @@
+questions:
+  - id: pick
+    type: select
+    desc: Pick one
+    default: x
+    options:
+      - {value: x, implies: [nowhere]}
+      - {value: y}

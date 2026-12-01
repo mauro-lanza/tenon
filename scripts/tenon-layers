@@ -3,6 +3,10 @@ set -euo pipefail
 
 PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:${PATH:-}"
 
+# Lint runs the layer merge module with the engine runtime's Python; `tenon` exports its own path.
+RUNTIME_PY="${TENON_RUNTIME_PY:-$HOME/.local/share/tenon/runtime/tools/ansible-core/bin/python}"
+MACHINE_MODULE="$(dirname "${BASH_SOURCE[0]}")/tenon_machine.py"
+
 usage() {
     cat <<'EOF'
 Usage:
@@ -321,6 +325,7 @@ lint_layers() {
     done
 
     local -a dirs=()
+    [[ -x "$RUNTIME_PY" ]] || die "lint needs the engine runtime ($RUNTIME_PY); run \`tenon apply --tags runtime\`"
     if [[ -n "$single" ]]; then
         [[ -d "$single" ]] || die "No such layer directory: $single"
         dirs=("$single")
@@ -498,12 +503,21 @@ lint_layers() {
             lint_has "$ref" "$all_caps" \
                 || lint_ref_problem "[$name] question implies capability '$ref', which no layer declares"
         done <<< "$(lint_read "$d/questions.yml" '.questions[]?.options[]?.implies[]?')"
+
+        # PyYAML and Ansible read YAML 1.1: an unquoted yes/no/on/off is a bool and 1.50 is 1.5.
+        # shellcheck disable=SC2016 # a yq program: $id is a yq variable
+        while IFS=$'\t' read -r ref problem; do
+            [[ -z "$ref" ]] && continue
+            lint_note "[$name] question '$ref' value $problem is unquoted; YAML 1.1 reads it as a bool or number, so quote it"
+        done <<< "$(lint_read "$d/questions.yml" '.questions[]? | .id as $id | (.default, .options[]?.value)
+            | select(. != null and style == "" and (tag == "!!float" or (tag == "!!str" and test("^(y|Y|yes|Yes|YES|n|N|no|No|NO|on|On|ON|off|Off|OFF)$"))))
+            | $id + "\t" + tostring')"
     done
 
     # A capability whose own platforms and its requires chain share none is
     # offered nowhere, so a preset or a dependent naming it selects nothing.
     # Layers that redeclare an id are merged permissively (union of platforms).
-    local rows="" dead="" bad_preset_cap
+    local rows="" dead="" bad_preset_cap cycle
     for d in "${dirs[@]}"; do
         [[ -f "$d/capabilities.yml" && "$lint_invalid" != *$'\n'"$d/capabilities.yml"$'\n'* ]] || continue
         rows+="$(yq -o=json -I0 ".capabilities[]? | {\"id\": .id, \"requires\": .requires, \"platforms\": $PLATFORMS_EXPR}" \
@@ -515,6 +529,7 @@ lint_layers() {
             "requires": ([.[].requires | select(. != null)] | .[0]),
             "platforms": ([.[].platforms[]] | unique)})' 2>/dev/null || true)"
         if [[ -n "$rows" ]]; then
+            cycle="$("$RUNTIME_PY" "$MACHINE_MODULE" cycles "${dirs[@]}" 2>&1 >/dev/null)" || lint_err "$cycle"
             dead="$(narrow_by_requires "$rows" | yq -p json -r '.[] | select(.platforms | length == 0) | .id')"
             while IFS= read -r ref; do
                 [[ -z "$ref" ]] && continue
@@ -577,7 +592,7 @@ caps_registry() {
     [[ -n "$ndjson" ]] || { echo '[]'; return 0; }
 
     local merged
-    merged="$(printf '%s' "$ndjson" | yq ea -p json -o json -I0 '[.] | group_by(.id) | map(sort_by(.ord) | .[-1])')"
+    merged="$(printf '%s' "$ndjson" | yq ea -p json -o json -I0 '[.] | map(select(.id != null)) | group_by(.id) | map(sort_by(.ord) | .[-1])')"
     merged="$(narrow_by_requires "$merged")"
     selected=" $(yq -r '.selected_capabilities[]?' "$manifest" | tr '\n' ' ')"
     while IFS=$'\t' read -r id adopt; do

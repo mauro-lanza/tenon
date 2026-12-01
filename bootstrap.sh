@@ -64,7 +64,7 @@ RAW_BASE="https://raw.githubusercontent.com/${ORCH_OWNER}/${ORCH_NAME}/${REPO_BR
 # check.sh asserts all three agree.
 SCHEMA_VERSION_MAX=2
 
-# Field separator for the merged registry files: not a tab, which `read` collapses
+# Field separator for the --answers rows: not a tab, which `read` collapses
 # when a middle field is empty (architecture.md, "Bootstrap internals").
 FS_U=$'\037'
 
@@ -523,216 +523,100 @@ clone_layers() {
 # PHASE 2 — Build the machine declaration
 # ═════════════════════════════════════════════════════════════════════════════
 
-# ─── Layer merge primitive ───────────────────────────────────────────────────
-# Merge one filename across every layer into one FS_U-delimited file. Layers are
-# visited in descending priority and rows deduped on the first field, so the
-# highest layer wins wholesale (the engine reaches the same result ascending).
-# Rows are written verbatim: the caller's yq projection is the one column layout.
-merge_layer_file() {
-    local filename="$1" projection="$2" outfile="$3"
-    local seen=" " order name src line id
+# ─── Layer merge ─────────────────────────────────────────────────────────────
+# scripts/tenon_machine.py merges every layer's capabilities, questions and
+# presets ("Layer merge" in docs/architecture.md). Its JSON is kept in
+# MERGED_FILE; the accessors below read it with yq, the prerequisite this file
+# already relies on (`-oy` because yq warns when `-p json` has no explicit output).
+MERGED_FILE=""
+RUNTIME_PY="$RUNTIME_DIR/tools/ansible-core/bin/python"
+EMPTY_MERGE='{"capabilities": [], "questions": [], "presets": [], "presets_dropped": []}'
 
-    [[ -f "$MACHINE_FILE" ]] || return 0
-
-    order="$(yq -r '.layers | sort_by(.priority) | reverse | .[].name' "$MACHINE_FILE" 2>/dev/null || true)"
-    for name in $order; do
-        src="$LAYER_CACHE/$name/$filename"
-        [[ -f "$src" ]] || continue
-        # yq -r on a malformed file would emit nothing and succeed, so the layer
-        # would be silently ignored. Report it instead.
-        if ! yq '.' "$src" >/dev/null 2>&1; then
-            warn "Layer '$name' has an invalid $filename — skipping it."
-            continue
-        fi
-        while IFS= read -r line; do
-            id="${line%%"$FS_U"*}"
-            [[ -z "$id" ]] && continue
-            [[ "$seen" == *" $id "* ]] && continue
-            seen="${seen}${id} "
-            printf '%s\n' "$line" >> "$outfile"
-        done < <(yq -r "$projection" "$src" | tr '\t' "$FS_U")
-    done
-    return 0
+# Run the merge module, fetched like the helper scripts, with the pinned runtime's Python.
+run_merge_module() {
+    local module layers rc=0
+    module="$(fetch_repo_file scripts/tenon_machine.py)" || return 1
+    layers="$(fetch_repo_file scripts/tenon-layers)" || {
+        [[ -n "$SCRIPT_DIR" && "$module" == "$SCRIPT_DIR/"* ]] || rm -f "$module"
+        return 1
+    }
+    "$RUNTIME_PY" "$module" merged \
+        --manifest "$MACHINE_FILE" --cache "$LAYER_CACHE" --platform "$TENON_OS" \
+        --homebrew-prefix "$HOMEBREW_PREFIX" --layers-script "$layers" || rc=$?
+    [[ -n "$SCRIPT_DIR" && "$module" == "$SCRIPT_DIR/"* ]] || rm -f "$module"
+    [[ -n "$SCRIPT_DIR" && "$layers" == "$SCRIPT_DIR/"* ]] || rm -f "$layers"
+    return "$rc"
 }
 
-# Number of rows a merge produced.
+# Item count of one merged list: capabilities, questions or presets.
 merged_count() {
-    [[ -s "$1" ]] || { printf '0'; return 0; }
-    wc -l < "$1" | tr -d ' '
+    yq -p json -oy -r ".$1 | length" "$MERGED_FILE"
 }
 
-# Order merged capability rows so a gated capability follows the one it
-# `requires:`. The menu gate is a single forward pass, so a dependent listed
-# first was silently never offered. Rows whose requirement is not in the
-# registry keep their place and gate on `adopt_if_present`.
-order_capabilities_by_requires() {
-    local file="$1" tmp
-    tmp="$(mktemp)"
-    awk -F"$FS_U" -v OFS="$FS_U" '
-        { id[NR] = $1; req[NR] = $3; line[NR] = $0; known[$1] = NR; n = NR }
-        END {
-            for (i = 1; i <= n; i++) {
-                # Emit only roots here: a row whose requirement exists in the
-                # registry is emitted by the recursive walk from that row.
-                if (req[i] == "" || !(req[i] in known)) emit(i)
-            }
-        }
-        function emit(i,   j) {
-            if (done[i]) return
-            done[i] = 1
-            print line[i]
-            for (j = 1; j <= n; j++)
-                if (!done[j] && req[j] == id[i]) emit(j)
-        }
-    ' "$file" > "$tmp" && mv "$tmp" "$file"
+# One row per item of merged list $1: the expressions in $2 joined with FS_U, so an
+# empty field stays empty. One yq call per list.
+merged_rows() {
+    FS="$FS_U" yq -p json -oy -r ".$1[] | [$2] | join(strenv(FS))" "$MERGED_FILE"
 }
 
-# Merged capabilities. Columns:
-#   id  desc  requires  adopt_if_present
-# `id` is the capability token written to ~/.config/tenon/machine.yml as a selection.
-# Which ids this platform cannot offer is decided by `tenon-layers capabilities list`
-# (see "Capability platforms" in docs/architecture.md); hidden ids land in UNOFFERABLE_CAPS.
-load_capabilities() {
-    MERGED_CAPABILITIES_FILE="$(mktemp)"
-    UNOFFERABLE_CAPS=" "
+# Build MERGED_FILE from the synced layers.
+load_merged() {
+    MERGED_FILE="$(mktemp)"
 
     if [[ ! -f "$MACHINE_FILE" ]]; then
         warn "No layer manifest — no capabilities offered."
+        printf '%s\n' "$EMPTY_MERGE" > "$MERGED_FILE"
         return 0
     fi
 
-    local registry
-    registry="$(run_repo_script scripts/tenon-layers capabilities list \
-        --manifest "$MACHINE_FILE" --cache "$LAYER_CACHE" --platform "$TENON_OS")" || {
-        error "Cannot read the capability registry (see the message above)."
+    run_merge_module > "$MERGED_FILE" || {
+        error "Cannot merge the layers (see the message above)."
         exit 1
     }
-    UNOFFERABLE_CAPS=" $(printf '%s' "$registry" \
-        | yq -p json -r '.capabilities[] | select(.offerable | not) | .id' | tr '\n' ' ')"
 
-    merge_layer_file capabilities.yml \
-        '.capabilities[]? | [.id, .desc, (.requires // ""), (.adopt_if_present // "")] | @tsv' \
-        "$MERGED_CAPABILITIES_FILE"
-
-    local filtered
-    filtered="$(mktemp)"
-    awk -F"$FS_U" -v OFS="$FS_U" -v hidden="$UNOFFERABLE_CAPS" \
-        'index(hidden, " " $1 " ") == 0' "$MERGED_CAPABILITIES_FILE" > "$filtered" \
-        && mv "$filtered" "$MERGED_CAPABILITIES_FILE"
-
-    order_capabilities_by_requires "$MERGED_CAPABILITIES_FILE"
-
-    local count
-    count="$(merged_count "$MERGED_CAPABILITIES_FILE")"
+    local count dropped
+    count="$(merged_count capabilities)"
     if [[ "$count" -eq 0 ]]; then
         warn "No capabilities declared by any layer — no optional tools to offer."
     else
         ok "Capabilities: ${count} optional item(s) across layers"
     fi
-    return 0
-}
-
-# Merged questions. Columns:
-#   id  type  prompt  default  options(csv)  validate
-# `options` is a comma-separated list of option values (empty for non-select).
-# `validate` is an optional ERE a text/path answer must match (empty for none).
-#
-# A question is a single-select or free-text decision the MACHINE makes. The
-# capability menu expresses only independent yes/no, so anything "pick one"
-# (which editor) is a question, not a capability.
-load_questions() {
-    MERGED_QUESTIONS_FILE="$(mktemp)"
-
-    # An option is hidden when it implies a capability this platform cannot offer.
-    # shellcheck disable=SC2016 # a yq program: $hidden/$i are yq variables
-    TENON_UNOFFERABLE="${UNOFFERABLE_CAPS:- }" merge_layer_file questions.yml \
-        '(env(TENON_UNOFFERABLE) | split(" ")) as $hidden
-         | .questions[]?
-         | ([.options[]? | select(([.implies[]? | select(. as $i | $hidden | any_c(. == $i))] | length) == 0) | .value]) as $shown
-         | (.default // "") as $d
-         | [.id, .type, (.desc // .id),
-            (if ([.options[]?.value] | contains([$d])) and ($shown | contains([$d]) | not) and ($shown | length) > 0
-             then $shown[0] else $d end),
-            ($shown | join(",")), (.validate // "")] | @tsv' \
-        "$MERGED_QUESTIONS_FILE"
-
-    local count
-    count="$(merged_count "$MERGED_QUESTIONS_FILE")"
+    count="$(merged_count questions)"
     [[ "$count" -gt 0 ]] && ok "Questions: ${count} decision(s) across layers"
+    dropped="$(yq -p json -oy -r '.presets_dropped | join(" ")' "$MERGED_FILE")"
+    if [[ -n "$dropped" ]]; then
+        info "Presets leave out what ${TENON_OS} cannot offer: ${dropped}"
+    fi
     # A bare [[ ]] as the last statement returns 1 when no layer declares a
     # question, which under `set -e` would abort main().
-    return 0
-}
-
-# ─── Presets ─────────────────────────────────────────────────────────────────
-# A named bundle of answers + capability selections, and a PURE PREFILL: it only
-# seeds the prompts and is never recorded in machine.yml. Presets live
-# entirely here; the engine has no concept of them. See "Presets" in
-# docs/architecture.md.
-
-# Merged presets. Columns:
-#   id  desc  capabilities(csv)  answers(k=v,csv)
-load_presets() {
-    MERGED_PRESETS_FILE="$(mktemp)"
-
-    merge_layer_file presets.yml \
-        '.presets[]? | [.id, (.desc // .id),
-                        ([.capabilities[]?] | join(",")),
-                        ((.answers // {}) | to_entries
-                         | map(.key + "=" + (.value | tostring)) | join(","))] | @tsv' \
-        "$MERGED_PRESETS_FILE"
-    # Pre-ticking must not name what the menu hides.
-    local trimmed dropped
-    trimmed="$(mktemp)"
-    dropped="$(mktemp)"
-    awk -F"$FS_U" -v OFS="$FS_U" -v hidden="${UNOFFERABLE_CAPS:- }" -v dropped="$dropped" '
-        {
-            n = split($3, caps, ","); out = ""
-            for (i = 1; i <= n; i++) {
-                if (index(hidden, " " caps[i] " ") == 0) out = out (out == "" ? "" : ",") caps[i]
-                else print caps[i] > dropped
-            }
-            $3 = out; print
-        }' "$MERGED_PRESETS_FILE" > "$trimmed" && mv "$trimmed" "$MERGED_PRESETS_FILE"
-    if [[ -s "$dropped" ]]; then
-        info "Presets leave out what ${TENON_OS} cannot offer: $(sort -u "$dropped" | tr '\n' ' ')"
-    fi
-    rm -f "$dropped"
     return 0
 }
 
 # The preset's answer for one question id, empty when the preset does not set it.
 preset_answer() {
     [[ -z "$PRESET_ID" ]] && return 0
-    awk -F"$FS_U" -v p="$PRESET_ID" -v k="$1" '
-        $1 == p {
-            n = split($4, kv, ",")
-            for (i = 1; i <= n; i++) {
-                eq = index(kv[i], "=")
-                if (eq > 0 && substr(kv[i], 1, eq - 1) == k) {
-                    print substr(kv[i], eq + 1)
-                    exit
-                }
-            }
-        }' "$MERGED_PRESETS_FILE" 2>/dev/null || true
+    PRESET="$PRESET_ID" QUESTION="$1" yq -p json -oy -r \
+        '.presets[] | select(.id == strenv(PRESET)) | .answers[strenv(QUESTION)] // ""' "$MERGED_FILE"
 }
 
+# ─── Presets ─────────────────────────────────────────────────────────────────
+# A named bundle of answers + capability selections, and a PURE PREFILL: it only
+# seeds the prompts and is never recorded in machine.yml. The engine has no
+# concept of them; the merge module is the one place presets are read. See
+# "Presets" in docs/architecture.md.
+
 choose_preset() {
-    [[ ! -s "${MERGED_PRESETS_FILE:-}" ]] && return 0
+    [[ "$(merged_count presets)" -eq 0 ]] && return 0
 
     echo
     info "Presets — a starting point you can then review:"
     local -a ids=()
-    local id desc caps ans n=1
-    # `caps`/`ans` are read but unused here: `read` assigns the remainder of the
-    # line to its LAST variable, so dropping them would fold the answers column
-    # into `desc`. Both are read back by awk in preset_answer/choose_preset.
-    # shellcheck disable=SC2034
-    while IFS="$FS_U" read -r id desc caps ans; do
+    local id desc n=1
+    while IFS="$FS_U" read -r id desc; do
         ids+=("$id")
         echo "    ${n}) ${desc}"
         n=$((n + 1))
-    done < "$MERGED_PRESETS_FILE"
+    done < <(merged_rows presets '.id, .desc')
     echo "    ${n}) Custom — start from $($HAS_PRIOR_MACHINE && echo "your previous answers" || echo "the defaults")"
     echo
 
@@ -754,8 +638,8 @@ choose_preset() {
     done
 
     if [[ -n "$PRESET_ID" ]]; then
-        PRESET_CAPS=" $(awk -F"$FS_U" -v p="$PRESET_ID" '$1==p{gsub(/,/," ",$3); print $3}' \
-            "$MERGED_PRESETS_FILE") "
+        PRESET_CAPS=" $(PRESET="$PRESET_ID" yq -p json -oy -r \
+            '.presets[] | select(.id == strenv(PRESET)) | .capabilities | join(" ")' "$MERGED_FILE") "
         ok "Preset '${PRESET_ID}' selected"
         # Reviewing is opt-IN: the whole point of picking a preset is not being
         # asked 50 questions. Answering yes walks the same prompts, prefilled.
@@ -878,22 +762,11 @@ prior_answer() {
 }
 
 
-# Is a capability already present? Uses its own `adopt_if_present` path from the
-# MERGED registry (the merge already picked the winning layer). Only `home_dir`
-# and `homebrew_prefix` are expanded; keep in step with docs/architecture.md.
+# Is a capability already present? The merge module has expanded its
+# `adopt_if_present` (only `home_dir` and `homebrew_prefix`) and probed the path.
 cap_is_present() {
-    local id="$1" probe
-    [[ -s "${MERGED_CAPABILITIES_FILE:-}" ]] || return 1
-    probe="$(awk -F"$FS_U" -v want="$id" '$1 == want { print $4; exit }' \
-        "$MERGED_CAPABILITIES_FILE")"
-    [[ -z "$probe" ]] && return 1
-    # Collapse any inner whitespace first ({{ home_dir }}, {{home_dir}}, and
-    # {{  home_dir  }} are one token), so each root needs a single rule below.
-    probe="$(printf '%s' "$probe" |
-        sed -E 's/\{\{[[:space:]]*([A-Za-z_][A-Za-z0-9_]*)[[:space:]]*\}\}/{{\1}}/g')"
-    probe="${probe//\{\{home_dir\}\}/$HOME}"
-    probe="${probe//\{\{homebrew_prefix\}\}/$HOMEBREW_PREFIX}"
-    [[ -e "$probe" ]]
+    [[ "$(CAPABILITY="$1" yq -p json -oy -r \
+        '.capabilities[] | select(.id == strenv(CAPABILITY)) | .present' "$MERGED_FILE")" == true ]]
 }
 
 # ─── Optional tool selection ─────────────────────────────────────────────────
@@ -905,7 +778,7 @@ gather_optional_tools() {
     # has to reason about an unset array (bash 3.2 + `set -u` is unforgiving).
     SELECTED_CAPABILITIES=()
 
-    if [[ ! -s "$MERGED_CAPABILITIES_FILE" ]]; then
+    if [[ "$(merged_count capabilities)" -eq 0 ]]; then
         return 0
     fi
     if $HAS_PRIOR_MACHINE; then
@@ -921,12 +794,11 @@ gather_optional_tools() {
     # hardcoded `command -v code` probe and the vscode-only `requires_vscode`.
     local satisfied=" "
 
-    # The list is read on FD 3, not stdin, or every prompt eats the next list line.
-    local id desc requires adopt default
-    # `adopt` is read but unused: `read` gives the remainder to its last
-    # variable, so omitting it folds adopt_if_present into `requires`.
-    # shellcheck disable=SC2034
-    while IFS="$FS_U" read -r -u 3 id desc requires adopt; do
+    # The merge module has already ordered the list so a capability follows the
+    # one it requires. The list is read on FD 3, not stdin, or every prompt eats
+    # the next list line.
+    local id desc requires default
+    while IFS="$FS_U" read -r -u 3 id desc requires; do
 
         # A capability may require another. It is offered only when that one is
         # satisfied — selected earlier in this run, or already present. Order in
@@ -961,10 +833,10 @@ gather_optional_tools() {
             # So capabilities requiring this one are offered later in this run.
             satisfied="${satisfied}${id} "
         fi
-    done 3< "$MERGED_CAPABILITIES_FILE"
+    done 3< <(merged_rows capabilities '.id, .desc, .requires')
 
-    # A `while` returns its body's last status, which under `set -e` would abort
-    # main() after the last prompt but before write_machine.
+    # The loop's last status would otherwise abort main() under `set -e`
+    # after the last prompt but before write_machine.
     return 0
 }
 
@@ -975,7 +847,7 @@ gather_optional_tools() {
 gather_answers() {
     ANSWER_IDS=()
     ANSWER_VALUES=()
-    [[ ! -s "${MERGED_QUESTIONS_FILE:-}" ]] && return 0
+    [[ "$(merged_count questions)" -eq 0 ]] && return 0
 
     echo
     info "Setup decisions — press Enter to accept the shown default:"
@@ -1014,10 +886,10 @@ gather_answers() {
 
         ANSWER_IDS+=("$id")
         ANSWER_VALUES+=("$reply")
-    done 3< "$MERGED_QUESTIONS_FILE"
+    done 3< <(merged_rows questions '.id, .type, .desc, .default, (.options | join(",")), .validate')
 
-    # A `while` returns its body's last status, which under `set -e` would abort
-    # main() after the last prompt but before write_machine.
+    # The loop's last status would otherwise abort main() under `set -e`
+    # after the last prompt but before write_machine.
     return 0
 }
 
@@ -1274,12 +1146,10 @@ collect_sudo_password() {
 # ═════════════════════════════════════════════════════════════════════════════
 # Main
 # ═════════════════════════════════════════════════════════════════════════════
-# The three merge files live for the whole run (the prompt loops read them on
-# FD 3), so they cannot be cleaned per-function. Remove them on any exit path.
+# The merge file lives for the whole run, so it cannot be cleaned per-function.
+# Remove it on any exit path.
 cleanup_merge_files() {
-    rm -f "${MERGED_CAPABILITIES_FILE:-}" \
-          "${MERGED_QUESTIONS_FILE:-}" \
-          "${MERGED_PRESETS_FILE:-}"
+    rm -f "${MERGED_FILE:-}"
 }
 
 main() {
@@ -1317,9 +1187,7 @@ main() {
     clone_layers
 
     # ── Phase 2 ──────────────────────────────────────────────────────────────
-    load_capabilities
-    load_questions
-    load_presets
+    load_merged
     load_prior_machine
     if [[ -n "$ANSWERS_FILE" ]]; then
         load_answers_file "$ANSWERS_FILE"

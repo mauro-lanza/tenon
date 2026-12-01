@@ -1,0 +1,6 @@
+questions:
+  - id: editor
+    type: select
+    desc: Editor (mid)
+    default: b
+    options: [{value: a}, {value: b}]

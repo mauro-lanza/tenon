@@ -1217,7 +1217,7 @@ cmd_layers() {
             || args+=(--machine "$MACHINE_FILE")
     fi
 
-    exec "$LAYER_SYNC" "$sub" "${args[@]+"${args[@]}"}"
+    TENON_RUNTIME_PY="$RUNTIME_PY" exec "$LAYER_SYNC" "$sub" "${args[@]+"${args[@]}"}"
 }
 
 cmd_capabilities() {

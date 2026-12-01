@@ -7,7 +7,7 @@ shopt -s extglob
 
 # Section names, in run order. Each is a function of the same name with `-`
 # turned into `_`, defined below.
-SECTIONS=(shellcheck bootstrap templates syntax contract machine run-state
+SECTIONS=(shellcheck bootstrap layer-merge templates syntax contract machine run-state
           manifest progress roles runner negative layers agreement ansible-lint)
 
 verbose="${TENON_CHECK_VERBOSE:-0}"
@@ -179,7 +179,7 @@ if ! command -v shellcheck >/dev/null 2>&1; then
     echo "       (it is also the 'shellcheck' capability in the public layer)" >&2
     exit 1
 fi
-shellcheck -S style -x bootstrap.sh scripts/!(tenon-orphans) tests/*.sh
+shellcheck -S style -x bootstrap.sh scripts/!(tenon-orphans|tenon_machine.py) tests/*.sh
 echo "  ok  no findings"
 }
 
@@ -189,6 +189,14 @@ echo "  ok  no findings"
 section_bootstrap() {
 echo "==> Bootstrap prompt behaviour"
 ./tests/bootstrap-prompts.sh
+}
+
+# The layer merge exists twice: scripts/tenon_machine.py (the menus bootstrap.sh
+# offers) and the core role (the registries a run uses). Both run over one fixture
+# and must agree; see the header of tests/layer-merge.sh.
+section_layer_merge() {
+echo "==> Layer merge: bootstrap.sh vs engine"
+TENON_PY="$TENON_PY" ./tests/layer-merge.sh
 }
 
 # Templated shell only becomes shell after rendering, so a broken runner would
@@ -272,7 +280,7 @@ PY
 # which is the one that will actually import it.
 echo "==> Callback plugin"
 "$TENON_PY" -m py_compile callback_plugins/tenon_state.py
-"$TENON_PY" -c 'import ast; ast.parse(open("scripts/tenon-orphans").read())'
+"$TENON_PY" -c 'import ast; ast.parse(open("scripts/tenon-orphans").read()); ast.parse(open("scripts/tenon_machine.py").read())'
 "$TENON_PY" - <<'PY'
 import sys
 sys.path.insert(0, "callback_plugins")
@@ -1171,14 +1179,24 @@ for expect in \
     "config src 'no-such-config-file' matches no files/" \
     "capability 'deadreq' is offerable on no platform" \
     "preset selects capability 'deadreq', which is offerable on no platform" \
-    "capability 'badplatforms' platforms: must be a non-empty list"
+    "capability 'badplatforms' platforms: must be a non-empty list" \
+    "requires cycle: cyc-a -> cyc-b -> cyc-a" \
+    "question 'yesno' value yes is unquoted" \
+    "question 'yesno' value 1.50 is unquoted"
 do
     if ! grep -qF "$expect" <<<"$lint_out"; then
         echo "ERROR: linter did not report: $expect" >&2
         exit 1
     fi
 done
-echo "  ok  all 20 broken references rejected"
+echo "  ok  all 23 broken references rejected"
+for unflagged in "value no is unquoted" "value 2.50 is unquoted" "value fine is unquoted"; do
+    if grep -qF "$unflagged" <<<"$lint_out"; then
+        echo "ERROR: the linter flagged a quoted or plain string: $unflagged" >&2
+        exit 1
+    fi
+done
+echo "  ok  only unquoted bool-like and float-like question values are flagged"
 
 # One malformed file is one error, not one per projection read from it.
 malformed_count="$(grep -cF "malformed/capabilities.yml is not valid YAML" <<<"$lint_out" || true)"

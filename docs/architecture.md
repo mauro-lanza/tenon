@@ -168,7 +168,8 @@ the platforms whose managers (`MANAGERS_<platform>`, kept equal to the profiles'
 `extensions:` (every platform) and the `platform:` of its config entries; nothing
 platform-specific means both. Each list is then narrowed by the capability's
 `requires` chain. `capabilities list` reports it as `platforms` and `offerable`.
-Bootstrap (menu, preset entries, question options via `implies:`), `capabilities
+Bootstrap (menu, preset entries, question options via `implies:`, through the
+merge module), `capabilities
 select` (exit 64) and `lint` (a capability offerable nowhere, or a preset naming
 one) all use it; apply only warns about a selected capability that is not
 offerable (`tenon_unofferable_selections`), the backstop for a hand-edited
@@ -247,7 +248,8 @@ and lives under `answers:` in `~/.config/tenon/machine.yml`.
 capability that installs it.
 
 `validate` is checked in two places by two different regex engines — bash ERE at
-the bootstrap prompt, Python `re` on apply, because machine.yml is editable by
+the bootstrap prompt (the merge module only passes the pattern through), Python
+`re` on apply, because machine.yml is editable by
 hand and an `--answers` file can come from anywhere. Patterns must therefore use
 the subset both understand: `[^ @]`, `+`, `*`, `?`, `^`, `$`, `\.` are safe;
 POSIX names like `[[:space:]]` are bash-only and `\s`/`\d`/`\w` are Python-only.
@@ -336,14 +338,39 @@ Precedence for a question's starting value: declared default, then this
 machine's prior answer, then the preset. The preset wins because choosing one on
 a re-run is a deliberate "start from that instead".
 
-Presets live entirely in `bootstrap.sh`. The engine has no concept of them.
+Presets are read by one place, the merge module (`scripts/tenon_machine.py`), and
+used only by `bootstrap.sh`. The engine has no concept of them.
 
-Capabilities, questions and presets are all merged by one bootstrap helper,
-`merge_layer_file`, which walks the manifest in descending priority and dedupes
-rows on their first field. The caller supplies only the filename and a `yq`
-projection, so a column layout is defined in exactly one place. It reaches the
-same union-by-id result as the engine's `merge_layer_*.yml`, which walks
-ascending and lets the last write win.
+**Layer merge.** `scripts/tenon_machine.py merged` is the one implementation of the menu-side
+merge. It walks the manifest in descending priority (on a tie the later manifest
+entry first, as the engine lets it win), takes the first declaration of each id
+wholesale, and prints one JSON document: `capabilities`, `questions`, `presets`
+(each item carrying its winning `layer`) and `presets_dropped`. Bootstrap runs it
+with the runtime's Python, which has PyYAML because ansible-core depends on it,
+and reads the result with `yq`. The script is obtained like the other helpers
+(checkout, else raw URL) and is deployed next to them with the `cli` tag.
+
+It filters for display only: capabilities the platform cannot offer are dropped,
+options implying one are hidden and a default on one moves to the first shown
+option, and presets lose such capabilities. Which capabilities those are comes
+from `tenon-layers capabilities list`, the single implementation of
+"Capability platforms". Capabilities are ordered so one follows the capability it
+`requires`, because the prompt gate is a single forward pass; a requirement no
+layer declares leaves the entry in place. Each capability carries `present`: its
+`adopt_if_present` with `{{ home_dir }}` and `{{ homebrew_prefix }}` expanded,
+probed for existence.
+
+The engine's `merge_layer_*.yml` reach the same union-by-id result ascending,
+with the last write winning, and keep the registry complete.
+`tests/layer-merge.sh` runs both over one fixture and compares them, listing
+every intended difference.
+
+The module reads YAML with PyYAML, as Ansible does, so it follows YAML 1.1: an
+unquoted `yes`/`no`/`on`/`off` is a bool and `1.50` is `1.5`. `tenon-layers lint`
+warns about such unquoted question values and defaults. A `requires` cycle is
+an error: `tenon_machine.py merged` fails on one among the offerable
+capabilities, and `tenon_machine.py cycles` (run by lint with the runtime's
+Python, the winning layer's `requires` over every capability) on any.
 
 `bootstrap.sh --answers <file>` skips every prompt and takes the whole
 preference set from a file with the same shape `write_machine` emits — so a
@@ -438,14 +465,14 @@ execution model than production is testing something else.
   if it holds `local.yml` and `scripts/tenon-layers`; otherwise every
   consumer downloads what it needs. `bash <(curl ...)` resolves to `/dev/fd`
   and takes the same path.
-- **Merged registries use ASCII Unit Separator, not tab.** Tab is IFS
-  whitespace, so `read` collapses an empty middle field (a `feature` has no
-  `packages`) and shifts every later column left.
+- **`--answers` rows use ASCII Unit Separator, not tab.** Tab is IFS
+  whitespace, so `read` collapses an empty middle field and shifts every later
+  column left.
 - **The GitHub readiness probe is an SSH operation**, not `gh auth status`,
   which passes on a token-only login and then fails on clone with
   `Permission denied (publickey)`.
-- **Prompt loops read their list on FD 3**, because a `done < file` redirect
-  also covers the body, so every prompt would eat the next list line.
+- **Prompt loops read the merged JSON with `yq` per item**, never from a
+  redirected file, so a prompt's `read` cannot consume the next list line.
 
 ### Probes under `--check`
 

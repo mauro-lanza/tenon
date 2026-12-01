@@ -21,8 +21,9 @@
     mode: "0700"
   tags: [cli]
 
-# Standalone helpers: bootstrap.sh needs the first two before the runner exists;
-# tenon-orphans is deployed with them so the runner finds all three in one place.
+# Standalone helpers, deployed side by side: bootstrap.sh needs tenon-layers and
+# tenon-machine before the runner exists, and tenon-layers lint runs
+# tenon_machine.py (the layer merge) next to itself.
 - name: Deploy the standalone helpers
   ansible.builtin.copy:
     src: "{{ playbook_dir }}/scripts/{{ item }}"
@@ -32,6 +33,7 @@
     - tenon-layers
     - tenon-machine
     - tenon-orphans
+    - tenon_machine.py
   tags: [cli]
 
 # No handler notification: launchd re-reads the PROGRAM at each scheduled fire,

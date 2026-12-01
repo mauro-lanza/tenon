@@ -1,0 +1,7 @@
+presets:
+  - id: base
+    desc: Base (low)
+    capabilities: [alpha, nowhere]
+    answers: {editor: a, name: "Ünï: x"}
+  - id: plain
+    capabilities: [beta, nowhere]

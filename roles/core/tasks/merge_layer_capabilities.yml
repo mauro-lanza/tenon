@@ -23,9 +23,9 @@
 - name: "[{{ _layer.name }}] Assert capabilities.yml declares a list"
   ansible.builtin.assert:
     that:
-      - _incoming_capabilities.capabilities is not string
-      - _incoming_capabilities.capabilities is not mapping
-      - (_incoming_capabilities.capabilities | default([], true)) is sequence
+      - _incoming_capabilities.get('capabilities') is not string
+      - _incoming_capabilities.get('capabilities') is not mapping
+      - (_incoming_capabilities.get('capabilities') | default([], true)) is sequence
     fail_msg: >-
       Layer '{{ _layer.name }}' has a malformed capabilities.yml: the top-level
       `capabilities` key must be a list of capability entries (or the file must

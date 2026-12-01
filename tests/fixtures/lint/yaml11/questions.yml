@@ -1,0 +1,10 @@
+questions:
+  - id: yesno
+    type: select
+    default: yes
+    options:
+      - {value: yes}
+      - {value: "no"}
+      - {value: 1.50}
+      - {value: "2.50"}
+      - {value: fine}

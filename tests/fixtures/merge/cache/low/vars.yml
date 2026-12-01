@@ -1,0 +1,4 @@
+mrg_list: [low, both]
+mrg_scalar: low
+mrg_nullkey: kept
+mrg_nested: {a: low, b: low}

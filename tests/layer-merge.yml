@@ -1,0 +1,30 @@
+---
+# The engine's layer merge over tests/fixtures/merge, dumped as JSON to
+# `merge_out` for tests/layer-merge.sh to compare with bootstrap.sh's merge.
+- name: Dump the engine's layer merge
+  hosts: localhost
+  connection: local
+  gather_facts: true
+  vars:
+    home_dir: "{{ merge_home }}"
+    tenon_layer_cache: "{{ playbook_dir }}/fixtures/merge/cache"
+    tenon_machine_file: "{{ playbook_dir }}/fixtures/merge/machine.yml"
+    tenon_schema_version: 2
+    homebrew_prefix: "{{ merge_brew }}"
+    tenon_package_manager_probes:
+      brew: "{{ playbook_dir }}/layer-merge.yml"
+  pre_tasks:
+    - name: Initialize tenon orchestration
+      ansible.builtin.import_role:
+        name: core
+      tags: [always]
+  tasks:
+    - name: Write the merged registries
+      ansible.builtin.copy:
+        dest: "{{ merge_out }}"
+        mode: "0600"
+        content: >-
+          {{ {'capabilities': tenon_capability_registry,
+              'questions': tenon_question_registry,
+              'active': tenon_active_capabilities,
+              'vars': tenon_merged_vars} | to_json }}

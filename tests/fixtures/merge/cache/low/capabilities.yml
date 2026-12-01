@@ -1,0 +1,12 @@
+capabilities:
+  - {id: alpha, desc: "low alpha"}
+  - {id: beta, desc: "low beta", requires: alpha}
+  - {id: shared, desc: "from low", requires: alpha, adopt_if_present: "{{ home_dir }}/absent"}
+  - {id: uni, desc: "Ünï: it's # not a comment, a=b"}
+  - {id: quoted, desc: "say \"hi\""}
+  - {id: tab, desc: "back\\slash"}
+  - {id: present-spaced, desc: "adopted", adopt_if_present: "{{  home_dir  }}/present"}
+  - {id: absent, desc: "not adopted", adopt_if_present: "{{home_dir}}/absent"}
+  - {id: nowhere, desc: "hidden on every platform", platforms: [Plan9]}
+  - {id: orphan, desc: "requires something no layer declares", requires: external-thing}
+  - {id: brew-present, desc: "adopted", adopt_if_present: "{{ homebrew_prefix }}/present"}

@@ -50,17 +50,21 @@ applies.
 
 Extend the tests when you touch what they cover:
 
-- **`tests/bootstrap-prompts.sh`** — the prompt flow. That path only executes on
+- **`tests/bootstrap-prompts.sh`** — the prompt flow, driven from the merged JSON the module produces, and the first apply through the rendered `tenon` command (busy 75, failed apply, failed check). That path only executes on
   a fresh machine, which is exactly where nobody is watching: it once shipped a
   capability menu that selected nothing at all, silently, because the prompt and
   the capability list were both reading stdin. `bash -n` cannot see that class of
   bug; only driving the loop with scripted answers can.
-- **`tests/runner.sh`** — the rendered runner with `git`/`ansible-pull`/`brew` stubbed: connectivity retry, run lock, success stamps, `status`, `layers new`, `orphans`.
+- **`tests/runner.sh`** — the rendered runner with `git`/`ansible-pull`/`brew` stubbed: connectivity retry, run lock, success stamps, `status`, `history`/`log`/`progress`/`version` and their `--json` shapes, `layers new`, `layers lint` through the real module, `orphans`.
 - **`tests/{robustness,repositories,logins,upgrade}.yml`** — roles against scratch HOME/repos and a stub `brew`.
 - **`tests/{state,manifest,orphans,truncation,failure,scheduled-agents}.yml`** and `tests/packages-record.yml` —
   the run-state callback and the scheduled-agent lifecycle: what a run records,
   the inventory and its orphans (files and packages), truncation, and that a
   failed run says so.
+- **`tests/layer-merge.sh`** (with `tests/layer-merge.yml`, `tests/fixtures/merge/`) — runs the
+  layer merge module (`scripts/tenon_machine.py`, as `bootstrap.sh` calls it) and the core role
+  over one fixture and compares them field by field; intended differences are listed in the
+  script with their reason. It also pins the menu order and the winner of each overlapping id.
 - **`tests/contract.yml`** — the merge logic. Confirm list vars append, scalar
   vars take the highest-priority value, capability ids collide correctly, and
   machine-local settings stay out of layer `vars.yml`.
@@ -68,7 +72,7 @@ Extend the tests when you touch what they cover:
   `schema_version`, malformed `capabilities.yml`). These assert a bad layer is
   *rejected for the stated reason*, so a guard cannot silently degrade into a
   no-op that still looks like a passing suite.
-- **`tests/fixtures/lint/`** — the layer linter. Capabilities, questions and
+- **`tests/fixtures/lint/`** — the layer linter (also the `cycle` and `yaml11` layers). Capabilities, questions and
   presets refer to each other by id, and every such reference fails *silently*
   when wrong: a preset naming a capability that does not exist simply selects
   nothing. Each broken reference in the fixture must be reported by name.

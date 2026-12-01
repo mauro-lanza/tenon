@@ -1,0 +1,3 @@
+capabilities:
+  - {id: shared, desc: "from mid", requires: beta}
+  - {id: mid-only, desc: "mid only"}

@@ -21,9 +21,9 @@
 - name: "[{{ _layer.name }}] Assert questions.yml declares a list"
   ansible.builtin.assert:
     that:
-      - _incoming_questions.questions is not string
-      - _incoming_questions.questions is not mapping
-      - (_incoming_questions.questions | default([], true)) is sequence
+      - _incoming_questions.get('questions') is not string
+      - _incoming_questions.get('questions') is not mapping
+      - (_incoming_questions.get('questions') | default([], true)) is sequence
     fail_msg: >-
       Layer '{{ _layer.name }}' has a malformed questions.yml: the top-level
       `questions` key must be a list of question entries (or the file must omit

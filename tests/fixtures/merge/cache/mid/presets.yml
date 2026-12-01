@@ -1,0 +1,8 @@
+presets:
+  - id: base
+    desc: Base (mid)
+    capabilities: [mid-only]
+  - id: mid-preset
+    desc: Mid preset
+    capabilities: []
+    answers: {port: 8080, flag: true}

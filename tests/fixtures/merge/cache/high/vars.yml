@@ -1,0 +1,4 @@
+mrg_list: [high, both]
+mrg_scalar: high
+mrg_nullkey:
+mrg_nested: {b: high, c: high}

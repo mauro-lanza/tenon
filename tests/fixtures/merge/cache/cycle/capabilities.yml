@@ -1,0 +1,4 @@
+capabilities:
+  - {id: cyc-c, desc: "depends on the cycle", requires: cyc-a}
+  - {id: cyc-a, desc: "a", requires: cyc-b}
+  - {id: cyc-b, desc: "b", requires: cyc-a}

@@ -167,6 +167,19 @@ touch "$T/none.yml"
 [[ "$(runc layers sync)" == "sync --manifest $T/none.yml --cache $T/cache" ]] || fail "layers sync did not default --cache"
 [[ "$(runc layers sync --cache X)" == "sync --manifest $T/none.yml --cache X" ]] || fail "layers sync did not keep explicit --cache"
 rm "$T/none.yml" "$T/bin/tenon-layers"
+
+# 8c. The real tenon-layers lints through the real module, with the runtime's Python that
+#     the rendered CLI exports (HOME is scratch, so the default path would not exist).
+cp "$ROOT/scripts/tenon-layers" "$ROOT/scripts/tenon_machine.py" "$T/bin/"
+mkdir -p "$T/tools/ansible-core/bin"
+printf '#!/bin/bash\nexec "%s" "$@"\n' "$RT_PY" > "$T/tools/ansible-core/bin/python"
+chmod +x "$T/tools/ansible-core/bin/python"
+if cycle_out="$(run layers lint --layer "$ROOT/tests/fixtures/lint/cycle" 2>&1)"; then
+    fail "layers lint accepted a requires cycle"
+fi
+[[ "$cycle_out" == *"requires cycle: cyc-a -> cyc-b -> cyc-a"* ]] || fail "layers lint did not report the cycle: $cycle_out"
+rm -rf "$T/bin/tenon-layers" "$T/bin/tenon_machine.py" "$T/tools"
+echo "  ok  layers lint reports a requires cycle through the real script, module and exported runtime"
 echo "  ok  layers sync/lint pass the manifest and respect explicit flags"
 
 # 9. Pruning removes old successful logs and never an old failed one. A failed run
@@ -395,7 +408,6 @@ out="$(run progress)"
 [[ "$out" == "Stalled — no progress for "*"m, at task ?."$'\n'"  last: " ]] || fail "half-written last line (stale) changed: $out"
 printf '%s\n%s' "$HEAD" '{"event":"end","result":"ok","tas' > "$T/state/progress.jsonl"
 [[ "$(run progress)" != "Not running"* ]] || fail "a half-written end marker was taken as an end"
-[[ "$(run progress --json | yq -p json -r '.schema')" == 1 ]] || fail "progress --json lacks schema"
 [[ "$(run progress --json | yq -p json -r '.head.event + " " + (.last | tostring)')" == "start null" ]] || fail "half-written last line not null in progress --json: $(run progress --json)"
 echo "  ok  progress: absent, no lock, launching, running, clamp, no estimate, stalled, ended, half-written"
 

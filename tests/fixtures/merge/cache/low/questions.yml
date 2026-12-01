@@ -1,0 +1,16 @@
+questions:
+  - id: editor
+    type: select
+    desc: Editor (low)
+    default: a
+    options: [{value: a}, {value: b}]
+  - id: name
+    type: text
+    desc: "Ünï: name"
+    default: "Ünï: x"
+    validate: "^.+$"
+  - id: quoted
+    type: text
+    desc: "say \"hi\""
+  - id: nodesc
+    type: text

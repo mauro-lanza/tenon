@@ -1,0 +1,4 @@
+capabilities:
+  - {id: shared, desc: "from high"}
+  - {id: gamma, desc: "high gamma", requires: beta}
+  - {id: present-tight, desc: "adopted", adopt_if_present: "{{home_dir}}/present"}

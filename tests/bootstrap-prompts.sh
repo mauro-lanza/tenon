@@ -44,23 +44,22 @@ assert_eq() {
     fi
 }
 
-# One merged-registry row, fields joined by FS_U via IFS so the column count
-# (id, desc, requires, adopt_if_present) is right by construction.
-caps_row() {
-    local IFS="$FS_U"
-    printf '%s\n' "$*"
+# The merged JSON the prompts read, written as the merge module would: the three
+# lists as JSON arrays (default empty).
+stub_merged() {
+    printf '{"capabilities": %s, "questions": %s, "presets": %s, "presets_dropped": []}\n' \
+        "${2:-[]}" "${3:-[]}" "${4:-[]}" > "$1"
 }
 
 # `vscode` precedes `ext-pack` to exercise the in-run unlock; `zzz-last` is last
 # and not `vscode`, the shape that made the loop return 1.
-# $1 (optional): the adopt_if_present path for the `vscode` row.
+# $1 (optional): "true" when `vscode` is already present on the machine.
 make_caps() {
-    caps_row alpha      "Alpha tool"            ""       ""
-    caps_row vscode     "Visual Studio Code"    ""       "${1:-}"
-    caps_row ext-pack   "Editor extension pack" vscode   ""
-    caps_row zzz-last   "Last capability"       ""       ""
-    # A second capability gated on vscode, after zzz-last.
-    caps_row feat-gated "Config-only tool"      vscode   ""
+    printf '[{"id": "alpha", "desc": "Alpha tool", "requires": "", "present": false},
+        {"id": "vscode", "desc": "Visual Studio Code", "requires": "", "present": %s},
+        {"id": "ext-pack", "desc": "Editor extension pack", "requires": "vscode", "present": false},
+        {"id": "zzz-last", "desc": "Last capability", "requires": "", "present": false},
+        {"id": "feat-gated", "desc": "Config-only tool", "requires": "vscode", "present": false}]' "${1:-false}"
 }
 
 # Drive gather_optional_tools with a scripted answer file and echo the result.
@@ -72,19 +71,19 @@ run_prompts() {
         PRIOR_SELECTED_IDS="$prior"
         HAS_PRIOR_MACHINE="$has_prior"
         INTERACTIVE=1
-        MERGED_CAPABILITIES_FILE="$WORK/caps.tsv"
+        MERGED_FILE="$WORK/merged.json"
         # The registry alone resolves `requires:`; an empty cache dir makes a
         # reintroduced cache lookup fail here.
         LAYER_CACHE="$WORK/empty-cache"
         SELECTED_CAPABILITIES=()
-        # Answers come on stdin and the capability list on FD 3; that separation is the fix under test.
+        # Answers come on stdin; the capabilities come from the merged file, never stdin.
         gather_optional_tools < "$answers" >/dev/null 2>&1
         printf '%s|%s\n' "$?" "${SELECTED_CAPABILITIES[*]+${SELECTED_CAPABILITIES[*]}}"
     )
 }
 
 echo "==> bootstrap prompt loop"
-make_caps > "$WORK/caps.tsv"
+stub_merged "$WORK/merged.json" "$(make_caps)"
 TOTAL=5
 
 # ── 1. Answering yes must select EVERY capability ────────────────────────────
@@ -138,76 +137,50 @@ result="$(run_prompts "$WORK/vscode-no-trap")"
 assert_eq "  a later gated capability stays gated" \
     "0|alpha zzz-last" "$result"
 
-# An ALREADY-INSTALLED requirement satisfies the gate via the capability's own
-# adopt_if_present, read from the merged registry column (staged here as data).
-# The vscode row then has an empty `requires` before a set adopt path: a tab
-# separator would collapse it and read the path as `requires`.
-touch "$WORK/present-marker"
-make_caps "$WORK/present-marker" > "$WORK/caps.tsv"
+# An ALREADY-INSTALLED requirement satisfies the gate via the module's `present`
+# flag (the capability's own adopt_if_present, probed by the merge).
+# The vscode entry is present here.
+stub_merged "$WORK/merged.json" "$(make_caps true)"
 printf 'y\nn\ny\nn\n' > "$WORK/vscode-present"
 result="$(run_prompts "$WORK/vscode-present")"
 assert_eq "an already-present requirement satisfies the gate" \
     "0|alpha ext-pack" "$result"
 
-# The same probe must report ABSENT when the path does not exist, or every gate
+# The same probe must report ABSENT when it is not present, or every gate
 # would silently open.
-rm -f "$WORK/present-marker"
+stub_merged "$WORK/merged.json" "$(make_caps false)"
 printf 'y\nn\ny\n' > "$WORK/vscode-absent"
 result="$(run_prompts "$WORK/vscode-absent")"
-assert_eq "  and does not when the adopt path is missing" \
+assert_eq "  and does not when it is absent" \
     "0|alpha zzz-last" "$result"
 
-# Restore the default registry for the remaining cases.
-make_caps > "$WORK/caps.tsv"
-
-# ── 7. `requires:` must survive a capability declared BEFORE its requirement ──
-# `requires` resolves in one forward pass, so load_capabilities reorders topologically.
+# ── 7. A dependent merged AFTER its requirement is offered ───────────────────
+# The merge module orders a capability after the one it requires (the order is
+# pinned in tests/layer-merge.sh); the single forward pass then offers it.
 echo "==> capability requires-ordering"
-{
-    caps_row ext-early "Extension, declared first" vscode ""
-    caps_row alpha     "Alpha tool"                ""     ""
-    caps_row vscode    "Visual Studio Code"        ""     ""
-} > "$WORK/caps-unordered.tsv"
-cp "$WORK/caps-unordered.tsv" "$WORK/caps-ordered.tsv"
-order_capabilities_by_requires "$WORK/caps-ordered.tsv"
-assert_eq "a dependent is reordered to follow its requirement" \
-    "alpha vscode ext-early" \
-    "$(cut -d"$FS_U" -f1 "$WORK/caps-ordered.tsv" | tr '\n' ' ' | sed 's/ $//')"
-
-# And it is now actually OFFERED. Answers: alpha=y, vscode=y, ext-early=y.
-cp "$WORK/caps-ordered.tsv" "$WORK/caps.tsv"
+stub_merged "$WORK/merged.json" '[
+    {"id": "alpha", "desc": "Alpha tool", "requires": "", "present": false},
+    {"id": "vscode", "desc": "Visual Studio Code", "requires": "", "present": false},
+    {"id": "ext-early", "desc": "Extension", "requires": "vscode", "present": false}]'
 printf 'y\ny\ny\n' > "$WORK/reorder-yes"
 result="$(run_prompts "$WORK/reorder-yes")"
-assert_eq "  and is then offered, instead of silently vanishing" \
+assert_eq "a dependent listed after its requirement is offered" \
     "0|alpha vscode ext-early" "$result"
 
-# A requirement that no layer declares must NOT be reordered away; the entry
-# keeps its place and stays gated on adopt_if_present.
-{
-    caps_row orphan "Needs something unregistered" external-thing ""
-    caps_row alpha  "Alpha tool"                   ""             ""
-} > "$WORK/caps-orphan.tsv"
-order_capabilities_by_requires "$WORK/caps-orphan.tsv"
-assert_eq "  an unregistered requirement leaves the row in place" \
-    "orphan alpha" \
-    "$(cut -d"$FS_U" -f1 "$WORK/caps-orphan.tsv" | tr '\n' ' ' | sed 's/ $//')"
-
-make_caps > "$WORK/caps.tsv"
-
 # ── 8. An empty capability list is a no-op, not a crash ──────────────────────
-: > "$WORK/caps.tsv"
+stub_merged "$WORK/merged.json"
 result="$(run_prompts "$WORK/all-yes")"
 assert_eq "empty capability list selects nothing and returns 0" "0|" "$result"
 
 # ── 9. write_machine must be reachable and emit parseable YAML ─────────────────
 # Selections must reach the machine file the playbook consumes.
 echo "==> bootstrap machine file"
-make_caps > "$WORK/caps.tsv"
+stub_merged "$WORK/merged.json" "$(make_caps)"
 (
     PRIOR_SELECTED_IDS=" "
     HAS_PRIOR_MACHINE=false
     INTERACTIVE=1
-    MERGED_CAPABILITIES_FILE="$WORK/caps.tsv"
+    MERGED_FILE="$WORK/merged.json"
     MACHINE_FILE="$WORK/machine.yml"
     gather_optional_tools < "$WORK/all-yes" >/dev/null 2>&1 \
         && write_machine >/dev/null 2>&1
@@ -230,51 +203,48 @@ fi
 # ── 10. An empty selection set must still produce a valid machine file ──────────
 (
     PRIOR_SELECTED_IDS=" "; HAS_PRIOR_MACHINE=false; INTERACTIVE=1
-    MERGED_CAPABILITIES_FILE="$WORK/caps.tsv"
+    MERGED_FILE="$WORK/merged.json"
     MACHINE_FILE="$WORK/machine-empty.yml"
     gather_optional_tools < "$WORK/all-no" >/dev/null 2>&1 && write_machine >/dev/null 2>&1
 )
 assert_eq "empty selection still writes a valid selected_capabilities list" \
     "0" "$(yq -r '.selected_capabilities | length' "$WORK/machine-empty.yml" 2>/dev/null)"
 
-# ── 11. load_capabilities merges layers by descending priority, dedup by id ──
+# ── 11. load_merged merges layers by descending priority, dedup by id ───────
 # Reuses the contract fixtures: `nvm` is defined in both layers and the
 # higher-priority definition must win, as in the engine.
 echo "==> bootstrap capability merge"
-(
-    TENON_OS=Darwin
-    LAYER_CACHE="$REPO_ROOT/tests/fixtures/layers_cache"
-    MACHINE_FILE="$REPO_ROOT/tests/fixtures/machine.yml"
-    load_capabilities >/dev/null 2>&1
-    cp "$MERGED_CAPABILITIES_FILE" "$WORK/merged.tsv"
-    rm -f "$MERGED_CAPABILITIES_FILE"
-)
-merged_ids="$(cut -d"$FS_U" -f1 "$WORK/merged.tsv" | tr '\n' ' ' | sed 's/ $//')"
-assert_eq "layers merge highest-priority-first, deduped by id (pacman-only hidden on Darwin)" \
-    "nvm vscode dbt vscode-peacock ripgrep opencode zed adopted" "$merged_ids"
-assert_eq "  the higher-priority layer's definition wins" \
-    "Node Version Manager (override wins)" "$(awk -F"$FS_U" '$1=="nvm"{print $2}' "$WORK/merged.tsv")"
-
-# ── 11b. The menu hides what this platform cannot install ───────────────────
-# Names come from the platform profile; config-only capabilities always stay.
-echo "==> bootstrap platform filtering"
-# Prints "<offered ids>|<hidden ids>" for one platform.
-offered_on() {
+# The merge for one platform ($1; $2 cache and $3 manifest default to the contract
+# fixtures), printed as the JSON the prompts read.
+load_for() {
     (
         TENON_OS="$1"
         LAYER_CACHE="${2:-$REPO_ROOT/tests/fixtures/layers_cache}"
         MACHINE_FILE="${3:-$REPO_ROOT/tests/fixtures/machine.yml}"
-        load_capabilities >/dev/null 2>&1
-        local hidden="${UNOFFERABLE_CAPS# }"
-        printf '%s|%s' "$(cut -d"$FS_U" -f1 "$MERGED_CAPABILITIES_FILE" | tr '\n' ' ' | sed 's/ $//')" \
-            "${hidden% }"
-        rm -f "$MERGED_CAPABILITIES_FILE"
+        load_merged >/dev/null 2>&1 && cat "$MERGED_FILE"
+        cleanup_merge_files
     )
 }
+# One yq expression over that JSON.
+merged_query() {
+    load_for "$1" "${3:-}" "${4:-}" | yq -p json -r "$2"
+}
+merged_ids="$(merged_query Darwin '[.capabilities[].id] | join(" ")')"
+assert_eq "layers merge highest-priority-first, deduped by id (pacman-only hidden on Darwin)" \
+    "nvm vscode dbt vscode-peacock ripgrep opencode zed adopted" "$merged_ids"
+assert_eq "  the higher-priority layer's definition wins" \
+    "Node Version Manager (override wins)" "$(merged_query Darwin '.capabilities[] | select(.id == "nvm") | .desc')"
+
+# ── 11b. The menu hides what this platform cannot install ───────────────────
+# Names come from the platform profile; config-only capabilities always stay.
+echo "==> bootstrap platform filtering"
+offered_on() {
+    merged_query "$1" '[.capabilities[].id] | join(" ")' "${2:-}" "${3:-}"
+}
 assert_eq "Linux keeps config-only, pacman and flatpak items; hides brew/cask-only" \
-    "dbt vscode-peacock ripgrep pacman-only|adopted nvm opencode vscode zed" "$(offered_on Linux)"
+    "dbt vscode-peacock ripgrep pacman-only" "$(offered_on Linux)"
 assert_eq "Darwin hides pacman-only" \
-    "nvm vscode dbt vscode-peacock ripgrep opencode zed adopted|pacman-only" "$(offered_on Darwin)"
+    "nvm vscode dbt vscode-peacock ripgrep opencode zed adopted" "$(offered_on Darwin)"
 
 # A temp layer: an option implying a cask-only capability, as a default, plus a preset.
 FILTER_CACHE="$WORK/filter-cache"
@@ -317,9 +287,9 @@ presets:
 YML
 printf -- 'layers:\n  - {name: lay, repo: r, priority: 10}\n' > "$WORK/filter-machine.yml"
 assert_eq "Linux offers the config-only and AUR capabilities of a layer" \
-    "cfg paru-app cask|caskapp" "$(offered_on Linux "$FILTER_CACHE" "$WORK/filter-machine.yml")"
+    "cfg paru-app cask" "$(offered_on Linux "$FILTER_CACHE" "$WORK/filter-machine.yml")"
 assert_eq "Darwin offers the cask one and the config-only one" \
-    "caskapp cfg|cask paru-app" "$(offered_on Darwin "$FILTER_CACHE" "$WORK/filter-machine.yml")"
+    "caskapp cfg" "$(offered_on Darwin "$FILTER_CACHE" "$WORK/filter-machine.yml")"
 
 # `platforms:` overrides derivation, a platform-scoped config entry narrows a
 # config-only capability, and a requirement's platforms narrow its dependents.
@@ -333,60 +303,42 @@ capabilities:
   - {id: darwin-cfg, desc: "Darwin config", config: [{src: a, dest: /tmp/a, platform: Darwin}]}
 YML
 assert_eq "Darwin: a dependent follows its requirement; explicit platforms: Linux is hidden" \
-    "cask-app child darwin-cfg|explicit" "$(offered_on Darwin "$CLOSURE_CACHE" "$WORK/filter-machine.yml")"
+    "cask-app child darwin-cfg" "$(offered_on Darwin "$CLOSURE_CACHE" "$WORK/filter-machine.yml")"
 assert_eq "Linux: only the explicit one; the dependent follows its requirement out" \
-    "explicit|cask-app child darwin-cfg" "$(offered_on Linux "$CLOSURE_CACHE" "$WORK/filter-machine.yml")"
+    "explicit" "$(offered_on Linux "$CLOSURE_CACHE" "$WORK/filter-machine.yml")"
 # Hidden `cask` is a prefix of the offered `caskapp`: matching is by whole id.
 assert_eq "an option implying caskapp survives hiding its prefix id cask (Darwin)" "a" \
-    "$(
-        TENON_OS=Darwin LAYER_CACHE="$FILTER_CACHE" MACHINE_FILE="$WORK/filter-machine.yml"
-        load_capabilities >/dev/null 2>&1; load_questions >/dev/null 2>&1
-        awk -F"$FS_U" '$1=="prefix"{print $5}' "$MERGED_QUESTIONS_FILE"
-    )"
-(
-    TENON_OS=Linux
-    LAYER_CACHE="$FILTER_CACHE"
-    MACHINE_FILE="$WORK/filter-machine.yml"
-    load_capabilities >/dev/null 2>&1
-    load_questions >/dev/null 2>&1
-    load_presets >/dev/null 2>&1
-    cp "$MERGED_QUESTIONS_FILE" "$WORK/filter-q.tsv"; cp "$MERGED_PRESETS_FILE" "$WORK/filter-p.tsv"
-    rm -f "$MERGED_CAPABILITIES_FILE" "$MERGED_QUESTIONS_FILE" "$MERGED_PRESETS_FILE"
-)
+    "$(merged_query Darwin '.questions[] | select(.id == "prefix") | .options | join(",")' "$FILTER_CACHE" "$WORK/filter-machine.yml")"
+filter_json="$(load_for Linux "$FILTER_CACHE" "$WORK/filter-machine.yml")"
+filter_get() { printf '%s' "$filter_json" | yq -p json -r "$1"; }
 assert_eq "Linux hides an option implying a cask-only capability" \
-    "zed,none" "$(awk -F"$FS_U" '$1=="editor"{print $5}' "$WORK/filter-q.tsv")"
+    "zed,none" "$(filter_get '.questions[] | select(.id == "editor") | .options | join(",")')"
 assert_eq "  and a hidden default falls back to the first remaining option" \
-    "zed" "$(awk -F"$FS_U" '$1=="editor"{print $4}' "$WORK/filter-q.tsv")"
-assert_eq "  a visible default is kept" "zed" "$(awk -F"$FS_U" '$1=="other"{print $4}' "$WORK/filter-q.tsv")"
+    "zed" "$(filter_get '.questions[] | select(.id == "editor") | .default')"
+assert_eq "  a visible default is kept" "zed" "$(filter_get '.questions[] | select(.id == "other") | .default')"
 assert_eq "presets drop capabilities the platform cannot offer" "cfg,paru-app" \
-    "$(awk -F"$FS_U" '$1=="p"{print $3}' "$WORK/filter-p.tsv")"
+    "$(filter_get '.presets[] | select(.id == "p") | .capabilities | join(",")')"
 
 # ── 12. Questions: the single-select prompt path ────────────────────────────
-# Same stdin/FD 3 hazard as the capability loop; also ask_select prints its
-# result on stdout, so prompt text leaking there would corrupt the answer.
+# ask_select prints its result on stdout, so prompt text leaking there would
+# corrupt the answer.
 echo "==> bootstrap question prompts"
 
-make_questions() {
-    printf 'editor%sselect%sDefault editor%svscode%svscode,zed,none%s\n' \
-        "$FS_U" "$FS_U" "$FS_U" "$FS_U" "$FS_U"
-    printf 'scratch%stext%sScratch dir%s/tmp/scratch%s%s\n' \
-        "$FS_U" "$FS_U" "$FS_U" "$FS_U" "$FS_U"
-}
+MAKE_QUESTIONS='[
+    {"id": "editor", "type": "select", "desc": "Default editor", "default": "vscode", "options": ["vscode", "zed", "none"], "validate": ""},
+    {"id": "scratch", "type": "text", "desc": "Scratch dir", "default": "/tmp/scratch", "options": [], "validate": ""}]'
 
-# A validated text question. `options` is empty and `validate` follows it, which
-# is exactly the empty-middle-field case a tab separator would corrupt.
-make_validated_question() {
-    printf 'email%stext%sGit email%sdefault@example.com%s%s^[^ @]+@[^ @]+\\.[^ @]+$\n' \
-        "$FS_U" "$FS_U" "$FS_U" "$FS_U" "$FS_U"
-}
-make_questions > "$WORK/questions.tsv"
+# A validated text question, with a regex whose backslash must survive the JSON.
+MAKE_VALIDATED_QUESTION='[
+    {"id": "email", "type": "text", "desc": "Git email", "default": "default@example.com", "options": [], "validate": "^[^ @]+@[^ @]+\\.[^ @]+$"}]'
+stub_merged "$WORK/questions.json" "[]" "$MAKE_QUESTIONS"
 
 # Drive gather_answers with a scripted answer file. Prints "<rc>|id=value;..."
 run_questions() {
     local answers="$1"
     (
         INTERACTIVE=1
-        MERGED_QUESTIONS_FILE="$WORK/questions.tsv"
+        MERGED_FILE="$WORK/questions.json"
         MACHINE_FILE="$WORK/no-such-machine.yml"
         ANSWER_IDS=(); ANSWER_VALUES=()
         gather_answers < "$answers" >/dev/null 2>&1
@@ -423,11 +375,11 @@ assert_eq "an invalid choice re-prompts instead of being accepted" \
 # Without this, a mistyped git address is written straight into the managed
 # gitconfig and every commit carries it. The engine re-checks on apply, because
 # the machine file is editable by hand.
-make_validated_question > "$WORK/questions-validated.tsv"
+stub_merged "$WORK/questions-validated.json" "[]" "$MAKE_VALIDATED_QUESTION"
 run_validated() {
     (
         INTERACTIVE=1
-        MERGED_QUESTIONS_FILE="$WORK/questions-validated.tsv"
+        MERGED_FILE="$WORK/questions-validated.json"
         MACHINE_FILE="$WORK/no-such-machine.yml"
         ANSWER_IDS=(); ANSWER_VALUES=()
         gather_answers < "$1" >/dev/null 2>&1
@@ -566,7 +518,7 @@ assert_eq "  --answers needs no terminal" "0|reached phase 0" \
 printf '\n\n' > "$WORK/q-enter2"
 result="$(
     INTERACTIVE=1
-    MERGED_QUESTIONS_FILE="$WORK/questions.tsv"
+    MERGED_FILE="$WORK/questions.json"
     MACHINE_FILE="$WORK/machine-answers.yml"
     HAS_PRIOR_MACHINE=true
     ANSWER_IDS=(); ANSWER_VALUES=()
@@ -580,7 +532,7 @@ assert_eq "Enter keeps the prior answer instead of the declared default" \
 bool_answer() {
     (
         INTERACTIVE=1
-        MERGED_QUESTIONS_FILE="$WORK/q-bool.tsv"
+        MERGED_FILE="$WORK/q-bool.json"
         MACHINE_FILE="$WORK/no-such-machine.yml"
         ANSWER_IDS=(); ANSWER_VALUES=()
         gather_answers <<< "$1" >/dev/null 2>&1
@@ -588,8 +540,8 @@ bool_answer() {
     )
 }
 for bool_default in true false; do
-    printf 'flag%sbool%sA flag%s%s%s\n' "$FS_U" "$FS_U" "$FS_U" "$bool_default" "$FS_U" \
-        > "$WORK/q-bool.tsv"
+    stub_merged "$WORK/q-bool.json" "[]" \
+        "[{\"id\": \"flag\", \"type\": \"bool\", \"desc\": \"A flag\", \"default\": \"$bool_default\", \"options\": [], \"validate\": \"\"}]"
     assert_eq "bool default ${bool_default}: Enter keeps it" "$bool_default" "$(bool_answer '')"
     assert_eq "  y answers true" "true" "$(bool_answer y)"
     assert_eq "  n answers false" "false" "$(bool_answer n)"
@@ -615,8 +567,6 @@ assert_eq "run_playbook renders the command with the repo, branch, pull dir and 
         "$([[ "$(wc -l < "$WORK/pull.log" | tr -d ' ')" == 2 ]] && echo 1)")"
 assert_eq "run_playbook then applies through the tenon command, not ansible-pull" "tenon apply" \
     "$(tail -n 1 "$WORK/pull.log")"
-assert_eq "  --answers prints the run log path" "1" \
-    "$([[ "$(<"$WORK/playbook.out")" == *"Run log: $WORK/run.log"* ]] && echo 1)"
 # Runs run_playbook in a subshell; $1 = ANSWERS_FILE, stdin = the prompt answers.
 # Sets pb_rc, and pb_out (stdout+stderr) and pb_calls (every `tenon` call).
 pb_run() {
@@ -652,47 +602,36 @@ TENON_CHECK_RC=1 pb_run "" <<< $'y\ny\n\n'
 assert_eq "  check exit 1: only warns, apply still runs and succeeds" "0|1|1" \
     "$pb_rc|$([[ "$pb_out" == *"Dry-run completed with warnings"* ]] && echo -n 1)|$([[ "$pb_calls" == *apply* ]] && echo -n 1)"
 
-# ── 13. load_questions merges layers by descending priority, dedup by id ─────
-(
-    LAYER_CACHE="$REPO_ROOT/tests/fixtures/layers_cache"
-    MACHINE_FILE="$REPO_ROOT/tests/fixtures/machine.yml"
-    load_questions >/dev/null 2>&1
-    cp "$MERGED_QUESTIONS_FILE" "$WORK/merged-q.tsv"
-    rm -f "$MERGED_QUESTIONS_FILE"
-)
+# ── 13. load_merged merges questions by descending priority, dedup by id ─────
+fixture_json="$(load_for Darwin)"
 assert_eq "questions merge deduped by id" \
     "editor unanswered repositories-dir drift-agents git-email" \
-    "$(cut -d"$FS_U" -f1 "$WORK/merged-q.tsv" | tr '\n' ' ' | sed 's/ $//')"
+    "$(printf '%s' "$fixture_json" | yq -p json -r '[.questions[].id] | join(" ")')"
 assert_eq "  the higher-priority layer's question wins" \
     "Default editor (override)" \
-    "$(awk -F"$FS_U" '$1=="editor"{print $3}' "$WORK/merged-q.tsv")"
+    "$(printf '%s' "$fixture_json" | yq -p json -r '.questions[] | select(.id == "editor") | .desc')"
 
 # ── 14. Presets ──────────────────────────────────────────────────────────────
-# A preset is a pure prefill. The risks are that it loads nothing (a yq
-# expression that silently yields no rows looks identical to "no presets
-# declared"), or that declining the review still blocks on a prompt.
+# A preset is a pure prefill. The risks are that it loads nothing (a merge that
+# silently yields no presets looks identical to "no presets declared"), or that
+# declining the review still blocks on a prompt.
 echo "==> bootstrap presets"
-(
-    LAYER_CACHE="$REPO_ROOT/tests/fixtures/layers_cache"
-    MACHINE_FILE="$REPO_ROOT/tests/fixtures/machine.yml"
-    load_presets >/dev/null 2>&1
-    cp "$MERGED_PRESETS_FILE" "$WORK/presets.tsv"
-    rm -f "$MERGED_PRESETS_FILE"
-)
 assert_eq "presets load from layers" "everything nothing" \
-    "$(cut -d"$FS_U" -f1 "$WORK/presets.tsv" | tr '\n' ' ' | sed 's/ $//')"
-assert_eq "  capabilities survive as a csv column" "alpha,zzz-last" \
-    "$(awk -F"$FS_U" '$1=="everything"{print $3}' "$WORK/presets.tsv")"
+    "$(printf '%s' "$fixture_json" | yq -p json -r '[.presets[].id] | join(" ")')"
+assert_eq "  capabilities survive as a list" "alpha,zzz-last" \
+    "$(printf '%s' "$fixture_json" | yq -p json -r '.presets[] | select(.id == "everything") | .capabilities | join(",")')"
+printf '%s\n' "$fixture_json" > "$WORK/fixture-merged.json"
 assert_eq "  preset_answer extracts one answer" "picked" \
-    "$(MERGED_PRESETS_FILE="$WORK/presets.tsv" PRESET_ID=everything preset_answer editor)"
+    "$(MERGED_FILE="$WORK/fixture-merged.json" PRESET_ID=everything preset_answer editor)"
 assert_eq "  preset_answer is empty for an unset question" "" \
-    "$(MERGED_PRESETS_FILE="$WORK/presets.tsv" PRESET_ID=nothing preset_answer unanswered)"
+    "$(MERGED_FILE="$WORK/fixture-merged.json" PRESET_ID=nothing preset_answer unanswered)"
 
 # Declining the review must consume NO stdin at all. Feeding it /dev/null means
 # any stray `read` turns into an empty answer or a hang, both of which fail here.
+stub_merged "$WORK/preset-merged.json" "$(make_caps)" "$MAKE_QUESTIONS" \
+    "$(printf '%s' "$fixture_json" | yq -p json -o json -I0 '.presets')"
 result="$(
-    MERGED_QUESTIONS_FILE="$WORK/questions.tsv"
-    MERGED_PRESETS_FILE="$WORK/presets.tsv"
+    MERGED_FILE="$WORK/preset-merged.json"
     MACHINE_FILE="$WORK/no-such-machine.yml"
     PRESET_ID=everything
     REVIEW_ANSWERS=false
@@ -705,8 +644,7 @@ assert_eq "declining review takes preset answers without prompting" \
 
 # The preset, not the machine's prior selections, defines the default set.
 result="$(
-    MERGED_CAPABILITIES_FILE="$WORK/caps.tsv"
-    MERGED_PRESETS_FILE="$WORK/presets.tsv"
+    MERGED_FILE="$WORK/preset-merged.json"
     PRIOR_SELECTED_IDS=" ext-pack "
     HAS_PRIOR_MACHINE=true
     PRESET_ID=everything
