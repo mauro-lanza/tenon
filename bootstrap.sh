@@ -69,6 +69,20 @@ export HOMEBREW_NO_ANALYTICS=1
 
 # Mutable run state, declared once so every function can rely on it being set.
 INTERACTIVE=1
+# --events: never prompt; one JSON object per line on the original stdout (fd 3),
+# all human output on stderr. See "Bootstrap events" in docs/architecture.md.
+EVENTS=0
+STEP_ID=""
+STEP_MSG=""
+ERR_MSG=""
+RM_MODULE=""
+RM_LAYERS=""
+GH_PID=""
+GH_LOG=""
+# Seconds to wait for the GitHub device code to be entered; the code expires after 15 minutes.
+GH_TIMEOUT="${TENON_GH_TIMEOUT:-900}"
+# Prefix for the one sudo call bootstrap makes itself: `-A` when the UI supplied an askpass helper, `-n` in events mode without one.
+SUDO=(sudo)
 # Set by --answers, or by offer_restore: skips every prompt (`tenon setup --answers`).
 ANSWERS_FILE=""
 
@@ -124,7 +138,93 @@ NC='\033[0m' # No Color
 info()  { echo -e "${CYAN}▶${NC} $1"; }
 ok()    { echo -e "${GREEN}✓${NC} $1"; }
 warn()  { echo -e "${YELLOW}⚠${NC} $1"; }
-error() { echo -e "${RED}✗${NC} $1" >&2; }
+error() { ERR_MSG="$1"; echo -e "${RED}✗${NC} $1" >&2; }
+
+# ─── Events (--events) ───────────────────────────────────────────────────────
+# jq does not exist before the runtime is installed, so the encoder is bash.
+json_str() {
+    local s i ch c
+    # Invalid UTF-8 (a tool's raw output) would make the line invalid JSON; iconv ships with macOS and glibc.
+    if command -v iconv >/dev/null 2>&1; then
+        s="$(printf '%s' "$1" | iconv -c -f UTF-8 -t UTF-8 2>/dev/null; printf x)"
+        s="${s%x}"
+    else
+        s="$1"
+    fi
+    s="${s//\\/\\\\}"
+    s="${s//\"/\\\"}"
+    s="${s//$'\n'/\\n}"
+    s="${s//$'\r'/\\r}"
+    s="${s//$'\t'/\\t}"
+    if [[ "$s" == *[[:cntrl:]]* ]]; then
+        for i in $(seq 1 31); do
+            printf -v ch '%b' "\\0$(printf '%03o' "$i")"
+            printf -v c '\\u%04x' "$i"
+            s="${s//"$ch"/$c}"
+        done
+    fi
+    printf '"%s"' "$s"
+}
+
+# emit TYPE [KEY VALUE]...: the `exit` key is a number, every other value a string.
+emit() {
+    [[ "$EVENTS" -eq 1 ]] || return 0
+    local line
+    line="{\"schema\":1,\"type\":$(json_str "$1")"
+    shift
+    while [[ $# -ge 2 ]]; do
+        if [[ "$1" == exit ]]; then line+=",\"exit\":$2"; else line+=",$(json_str "$1"):$(json_str "$2")"; fi
+        shift 2
+    done
+    printf '%s\n' "$line}" >&3
+}
+
+step_close() {
+    [[ -z "$STEP_ID" ]] || emit step id "$STEP_ID" status ok message "$STEP_MSG"
+    STEP_ID=""
+}
+step() {
+    step_close; ERR_MSG=""; STEP_ID="$1"; STEP_MSG="$2"
+    # Each step may have installed tools the shadows must now cover.
+    refresh_shadows
+    emit step id "$1" status start message "$2"
+}
+refresh_shadows() { [[ "$EVENTS" -ne 1 ]] || close_fd3_for_children; }
+step_skip() { step_close; emit step id "$1" status skip message "$2"; }
+
+# fd 3 carries the events, so no child may inherit it (bash has no close-on-exec).
+# Every long-lived or untrusted external is shadowed (by name) or goes through `ext` (by
+# path); tests/bootstrap-prompts.sh runs a whole events run with only those and a short
+# list of utilities on PATH, so a new external fails there until it is added. A
+# per-step subshell was rejected: steps set PATH (brew shellenv), SUDO, ERR_MSG and
+# GH_PID for later steps and emit `needs-user` from inside.
+ext() { "$@" 3>&-; }
+close_fd3_for_children() {
+    local c
+    for c in brew curl uv yq git gh sudo xcode-select softwareupdate pacman ssh-keygen; do
+        # Only what is installed: a shadow would make `command -v` report a missing tool as present.
+        type -P "$c" >/dev/null 2>&1 || continue
+        eval "$c() { command $c \"\$@\" 3>&-; }"
+    done
+}
+
+# Every exit path: stop a background gh login, remove downloads, and in events mode
+# report the failing step, the error and the exit code, or `done`.
+on_exit() {
+    local rc=$?
+    [[ -z "$GH_PID" ]] || kill "$GH_PID" 2>/dev/null || true
+    [[ -z "$GH_LOG" ]] || rm -f "$GH_LOG"
+    [[ -n "$SCRIPT_DIR" && "$RM_MODULE" == "$SCRIPT_DIR/"* ]] || rm -f "$RM_MODULE"
+    [[ -n "$SCRIPT_DIR" && "$RM_LAYERS" == "$SCRIPT_DIR/"* ]] || rm -f "$RM_LAYERS"
+    [[ "$EVENTS" -eq 1 ]] || return 0
+    if [[ "$rc" -eq 0 ]]; then
+        step_close
+        emit "done"
+    else
+        [[ -z "$STEP_ID" ]] || emit step id "$STEP_ID" status fail message "$STEP_MSG"
+        emit error message "${ERR_MSG:-${STEP_MSG:-bootstrap} failed}" exit "$rc"
+    fi
+}
 
 # ─── Helper: yes/no prompt with custom default ───────────────────────────────
 ask_yn() {
@@ -145,7 +245,13 @@ ask_yn() {
 
 install_xcode_clt() {
     if xcode-select -p &>/dev/null; then
+        step clt "Xcode Command Line Tools"
         ok "Xcode Command Line Tools already installed"
+        return
+    fi
+    if [[ "$EVENTS" -eq 1 ]]; then
+        # xcode-select --install opens a dialog; Homebrew's installer (sudo -A) installs them headlessly.
+        step_skip clt "Xcode Command Line Tools are installed by Homebrew"
         return
     fi
     info "Installing Xcode Command Line Tools..."
@@ -156,13 +262,23 @@ install_xcode_clt() {
     ok "Xcode Command Line Tools installed"
 }
 
+# SUDO_ASKPASS (the UI's scripts/askpass) makes Homebrew's installer use `sudo -A`
+# even with NONINTERACTIVE=1; a wrong password is caught here once, as `tenon apply` does.
+check_askpass() {
+    [[ -n "${SUDO_ASKPASS:-}" ]] || return 0
+    SUDO=(sudo -A)
+    sudo -A -k true 2>/dev/null && return 0
+    error "The sudo password was not accepted; nothing was run."
+    exit 65
+}
+
 install_homebrew() {
     if command -v brew &>/dev/null; then
         ok "Homebrew already installed"
         return
     fi
     info "Installing Homebrew..."
-    if ! /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"; then
+    if ! ext /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"; then
         error "Homebrew installation failed"
         exit 1
     fi
@@ -204,7 +320,7 @@ ensure_prereqs_pacman() {
     if [[ ${#missing[@]} -gt 0 ]]; then
         info "Installing ${missing[*]} with pacman (sudo will ask for your password)..."
         # No -y: refreshing the database without upgrading is a partial upgrade.
-        sudo pacman -S --needed "${missing[@]}"
+        "${SUDO[@]}" pacman -S --needed "${missing[@]}"
     fi
     if [[ "$(yq --version 2>/dev/null || true)" != *mikefarah* ]]; then
         error "yq on PATH is not mikefarah's yq. Remove the other one: sudo pacman -R yq"
@@ -237,7 +353,7 @@ run_repo_script() {
     local name="$1" file rc=0
     shift
     file="$(fetch_repo_file "$name")" || return 1
-    /bin/bash "$file" "$@" || rc=$?
+    ext /bin/bash "$file" "$@" || rc=$?
     [[ -n "$SCRIPT_DIR" && "$file" == "$SCRIPT_DIR/"* ]] || rm -f "$file"
     return "$rc"
 }
@@ -256,13 +372,13 @@ install_runtime() {
         exit 1
     fi
 
-    ansible_version="$("$RUNTIME_BIN/ansible" --version 2>/dev/null || true)"
+    ansible_version="$(ext "$RUNTIME_BIN/ansible" --version 2>/dev/null || true)"
     if [[ -x "$RUNTIME_BIN/ansible-pull" && "$ansible_version" == *"core ${core_version}]"* ]]; then
         ok "Engine runtime already pinned (ansible-core $core_version)"
         return
     fi
 
-    command -v uv &>/dev/null || { info "Installing uv..."; brew install uv; }
+    command -v uv &>/dev/null || { info "Installing uv..."; brew install uv; refresh_shadows; }
 
     info "Installing Python ${python_version} (uv-managed, independent of Homebrew)..."
     uv python install "$python_version"
@@ -277,7 +393,7 @@ install_galaxy_collections() {
     info "Installing Ansible Galaxy collections..."
     local reqs
     reqs="$(fetch_repo_file requirements.yml)" || exit 1
-    "$RUNTIME_BIN/ansible-galaxy" collection install -r "$reqs" --upgrade
+    ext "$RUNTIME_BIN/ansible-galaxy" collection install -r "$reqs" --upgrade
     [[ -n "$SCRIPT_DIR" && "$reqs" == "$SCRIPT_DIR/"* ]] || rm -f "$reqs"
     ok "Collections installed"
 }
@@ -288,6 +404,83 @@ install_galaxy_collections() {
 github_ssh_ready() {
     GIT_SSH_COMMAND="ssh -o BatchMode=yes -o ConnectTimeout=5 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o StrictHostKeyChecking=accept-new" \
         git ls-remote "$REPO_URL" HEAD &>/dev/null
+}
+
+gh_login() {
+    if [[ "$EVENTS" -ne 1 ]]; then
+        gh auth login --hostname github.com --git-protocol ssh --web
+        return
+    fi
+    # Without a terminal gh prints the one-time code and URL, then waits for the
+    # browser step by itself; the UI opens the URL, so nothing is opened here. gh
+    # asks nothing else without a terminal (v2.106 login_flow.go prompts only when
+    # interactive), so it also uploads no SSH key: ensure_ssh_key does, which
+    # needs the admin:public_key scope.
+    local code url rc=0 sent=0 finished=0 start=$SECONDS
+    GH_LOG="$(mktemp)"
+    # exec, so $! is gh itself and on_exit can kill it.
+    ( exec 3>&-; exec "$(type -P gh)" auth login --hostname github.com --git-protocol ssh --web --scopes admin:public_key ) </dev/null >"$GH_LOG" 2>&1 &
+    GH_PID=$!
+    while :; do
+        code="$(complete_lines "$GH_LOG" | sed -nE 's/.*[Oo]ne-time code(:| \()[[:space:]]*([A-Z0-9]{4}-[A-Z0-9]{4}).*/\2/p' | head -n 1)"
+        url="$(complete_lines "$GH_LOG" | sed -nE 's/.*continue in your web browser: (https:[^[:space:]]*).*/\1/p' | head -n 1)"
+        if [[ "$sent" -eq 0 && -n "$code" && -n "$url" ]]; then
+            emit needs-user kind gh-device-code code "$code" url "$url"
+            sent=1
+        fi
+        # The check comes after the parse above and the loop ends after one more
+        # pass, so output written just before gh exits is still seen.
+        [[ "$finished" -eq 0 ]] || break
+        if (( SECONDS - start >= GH_TIMEOUT )); then
+            kill "$GH_PID" 2>/dev/null || true
+            wait "$GH_PID" 2>/dev/null || true
+            error "The GitHub device code expired after ${GH_TIMEOUT}s without being entered."
+            cat "$GH_LOG" >&2; rm -f "$GH_LOG"; GH_PID=""; GH_LOG=""
+            return 1
+        fi
+        kill -0 "$GH_PID" 2>/dev/null || finished=1
+        [[ "$finished" -eq 1 ]] || sleep 0.2
+    done
+    wait "$GH_PID" || rc=$?
+    cat "$GH_LOG" >&2
+    rm -f "$GH_LOG"; GH_PID=""; GH_LOG=""
+    [[ "$rc" -eq 0 ]] || return "$rc"
+    ensure_ssh_key
+}
+
+# Only lines gh has finished writing: a half-written code is never emitted.
+complete_lines() {
+    if [[ -s "$1" && -n "$(tail -c 1 "$1")" ]]; then sed '$d' "$1"; else cat "$1"; fi
+}
+
+ensure_ssh_key() {
+    github_ssh_ready && return 0
+    # Only the default identities: any other *.pub (a work key, a certificate) is not
+    # what ssh offers GitHub. An existing private key is never overwritten.
+    local dir="$HOME/.ssh" name priv="" pub
+    for name in id_ed25519 id_ecdsa id_rsa; do
+        if [[ -f "$dir/$name" ]]; then priv="$dir/$name"; break; fi
+    done
+    if [[ -z "$priv" ]]; then
+        info "Generating an SSH key (no passphrase)..."
+        mkdir -p "$dir" && chmod 700 "$dir"
+        ssh-keygen -q -t ed25519 -N "" -f "$dir/id_ed25519"
+        priv="$dir/id_ed25519"
+    fi
+    pub="$priv.pub"
+    if [[ ! -f "$pub" ]]; then
+        if ! ssh-keygen -y -f "$priv" > "$pub" 2>/dev/null </dev/null; then
+            rm -f "$pub"
+            error "Cannot derive the public key of ${priv} (is it passphrase-protected?). Create ${pub} or upload the key with gh ssh-key add."
+            return 1
+        fi
+    fi
+    # gh exits 0 when the key is already on the account (add.go: "already exists"); a real failure shows in the check below.
+    gh ssh-key add "$pub" --title "tenon $(hostname -s)" || warn "gh ssh-key add failed"
+    if ! github_ssh_ready; then
+        error "GitHub still refuses SSH with ${priv} after uploading ${pub}. Check the key and that port 22 is open."
+        return 1
+    fi
 }
 
 ensure_gh_auth() {
@@ -303,8 +496,9 @@ ensure_gh_auth() {
         info "GitHub authentication is required to clone content layers over SSH."
         info "A browser device-code flow will open and an SSH key will be uploaded."
     fi
-    if ! gh auth login --hostname github.com --git-protocol ssh --web; then
-        error "GitHub authentication failed. Re-run bootstrap once authenticated."
+    if ! gh_login; then
+        # In events mode the failing step already named its reason.
+        [[ "$EVENTS" -eq 1 && -n "$ERR_MSG" ]] || error "GitHub authentication failed. Re-run bootstrap once authenticated."
         exit 1
     fi
     if ! github_ssh_ready; then
@@ -331,14 +525,12 @@ run_module() {
         [[ -n "$SCRIPT_DIR" && "$RM_MODULE" == "$SCRIPT_DIR/"* ]] || rm -f "$RM_MODULE"
         return 1
     }
-    # Bootstrap sets no other trap; this one covers Ctrl-C while the module prompts.
+    # Bootstrap's own EXIT trap (main sets it) removes these on Ctrl-C too.
     # Globals, because a trap may fire after the function's locals are gone.
-    trap '[[ -n "$SCRIPT_DIR" && "$RM_MODULE" == "$SCRIPT_DIR/"* ]] || rm -f "$RM_MODULE"; [[ -n "$SCRIPT_DIR" && "$RM_LAYERS" == "$SCRIPT_DIR/"* ]] || rm -f "$RM_LAYERS"' EXIT
-    "$RUNTIME_PY" "$RM_MODULE" "$1" \
+    ext "$RUNTIME_PY" "$RM_MODULE" "$1" \
         --manifest "$MACHINE_FILE" --cache "$LAYER_CACHE" --layers-script "$RM_LAYERS" \
         --schema-version "$SCHEMA_VERSION_MAX" --platform "$TENON_OS" --homebrew-prefix "$HOMEBREW_PREFIX" \
         "${@:2}" || rc=$?
-    trap - EXIT
     [[ -n "$SCRIPT_DIR" && "$RM_MODULE" == "$SCRIPT_DIR/"* ]] || rm -f "$RM_MODULE"
     [[ -n "$SCRIPT_DIR" && "$RM_LAYERS" == "$SCRIPT_DIR/"* ]] || rm -f "$RM_LAYERS"
     return "$rc"
@@ -452,7 +644,7 @@ clone_layers() {
 render_cli() {
     echo
     info "Installing the tenon command..."
-    "$RUNTIME_BIN/ansible-pull" \
+    ext "$RUNTIME_BIN/ansible-pull" \
         -U "$REPO_URL" \
         -C "$REPO_BRANCH" \
         -d "$PULL_DIR" \
@@ -470,18 +662,20 @@ run_setup() {
     local -a args=(setup)
     [[ -z "$ANSWERS_FILE" ]] || args+=(--answers "$ANSWERS_FILE")
     local rc=0
-    "$TENON_BIN_DIR/tenon" "${args[@]}" || rc=$?
+    ext "$TENON_BIN_DIR/tenon" "${args[@]}" || rc=$?
     refuse_if_busy "$rc"
     [[ "$rc" -eq 0 ]] || { error "tenon setup failed (exit ${rc})"; exit "$rc"; }
 }
 
 usage() {
     cat <<USAGE
-Usage: bootstrap.sh [--answers <file>] [--help]
+Usage: bootstrap.sh [--answers <file>] [--events] [--help]
 
   --answers <file>  Take every preference from <file> and skip all prompts.
                     Same shape as ~/.config/tenon/machine.yml, so a previous machine's
                     machine.yml can be used directly.
+  --events          Never prompt: print one JSON event per line on stdout (human output
+                    goes to stderr). Needs --answers or an existing machine.yml.
 USAGE
 }
 
@@ -498,6 +692,10 @@ parse_args() {
                 ;;
             --answers=*)
                 ANSWERS_FILE="${1#*=}"
+                shift
+                ;;
+            --events)
+                EVENTS=1
                 shift
                 ;;
             -h|--help)
@@ -535,7 +733,7 @@ run_playbook() {
         info "Non-interactive run — applying without a dry-run prompt."
     elif ask_yn "Preview changes first (dry-run)?"; then
         local rc=0
-        "$tenon" check || rc=$?
+        ext "$tenon" check || rc=$?
         refuse_if_busy "$rc"
         [[ $rc -eq 0 ]] || warn "Dry-run completed with warnings (some tasks can't be previewed)"
         echo
@@ -549,12 +747,12 @@ run_playbook() {
 
     info "Applying changes..."
     local apply_rc=0 run_log
-    "$tenon" apply || apply_rc=$?
+    ext "$tenon" apply || apply_rc=$?
     unset TENON_SUDO_PASSWORD
     refuse_if_busy "$apply_rc"
 
     # Without a terminal the wrapper writes only to the run log.
-    run_log="$("$tenon" log --list | sed -n 1p || true)"
+    run_log="$(ext "$tenon" log --list | sed -n 1p || true)"
     [[ -f "$run_log" ]] || run_log=""
     if [[ -n "$ANSWERS_FILE" && -n "$run_log" ]]; then
         info "Run log: ${run_log}"
@@ -605,8 +803,26 @@ collect_sudo_password() {
 main() {
     parse_args "$@"
 
-    reattach_stdin
-    [[ -n "$ANSWERS_FILE" ]] || require_tty
+    if [[ "$EVENTS" -eq 1 ]]; then
+        # Events on the original stdout (fd 3); everything else, children included, on stderr.
+        exec 3>&1 1>&2 </dev/null
+        INTERACTIVE=0
+        SUDO=(sudo -n)
+        export NONINTERACTIVE=1
+        trap on_exit EXIT
+        trap 'exit 130' INT TERM
+        if [[ -z "$ANSWERS_FILE" ]]; then
+            if [[ ! -f "$MACHINE_FILE" ]]; then
+                error "--events never prompts: pass --answers <file> or create ${MACHINE_FILE} first."
+                exit 64
+            fi
+            ANSWERS_FILE="$MACHINE_FILE"
+        fi
+    else
+        trap on_exit EXIT
+        reattach_stdin
+        [[ -n "$ANSWERS_FILE" ]] || require_tty
+    fi
 
     echo
     echo "╔══════════════════════════════════════════════╗"
@@ -615,8 +831,13 @@ main() {
     echo "╚══════════════════════════════════════════════╝"
     echo
 
+    if [[ "$EVENTS" -eq 1 ]]; then
+        step sudo "Checking the administrator password"
+        check_askpass
+    fi
     if [[ "$TENON_OS" == Darwin && "$(uname -m)" == arm64 ]]; then
         install_xcode_clt
+        step homebrew "Homebrew"
         install_homebrew
     elif [[ "$TENON_OS" != Linux ]]; then
         error "Unsupported platform: ${TENON_OS} $(uname -m) — Apple Silicon macOS or Arch-based Linux required."
@@ -624,23 +845,32 @@ main() {
     fi
 
     # ── Phase 0 ──────────────────────────────────────────────────────────────
+    step prereqs "Core prerequisites"
     ensure_prereqs
+    step runtime "Engine runtime"
     install_runtime
+    step collections "Ansible collections"
     install_galaxy_collections
+    step github "GitHub authentication"
     ensure_gh_auth
 
     # ── Phase 1 ──────────────────────────────────────────────────────────────
     # Before the layer prompts: a restored declaration brings its own layers.
     offer_restore
+    step layers "Layers"
     choose_layers
+    step clone "Cloning layers"
     clone_layers
 
     # ── Phase 2 ──────────────────────────────────────────────────────────────
+    step cli "Installing the tenon command"
     render_cli
+    step setup "Recording answers and capabilities"
     run_setup
     offer_backup
 
     # ── Phase 3 ──────────────────────────────────────────────────────────────
+    step apply "Applying changes"
     run_playbook
 
     echo

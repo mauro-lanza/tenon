@@ -187,7 +187,7 @@ echo "  ok  no findings"
 # apply) run in order, nor that restore works. These drive them with stubs.
 section_bootstrap() {
 echo "==> Bootstrap hand-offs and restore"
-./tests/bootstrap-prompts.sh
+TENON_PY="$TENON_PY" ./tests/bootstrap-prompts.sh
 }
 
 # The prompts moved into the CLI: `tenon setup` is driven with scripted answers, and

@@ -503,6 +503,23 @@ execution model than production is testing something else.
 7. Thereafter the scheduled agents refresh the orchestrator and the layer cache
    before every check, so drift covers layer content too.
 
+### Bootstrap events
+
+`bootstrap.sh --events` never prompts and prints one JSON object per line on stdout; all human output goes to stderr. It needs `--answers FILE` or an existing `machine.yml` (used as the answers), else it exits 64 with an `error` event. Every object has `"schema": 1` and a `type`:
+
+| `type` | Fields |
+|---|---|
+| `step` | `id`, `status` (`start`, `ok`, `skip`, `fail`), `message` |
+| `needs-user` | `kind` (`gh-device-code`), `code`, `url` |
+| `error` | `message`, `exit` (number) |
+| `done` | none |
+
+Step ids, in order: `sudo`, `clt` (macOS), `homebrew` (macOS), `prereqs`, `runtime`, `collections`, `github`, `layers`, `clone`, `cli`, `setup`, `apply`. A step is `ok` when the next starts or the run ends; `clt` is emitted only as `skip` when the tools are missing, otherwise `start` then `ok`. A failure emits the step's `fail`, then `error` with the exit code (64 missing input, 65 wrong sudo password, 75 another run holds the lock, 130 SIGINT or SIGTERM), and the process exits with it; success ends with `done`. The `error` message is the last fatal message of the failing step. Strings are JSON-escaped by a bash encoder, since `jq` does not exist before the runtime; invalid UTF-8 is dropped with `iconv -c`.
+
+Events go to fd 3, which no child inherits: external commands bootstrap launches have it closed, and their output goes to stderr. Standard input is `/dev/null`, so nothing waits for a terminal; without `SUDO_ASKPASS`, bootstrap's own `sudo` is `sudo -n` and fails fast.
+
+With `SUDO_ASKPASS` set (the UI passes `scripts/askpass` and `TENON_SUDO_PASSWORD`), the password is checked once with `sudo -A` and Homebrew's installer, which sets `NONINTERACTIVE=1`, uses `sudo -A` and installs the Command Line Tools itself. `gh auth login --web` runs without a terminal and asks nothing; it prints a one-time code (`One-time code (XXXX-XXXX) copied to clipboard`, or `First copy your one-time code: XXXX-XXXX` in older gh) and `Open this URL to continue in your web browser: URL`. Complete lines only are parsed into the `needs-user` event, and bootstrap waits for gh to finish, at most 15 minutes (`TENON_GH_TIMEOUT` seconds), then kills it and fails the step. Without a terminal gh uploads no SSH key, so bootstrap generates an ed25519 key without a passphrase if none exists and uploads it with `gh ssh-key add`. Bootstrap never opens the browser: the UI does.
+
 ### Bootstrap internals
 
 - **No trusted directory under `curl | bash`.** There is no script file, so

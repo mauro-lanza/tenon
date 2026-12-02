@@ -327,6 +327,167 @@ for gone in manage_layers gather_answers gather_optional_tools choose_preset ask
 done
 pass "bootstrap.sh defines no prompt or writer function of the old phase 2"
 
+# ── --events: one JSON object per line on stdout, human output on stderr ────
+echo "==> bootstrap --events"
+EV="$WORK/ev-bin"; mkdir -p "$EV" "$WORK/evhome" "$WORK/evtmp"
+# Every stub notes an inherited fd 3 and prints junk on stdout, which must not reach the events.
+# shellcheck disable=SC2016 # the stubs expand their own variables when they run
+{
+guard='if { : >&3; } 2>/dev/null; then echo "$0" >> "$EV_LOG.fd3"; fi; echo JUNK-from-$(basename "$0")'
+printf '#!/bin/bash\n%s\necho "brew $* askpass=${SUDO_ASKPASS:-} noninteractive=${NONINTERACTIVE:-}" >> "$EV_LOG"\n' "$guard" > "$EV/brew"
+printf '#!/bin/bash\n%s\nexit 0\n' "$guard" > "$EV/xcode-select"
+printf '#!/bin/bash\n%s\n[[ "${TENON_SUDO_PASSWORD:-}" == bad ]] && exit 1\nexit 0\n' "$guard" > "$EV/sudo"
+printf '#!/bin/bash\n%s\n[[ -f "$EV_LOG.authed" && -f "$EV_LOG.keyed" ]]\n' "$guard" > "$EV/git"
+printf '#!/bin/bash\n%s\nf=; y=; while [[ $# -gt 0 ]]; do [[ "$1" == -f ]] && f="$2"; [[ "$1" == -y ]] && y=1; shift; done\nif [[ -n "$y" ]]; then echo "ssh-ed25519 AAAA derived"; else touch "$f" "$f.pub"; fi\n' "$guard" > "$EV/ssh-keygen"
+cat > "$EV/gh" <<'STUB'
+#!/bin/bash
+if { : >&3; } 2>/dev/null; then echo "$0" >> "$EV_LOG.fd3"; fi
+echo JUNK-from-gh
+if [[ "$1" == ssh-key ]]; then echo "$3" >> "$EV_LOG.added"; [[ -n "${GH_NOADD:-}" ]] || touch "$EV_LOG.keyed"; exit 0; fi
+if [[ "$1" == auth && "$2" == login ]]; then
+    echo $$ > "$EV_LOG.ghpid"
+    if [[ -n "${GH_OLD:-}" ]]; then
+        echo "! First copy your one-time code: ABCD-1234"
+    else
+        echo "! One-time code (463F-8C99) copied to clipboard"
+    fi
+    echo "Open this URL to continue in your web browser: https://github.com/login/device"
+    sleep "${GH_SLEEP:-0.5}"; touch "$EV_LOG.authed"; [[ -n "${GH_NOKEY:-}" ]] || touch "$EV_LOG.keyed"; exit 0
+fi
+exit 0
+STUB
+}
+chmod +x "$EV"/*
+# PATH for an events run: the stubs plus these short-lived utilities only, so an
+# external that bootstrap starts without shadowing it fails the run (the fd 3 guard).
+TRUSTED="$WORK/trusted-bin"; mkdir -p "$TRUSTED"
+for util in sed head tail cat mktemp seq sleep wc tr iconv rm find mkdir chmod hostname basename touch; do
+    ln -sf "$(command -v "$util")" "$TRUSTED/$util"
+done
+# Runs main --events against the stubs; stdout (the events) -> ev.out, stderr -> ev.err. Sets ev_rc.
+# EV_BG=1 leaves it running and sets ev_pid.
+events_body() {
+    set -e
+    PATH="$EV:$TRUSTED"; EV_LOG="$WORK/ev.log"; export EV_LOG
+    HOME="$WORK/evhome"; TMPDIR="$WORK/evtmp"; export HOME TMPDIR
+    TENON_OS=Darwin; GH_TIMEOUT="${EV_GH_TIMEOUT:-900}"
+    uname() { if [[ "${1:-}" == -m ]]; then echo arm64; else command uname "$@"; fi; }
+    install_runtime() { [[ -z "${EV_FAIL_RUNTIME:-}" ]] || { error "$EV_FAIL_RUNTIME"; exit 1; }; }
+    install_galaxy_collections() { [[ -z "${EV_STALE:-}" ]] || error "stale warning"; }
+    offer_restore() { :; }; choose_layers() { :; }; clone_layers() { :; }
+    render_cli() { [[ -z "${EV_STALE:-}" ]] || exit 1; }; run_setup() { :; }; offer_backup() { :; }
+    run_playbook() { echo "${SUDO[*]}" > "$EV_LOG.sudo"; cat | wc -c | tr -d ' ' > "$EV_LOG.stdin"; }
+    MACHINE_FILE="${EV_MACHINE:-$WORK/no-such-machine.yml}"
+    main "$@"
+}
+events_run() {
+    rm -f "$WORK"/ev.log*; : > "$WORK/ev.log"
+    ev_rc=0
+    ( events_body "$@" ) >"$WORK/ev.out" 2>"$WORK/ev.err" <<< "typed input" || ev_rc=$?
+}
+events_bg() {
+    rm -f "$WORK"/ev.log*; : > "$WORK/ev.log"
+    ( events_body "$@" ) >"$WORK/ev.out" 2>"$WORK/ev.err" < /dev/null &
+    ev_pid=$!
+}
+# "summary": one token per event; "error": the last error event's message. Fails on any non-JSON line or schema != 1.
+ev_read() {
+    "${TENON_PY:-python3}" - "$1" "$WORK/ev.out" <<'PY'
+import json, sys
+mode, path = sys.argv[1:]
+events = [json.loads(line) for line in open(path, encoding="utf-8").read().splitlines()]
+assert events and all(e["schema"] == 1 for e in events), events
+if mode == "error":
+    print([e["message"] for e in events if e["type"] == "error"][-1], end="")
+else:
+    tokens = []
+    for e in events:
+        if e["type"] == "step": tokens.append(f"{e['id']}/{e['status']}")
+        elif e["type"] == "needs-user": tokens.append(f"needs-user/{e['kind']}/{e['code']}/{e['url']}")
+        elif e["type"] == "error": tokens.append(f"error/{e['exit']}")
+        else: tokens.append(e["type"])
+    print(" ".join(tokens), end="")
+PY
+}
+steps="sudo clt homebrew prereqs runtime collections"
+expected=""
+for s in $steps; do expected="$expected $s/start $s/ok"; done
+expected="${expected# } github/start needs-user/gh-device-code/463F-8C99/https://github.com/login/device github/ok"
+for s in layers clone cli setup apply; do expected="$expected $s/start $s/ok"; done
+events_run --events --answers "$WORK/answers.yml"
+assert_eq "--events: every stdout line is JSON with schema 1, steps in order, the real gh 2.106 device code parsed, then done" "0|$expected done" "$ev_rc|$(ev_read summary)"
+assert_eq "  human output went to stderr, not stdout" "1" "$([[ "$(<"$WORK/ev.err")" == *"Workstation Setup"* ]] && echo 1)"
+assert_eq "  no child inherited fd 3, and their junk output stayed off the event stream" "none|1" \
+    "$([[ -e "$WORK/ev.log.fd3" ]] && cat "$WORK/ev.log.fd3" || echo none)|$([[ "$(<"$WORK/ev.err")" == *JUNK-from-brew* ]] && ! grep -q JUNK "$WORK/ev.out" && echo 1)"
+assert_eq "  no terminal input: stdin is /dev/null, and sudo is -n without an askpass" "0|sudo -n" "$(<"$WORK/ev.log.stdin")|$(<"$WORK/ev.log.sudo")"
+rm -rf "$WORK/evhome/.ssh"
+GH_NOKEY=1 events_run --events --answers "$WORK/answers.yml"
+assert_eq "  gh without a key (it uploads none without a terminal): bootstrap generates one and uploads it" "1|1" \
+    "$([[ -f "$WORK/evhome/.ssh/id_ed25519.pub" ]] && echo 1)|$([[ -f "$WORK/ev.log.keyed" ]] && echo 1)"
+rm -rf "$WORK/evhome/.ssh"
+
+# Key selection: only the default identities, an existing private key is never replaced.
+mkdir -p "$WORK/evhome/.ssh"; printf 'PRIVATE' > "$WORK/evhome/.ssh/id_ed25519"
+GH_NOKEY=1 events_run --events --answers "$WORK/answers.yml"
+assert_eq "  an existing private key without .pub: the .pub is derived, the key untouched" "1|PRIVATE|$WORK/evhome/.ssh/id_ed25519.pub" \
+    "$([[ "$(<"$WORK/evhome/.ssh/id_ed25519.pub")" == *derived* ]] && echo 1)|$(<"$WORK/evhome/.ssh/id_ed25519")|$(<"$WORK/ev.log.added")"
+rm -rf "$WORK/evhome/.ssh"; mkdir -p "$WORK/evhome/.ssh"
+printf 'PRIVATE' > "$WORK/evhome/.ssh/id_rsa"; printf 'ssh-rsa AAAA mine' > "$WORK/evhome/.ssh/id_rsa.pub"
+GH_NOKEY=1 events_run --events --answers "$WORK/answers.yml"
+assert_eq "  an existing default key is used as it is, nothing generated" "$WORK/evhome/.ssh/id_rsa.pub|ssh-rsa AAAA mine|no" \
+    "$(<"$WORK/ev.log.added")|$(<"$WORK/evhome/.ssh/id_rsa.pub")|$([[ -e "$WORK/evhome/.ssh/id_ed25519" ]] && echo yes || echo no)"
+rm -rf "$WORK/evhome/.ssh"; mkdir -p "$WORK/evhome/.ssh"
+printf 'ssh-ed25519 AAAA cert' > "$WORK/evhome/.ssh/id_ed25519-cert.pub"; printf 'ssh-ed25519 AAAA work' > "$WORK/evhome/.ssh/work.pub"
+GH_NOKEY=1 events_run --events --answers "$WORK/answers.yml"
+assert_eq "  a non-default or certificate .pub is ignored: a default key is generated and uploaded" "$WORK/evhome/.ssh/id_ed25519.pub" "$(<"$WORK/ev.log.added")"
+rm -rf "$WORK/evhome/.ssh"
+GH_NOKEY=1 GH_NOADD=1 events_run --events --answers "$WORK/answers.yml"
+assert_eq "  SSH still refused after the upload: github fails, naming the key path" "1|1" \
+    "$([[ "$(ev_read summary)" == *"github/fail error/1" ]] && echo 1)|$([[ "$(ev_read error)" == *"$WORK/evhome/.ssh/id_ed25519"* ]] && echo 1)"
+rm -rf "$WORK/evhome/.ssh"
+GH_OLD=1 events_run --events --answers "$WORK/answers.yml"
+assert_eq "  the older gh line (First copy your one-time code: X) still parses" "1" \
+    "$([[ "$(ev_read summary)" == *"needs-user/gh-device-code/ABCD-1234/https://github.com/login/device"* ]] && echo 1)"
+assert_eq "  complete_lines drops a half-written last line" "x" "$(printf 'x\nOne-time code (AB' > "$WORK/partial"; complete_lines "$WORK/partial")"
+
+# SIGTERM while waiting for the device code: gh stopped, log removed, exactly one error event.
+GH_SLEEP=30 events_bg --events --answers "$WORK/answers.yml"
+for _ in $(seq 1 100); do grep -q needs-user "$WORK/ev.out" 2>/dev/null && break; sleep 0.1; done
+ghpid="$(<"$WORK/ev.log.ghpid")"
+kill -TERM "$ev_pid"; ev_rc=0; wait "$ev_pid" || ev_rc=$?
+sleep 0.3
+assert_eq "  SIGTERM during the device-code wait exits 130 with one error event, gh gone, log removed" "130|1|gone|0" \
+    "$ev_rc|$(grep -c '"type":"error"' "$WORK/ev.out")|$(kill -0 "$ghpid" 2>/dev/null && echo alive || echo gone)|$(find "$WORK/evtmp" -type f | wc -l | tr -d ' ')"
+
+# The wait is capped (15 minutes by default): gh is killed and the step fails.
+GH_SLEEP=30 EV_GH_TIMEOUT=1 events_run --events --answers "$WORK/answers.yml"
+ghpid="$(<"$WORK/ev.log.ghpid")"
+assert_eq "  an unentered code times out: github fails, error 1, gh killed" "1|1|gone" \
+    "$ev_rc|$([[ "$(ev_read summary)" == *"github/fail error/1" ]] && echo 1)|$(kill -0 "$ghpid" 2>/dev/null && echo alive || echo gone)"
+
+SUDO_ASKPASS=/ui/askpass TENON_SUDO_PASSWORD=good events_run --events --answers "$WORK/answers.yml"
+assert_eq "  SUDO_ASKPASS and NONINTERACTIVE=1 reach the installers" "1" \
+    "$([[ "$(<"$WORK/ev.log")" == *"brew install yq askpass=/ui/askpass noninteractive=1"* ]] && echo 1)"
+SUDO_ASKPASS=/ui/askpass TENON_SUDO_PASSWORD=bad events_run --events --answers "$WORK/answers.yml"
+assert_eq "  a wrong sudo password exits 65 with an error event, before anything is installed" "65|sudo/start sudo/fail error/65|0" \
+    "$ev_rc|$(ev_read summary)|$(wc -c < "$WORK/ev.log" | tr -d ' ')"
+
+events_run --events
+assert_eq "  no answers and no machine.yml: exit 64 with an error event, no step" "64|error/64" "$ev_rc|$(ev_read summary)"
+
+EV_FAIL_RUNTIME=$'bad "quote" \\ back\nnew line\ttab' events_run --events --answers "$WORK/answers.yml"
+assert_eq "  a failing step reports fail, then error with the exit code, and exits non-zero" "1|1" \
+    "$ev_rc|$([[ "$(ev_read summary)" == *"runtime/start runtime/fail error/1" ]] && echo 1)"
+assert_eq "  a message with quotes, backslashes, newlines and tabs stays valid JSON and round-trips" \
+    $'bad "quote" \\ back\nnew line\ttab' "$(ev_read error)"
+EV_FAIL_RUNTIME=$'bad \xff byte' events_run --events --answers "$WORK/answers.yml"
+assert_eq "  invalid UTF-8 in a message is dropped, so the line stays valid JSON" "bad  byte" "$(ev_read error)"
+EV_STALE=1 events_run --events --answers "$WORK/answers.yml"
+assert_eq "  an error from an earlier step is not reported for a later failure" "Installing the tenon command failed" "$(ev_read error)"
+assert_eq "  the clt step emits skip only when the tools are missing" "1" \
+    "$(printf '#!/bin/bash\nexit 1\n' > "$EV/xcode-select"; events_run --events --answers "$WORK/answers.yml"; [[ "$(ev_read summary)" == *"sudo/ok clt/skip homebrew/start"* ]] && echo 1)"
+printf '#!/bin/bash\nexit 0\n' > "$EV/xcode-select"
+
 echo
 if [[ "$FAILURES" -gt 0 ]]; then
     echo "bootstrap tests: ${FAILURES} failure(s)" >&2

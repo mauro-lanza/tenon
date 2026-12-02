@@ -588,6 +588,12 @@ laptop.
 is non-interactive: interactive logins are skipped, and the output goes only to
 the run log, whose path bootstrap prints (with its tail on failure).
 
+`bootstrap.sh --events` is the same non-interactive run for a UI: it prints one JSON
+event per line on stdout (steps, the GitHub device code, errors, `done`) and needs
+`--answers FILE` or an existing `machine.yml`. Set `SUDO_ASKPASS` to `scripts/askpass`
+and `TENON_SUDO_PASSWORD` for the steps that need root. The contract is under
+"Bootstrap events" in `architecture.md`.
+
 The repo is **private** and holds git identity and a per-machine software
 inventory. Do not make it public, and do not use a secret gist for it — a secret
 gist is unlisted, not access-controlled, and anyone with the URL can read it.
