@@ -180,7 +180,9 @@ if ! command -v shellcheck >/dev/null 2>&1; then
     exit 1
 fi
 shellcheck -S style -x bootstrap.sh scripts/!(tenon-orphans|tenon_machine.py) tests/*.sh
-echo "  ok  no findings"
+# Findings differ between versions (0.11 flags SC2016 in a multi-line `bash -c '...'` that 0.12 accepts), and
+# CI installs whatever Homebrew bottles that day, so the version is part of the result.
+echo "  ok  no findings ($(shellcheck --version | sed -n 's/^version: //p'))"
 }
 
 # `bash -n` proves bootstrap.sh parses, not that its hand-offs (layers stage, setup,

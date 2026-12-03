@@ -588,9 +588,10 @@ laptop.
 is non-interactive: interactive logins are skipped, and the output goes only to
 the run log, whose path bootstrap prints (with its tail on failure).
 
-`bootstrap.sh --events` is the same non-interactive run for a UI: it prints one JSON
-event per line on stdout (steps, the GitHub device code, errors, `done`) and needs
-`--answers FILE` or an existing `machine.yml`. Set `SUDO_ASKPASS` to `scripts/askpass`
+`bootstrap.sh --events FILE` is the same non-interactive run for a UI (macOS only): it appends one JSON
+event per line to FILE (steps, the GitHub device code, errors, `done`) and needs
+`--answers FILE` or an existing `machine.yml`. Cancel it with SIGTERM to its process group.
+Set `SUDO_ASKPASS` to `scripts/askpass`
 and `TENON_SUDO_PASSWORD` for the steps that need root. The contract is under
 "Bootstrap events" in `architecture.md`.
 
