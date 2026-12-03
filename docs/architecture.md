@@ -844,6 +844,23 @@ not moved for 300 seconds reports phase `stalled`: the process is alive, so it
 is not reported as dead, but it is not advancing either. A progress file with no
 `end` and no live lock is an interrupted run.
 
+**Run lock.** `run.lock` is a file under the state dir, locked with `flock` (taken
+through the runtime Python on fd 9, which bash opened, so the lock belongs to the
+open file description and outlives the helper). The kernel releases it when the
+last process holding that description dies, so a killed run frees it at once and
+there is no age heuristic or stale-lock removal to race on. The holder's pid is
+written into the file for the busy message and `current_run`. "Is it running" is a
+non-blocking probe on a separate description; acquiring polls for about a second,
+so a probe's instant hold is waited out. Children inherit fd 9 (ansible-pull,
+mitogen workers, the module): they are the run. A child that outlives the run
+would keep the lock, so tenon's `GIT_SSH_COMMAND` sets `ControlPath=none`: an ssh
+`ControlPersist` master would otherwise inherit fd 9 and hold the lock after the
+run. tenon starts no other long-lived children (no `brew services`; launchd-started
+agents are not its children). Failing to take the lock for any reason but busy
+(unopenable file, broken runtime Python) is a hard error with its message, exit 1,
+never a skip. A pre-flock `run.lock/` directory is removed on first use when its
+pid is dead or absent and it holds nothing else.
+
 ## Orchestrator primitives
 
 `local.yml` delegates all layer handling to the `core` role. It is not a role in

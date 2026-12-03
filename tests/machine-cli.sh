@@ -146,6 +146,13 @@ ln -s "$ROOT/scripts/tenon-layers" "$T/bin/tenon-layers"
 ln -s "$ROOT/scripts/tenon_machine.py" "$T/bin/tenon_machine.py"
 MACHINE="$T/none.yml"
 LOCK="$T/state/run.lock"
+# Holds the run lock from a background process (pid in $holder); kill it to free the lock.
+hold_lock() {
+    rm -f "$LOCK"
+    ( exec 9>>"$LOCK"; "$PY" -c 'import fcntl, os; fcntl.flock(9, fcntl.LOCK_EX); os.write(9, f"{os.getppid()}\n".encode())'; exec sleep 30 ) &
+    holder=$!
+    until [[ -s "$LOCK" ]]; do sleep 0.05; done
+}
 
 tn() { HOME="$T/home" "$T/bin/tenon" "$@"; }
 # expect_rc WANT CMD...: the exit code, with the combined output left in $out.
@@ -304,10 +311,7 @@ expect_rc 0 tn capabilities select cap-a
 echo "  ok  capabilities select/deselect rewrite machine.yml through the module; --json carries schema"
 
 # Lock: writers refuse with 75 while a run holds it; readers do not take it.
-mkdir "$LOCK"
-sleep 30 &
-holder=$!
-echo "$holder" > "$LOCK/pid"
+hold_lock
 snapshot
 expect_rc 75 tn answer editor vim
 [[ "$out" == *"pid $holder"* ]] || fail "busy refusal does not name the holder: $out"
@@ -377,10 +381,7 @@ golden setup
 expect_rc 0 tn setup --answers "$T/answers.yml" --json < /dev/null
 [[ "$(field '.written')" == false ]] || fail "an unchanged setup rewrote the file: $out"
 printf 'answers:\n  editor: vim\n' > "$T/answers.yml"
-mkdir "$LOCK"
-sleep 30 &
-holder=$!
-echo "$holder" > "$LOCK/pid"
+hold_lock
 snapshot
 expect_rc 75 tn setup --answers "$T/answers.yml" < /dev/null
 [[ "$out" == *"pid $holder"* ]] || fail "setup under a live lock: $out"
@@ -397,7 +398,7 @@ unchanged "the --stage=layers spelling"
 # An aborted setup leaves no plan file behind and releases the lock.
 mkdir "$T/plans"
 "$PY" - "$T/bin/tenon" "$T/home" "$T/plans" "$T/state/run.lock" <<'PY'
-import os, pty, select, signal, subprocess, sys, time
+import fcntl, os, pty, select, signal, subprocess, sys, time
 tenon, home, plans, lock = sys.argv[1:]
 master, slave = pty.openpty()
 env = {**os.environ, "HOME": home, "TMPDIR": plans}
@@ -411,7 +412,7 @@ os.killpg(child.pid, signal.SIGINT)
 child.communicate(timeout=15)
 assert child.returncode == 130, child.returncode
 assert os.listdir(plans) == [], os.listdir(plans)
-assert not os.path.exists(lock)
+assert not os.path.exists(lock) or fcntl.flock(open(lock), fcntl.LOCK_EX | fcntl.LOCK_NB) is None
 PY
 echo "  ok  setup: 64 without a terminal, plan recorded under the lock, no-op run writes nothing, busy lock refuses (75) after prompting, --stage=layers spelling, Ctrl-C leaves no plan file"
 

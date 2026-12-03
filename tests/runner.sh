@@ -32,10 +32,23 @@ printf '%s %s\\n' "\${TENON_RUN_MODE-}" "\${TENON_RUN_PARTIAL-}" > "$T/pull-mode
 exit 0
 STUB
 chmod +x "$T/bin/git" "$T/bin/ansible-pull"
+mkdir -p "$T/tools/ansible-core/bin"
+printf '#!/bin/bash\nexec "%s" "$@"\n' "$RT_PY" > "$T/tools/ansible-core/bin/python"
+chmod +x "$T/tools/ansible-core/bin/python"
 
 run() { HOME="$T/home" PROBE_RETRY_DELAY=0 PATH="$T/bin:$PATH" "$T/bin/tenon" "$@"; }
 runc() { HOME="$T/home" PATH="$T/bin:$PATH" "$T/bin/tenon-cached" "$@"; }
 fail() { echo "ERROR: $*" >&2; exit 1; }
+# `hold_lock SECONDS` holds the run lock from a background process (pid in $holder),
+# as a running tenon does; killing $holder frees it.
+hold_lock() {
+    rm -f "$T/state/run.lock"
+    ( exec 9>>"$T/state/run.lock"; "$RT_PY" -c 'import fcntl, os; fcntl.flock(9, fcntl.LOCK_EX); os.write(9, f"{os.getppid()}\n".encode())'; exec sleep "$1" ) &
+    holder=$!
+    until [[ -s "$T/state/run.lock" ]]; do sleep 0.05; done
+}
+# Succeeds when no process holds the run lock.
+lock_free() { "$RT_PY" -c 'import fcntl, sys; fcntl.flock(open(sys.argv[1]), fcntl.LOCK_EX | fcntl.LOCK_NB)' "$T/state/run.lock" 2>/dev/null; }
 # `golden NAME` reads a --json output on stdin and compares it with tests/fixtures/golden/NAME.json
 # (scratch paths, pids and orphan ids normalised); GOLDEN_UPDATE=1 rewrites the fixture.
 golden() {
@@ -101,7 +114,7 @@ echo "  ok  status reports a stale upgrade"
 #    (non-zero, names the pid). A dead holder's lock is cleared, and the lock is
 #    released when a run ends.
 rm -f "$T/pull-calls" "$T/git-calls"
-mkdir "$T/state/run.lock"; sleep 30 & holder=$!; echo "$holder" > "$T/state/run.lock/pid"
+hold_lock 30
 printf '{"event":"sentinel"}\n' > "$T/state/progress.jsonl"
 out="$(run _scheduled-check)" || fail "a busy scheduled run must exit 0"
 [[ "$out" == *"another run is in progress (pid $holder)"* ]] || fail "busy skip not explained: $out"
@@ -113,11 +126,47 @@ rc=0; err="$(run apply 2>&1)" || rc=$?
 [[ ! -e "$T/pull-calls" ]] || fail "ansible-pull ran while refused"
 echo "  ok  live lock: scheduled skips, interactive refuses (75), progress untouched"
 
-kill "$holder"; wait "$holder" 2>/dev/null || true
-run apply >/dev/null 2>&1 || fail "a dead holder's lock was not cleared"
-[[ -e "$T/pull-calls" ]] || fail "run did not proceed past a stale lock"
-[[ ! -e "$T/state/run.lock" ]] || fail "lock not released after the run"
-echo "  ok  stale lock cleared, lock released on exit"
+kill -KILL "$holder"; wait "$holder" 2>/dev/null || true
+lock_free || fail "a SIGKILLed holder did not free the lock"
+run apply >/dev/null 2>&1 || fail "a killed holder's lock was not cleared"
+[[ -e "$T/pull-calls" ]] || fail "run did not proceed past a dead holder's lock"
+lock_free || fail "lock not released after the run"
+echo "  ok  SIGKILLed holder frees the lock at once, lock released on exit"
+
+# Two concurrent acquirers: the winner's stub holds the run until the test sees
+# the loser finish.
+cp "$T/bin/ansible-pull" "$T/ansible-pull.orig"
+cat > "$T/bin/ansible-pull" <<STUB
+#!/bin/bash
+for _ in \$(seq 300); do [[ -e "$T/release" ]] && exit 0; sleep 0.1; done
+exit 9
+STUB
+rm -f "$T/state/run.lock" "$T"/race-* "$T/release"
+for n in 1 2; do (rc=0; run apply >/dev/null 2>&1 || rc=$?; echo "$rc" > "$T/race-$n") & done
+until compgen -G "$T/race-*" >/dev/null; do sleep 0.1; done
+touch "$T/release"
+wait
+[[ "$(cat "$T"/race-1 "$T"/race-2 | sort | tr '\n' ' ')" == "0 75 " ]] || fail "concurrent runs: want exactly one winner: $(cat "$T"/race-1 "$T"/race-2 | tr '\n' ' ')"
+cp "$T/ansible-pull.orig" "$T/bin/ansible-pull"
+echo "  ok  two concurrent runs: exactly one wins, the other gets 75"
+
+# A probe holding the lock for an instant must not make a run give up.
+touch "$T/state/run.lock"; rm -f "$T/probe-held"
+"$RT_PY" -c 'import fcntl, sys, time; f = open(sys.argv[1]); fcntl.flock(f, fcntl.LOCK_EX); open(sys.argv[2], "w").close(); time.sleep(0.3)' "$T/state/run.lock" "$T/probe-held" &
+until [[ -e "$T/probe-held" ]]; do sleep 0.02; done
+run apply >/dev/null 2>&1 || fail "a run gave up on a lock held briefly by a probe"
+wait
+echo "  ok  a brief probe hold is waited out"
+
+# Anything but busy is a hard error with its message, never a silent skip.
+cp "$T/tools/ansible-core/bin/python" "$T/python.orig"
+printf '#!/bin/bash\necho "runtime exploded" >&2\nexit 3\n' > "$T/tools/ansible-core/bin/python"
+rc=0; out="$(run apply 2>&1)" || rc=$?
+[[ "$rc" == 1 && "$out" == *"cannot take the run lock"* && "$out" == *"runtime exploded"* && "$out" != *"another run"* ]] || fail "broken runtime python not a hard error (rc=$rc): $out"
+rc=0; out="$(run _scheduled-check 2>&1)" || rc=$?
+[[ "$rc" == 1 && "$out" == *"cannot take the run lock"* ]] || fail "scheduled run skipped silently on a broken runtime python (rc=$rc): $out"
+cp "$T/python.orig" "$T/tools/ansible-core/bin/python"
+echo "  ok  a broken runtime python is a hard error, not busy"
 
 # The launching line names this run's log and carries the version.
 head -n 1 "$T/state/progress.jsonl" | yq -p json -r '[.event, (.schema_version | tostring), .log] | join(" ")' > "$T/launching"
@@ -137,14 +186,23 @@ run apply >/dev/null 2>&1 && fail "a failing pull did not fail the run"
 cp "$T/ansible-pull.ok" "$T/bin/ansible-pull"
 echo "  ok  pre-run failure writes a failed end, a run's own end is kept"
 
-# 6. A lock that never got a pid (holder died between mkdir and the write) is
-#    cleared once it is old, but respected while young.
-mkdir "$T/state/run.lock"
-out="$(run _scheduled-check)" || fail "young pid-less lock must exit 0"
-[[ "$out" == *"another run is in progress"* ]] || fail "young pid-less lock was not respected: $out"
-touch -t 202001010000 "$T/state/run.lock"
-run apply >/dev/null 2>&1 || fail "an old pid-less lock was not cleared"
-echo "  ok  pid-less lock: respected when young, cleared when old"
+# 6. A leftover old-format run.lock/ directory is migrated once: refused while its
+#    pid is alive, removed when the pid is dead or absent, and left alone when it
+#    holds anything else.
+rm -f "$T/state/run.lock"
+mkdir "$T/state/run.lock"; sleep 30 & holder=$!; echo "$holder" > "$T/state/run.lock/pid"
+rc=0; out="$(run apply 2>&1)" || rc=$?
+[[ "$rc" == 75 && "$out" == *"pid $holder"* && -d "$T/state/run.lock" ]] || fail "a live old-format lock was not respected (rc=$rc): $out"
+kill "$holder"; wait "$holder" 2>/dev/null || true
+run apply >/dev/null 2>&1 || fail "a dead old-format lock directory was not cleaned up"
+[[ -f "$T/state/run.lock" ]] || fail "the old lock directory was not replaced by a lock file"
+rm -f "$T/state/run.lock"; mkdir "$T/state/run.lock"
+run apply >/dev/null 2>&1 || fail "a pid-less old-format lock directory was not cleaned up"
+rm -f "$T/state/run.lock"; mkdir "$T/state/run.lock"; touch "$T/state/run.lock/other"
+rc=0; run apply >/dev/null 2>&1 || rc=$?
+[[ "$rc" == 75 && -e "$T/state/run.lock/other" ]] || fail "a foreign directory at run.lock was removed (rc=$rc)"
+rm -rf "$T/state/run.lock"
+echo "  ok  old-format lock directory: live respected, dead or empty migrated, foreign content kept"
 
 # 7. The play must be told which repo and ref this runner follows, or it re-renders
 #    the runner from local.yml's defaults and silently un-forks it.
@@ -156,9 +214,6 @@ echo "  ok  the play is told the repo url and branch"
 # 8. `layers new` scaffolds a lintable layer named as asked, and refuses to overwrite.
 # The name is checked by the module, run with the runtime's Python.
 cp "$ROOT/scripts/tenon_machine.py" "$T/bin/"
-mkdir -p "$T/tools/ansible-core/bin"
-printf '#!/bin/bash\nexec "%s" "$@"\n' "$RT_PY" > "$T/tools/ansible-core/bin/python"
-chmod +x "$T/tools/ansible-core/bin/python"
 mkdir -p "$T/pull/examples"
 cp -R "$ROOT/examples/example-layer" "$T/pull/examples/example-layer"
 (cd "$T" && run layers new acme >/dev/null) || fail "layers new failed"
@@ -191,7 +246,7 @@ if cycle_out="$(run layers lint --layer "$ROOT/tests/fixtures/lint/cycle" 2>&1)"
     fail "layers lint accepted a requires cycle"
 fi
 [[ "$cycle_out" == *"requires cycle: cyc-a -> cyc-b -> cyc-a"* ]] || fail "layers lint did not report the cycle: $cycle_out"
-rm -rf "$T/bin/tenon-layers" "$T/bin/tenon_machine.py" "$T/tools"
+rm -rf "$T/bin/tenon-layers" "$T/bin/tenon_machine.py"
 echo "  ok  layers lint reports a requires cycle through the real script, module and exported runtime"
 echo "  ok  layers sync/lint pass the manifest and respect explicit flags"
 
@@ -336,7 +391,8 @@ for args in "--check" "--tags x --check"; do
     [[ "$rc" == 64 ]] || fail "apply $args exit $rc, want 64"
     [[ "$err" == *"apply: --check is a dry run; use 'tenon check'"* ]] || fail "apply $args not explained: $err"
 done
-[[ ! -e "$T/pull-calls" && ! -e "$T/git-calls" && ! -e "$T/state/run.lock" ]] || fail "refused apply ran or locked"
+[[ ! -e "$T/pull-calls" && ! -e "$T/git-calls" ]] || fail "refused apply ran"
+lock_free || fail "refused apply locked"
 [[ "$(printf '%s\n' "$T"/logs/*.log | wc -l | tr -d ' ')" == 2 ]] || fail "refused apply wrote a log"
 run apply --diff >/dev/null 2>&1 || fail "apply --diff was refused"
 echo "  ok  apply refuses --check, allows --diff"
@@ -388,7 +444,7 @@ progress_file '{"event":"launching","mode":"upgrade","run_id":"1","started":"x"}
 [[ "$(run progress)" == "Not running. The last run (upgrade) was interrupted at task 0." ]] || fail "launching with no lock must not read as starting"
 
 # Everything below is a live run: the lock is held by a live pid.
-mkdir "$T/state/run.lock"; sleep 120 & holder=$!; echo "$holder" > "$T/state/run.lock/pid"
+hold_lock 120
 progress_file '{"event":"launching","mode":"upgrade","run_id":"1","started":"x"}'
 [[ "$(run progress)" == "upgrade  starting — syncing layers and fetching the orchestrator" ]] || fail "launching line changed"
 
@@ -456,7 +512,7 @@ progress_file '{"event":"start","mode":"apply","run_id":"1-1","total_estimate":4
 kill "$holder"; wait "$holder" 2>/dev/null || true
 progress_file "{\"event\":\"start\",\"mode\":\"check\",\"run_id\":\"$holder-9\"}" '{"event":"task","n":3,"task":"x"}'
 [[ "$(cr)" == null ]] || fail "a dead lock holder still reads as running: $(cr)"
-rm -rf "$T/state/run.lock"
+rm -f "$T/state/run.lock"
 [[ "$(cr)" == null ]] || fail "no lock must be null: $(cr)"
 rm -f "$T/state/progress.jsonl"
 [[ "$(cr)" == null ]] || fail "no progress file, no lock must be null"
@@ -465,6 +521,7 @@ echo "  ok  status --json: current_run null/launching/running/stalled, indetermi
 # 15c. version --json: pins from the engine checkout, installed values from the
 #      runtime (stubbed), schema constants lifted from the callback plugin.
 mkdir -p "$T/pull/callback_plugins" "$T/tools/ansible-core/bin"
+rm -f "$T/tools/ansible-core/bin/python"
 cp "$ROOT/callback_plugins/tenon_state.py" "$T/pull/callback_plugins/"
 printf 'python: "3.14"\nansible_core: "2.21.5"\nmitogen: "0.3.54"\n' > "$T/pull/runtime.yml"
 js="$(run version --json)"
@@ -481,7 +538,10 @@ chmod +x "$T/tools/ansible-core/bin/python" "$T/bin/ansible"
 printf 'python: "3.14"\nansible_core: "2.22.0"\nmitogen: "0.3.54"\n' > "$T/pull/runtime.yml"
 [[ "$(run version --json | yq -p json -r '.runtime.behind')" == true ]] || fail "lagging ansible-core not behind"
 [[ "$(run version)" == *"BEHIND its pins"* ]] || fail "version text lacks BEHIND"
-rm -rf "$T/pull" "$T/tools" "$T/bin/ansible"
+rm -rf "$T/pull" "$T/bin/ansible"
+rm -f "$T/tools/ansible-core/bin/python"
+printf '#!/bin/bash\nexec "%s" "$@"\n' "$RT_PY" > "$T/tools/ansible-core/bin/python"
+chmod +x "$T/tools/ansible-core/bin/python"
 rc=0; run version --bogus >/dev/null 2>&1 || rc=$?
 [[ "$rc" == 64 ]] || fail "version --bogus exit $rc, want 64"
 echo "  ok  version --json: pins, installed, behind, schemas"
@@ -637,10 +697,9 @@ rc=0; run orphans remove "$clean_id" deadbeef >/dev/null 2>&1 || rc=$?
 [[ "$rc" == 64 && -e "$T/home/orph/clean" ]] || fail "an unknown id did not stop everything (rc=$rc)"
 rc=0; run orphans remove >/dev/null 2>&1 || rc=$?
 [[ "$rc" == 64 ]] || fail "remove without ids exit $rc, want 64"
-mkdir "$T/state/run.lock"; sleep 30 & holder=$!; echo "$holder" > "$T/state/run.lock/pid"
+hold_lock 30
 rc=0; run orphans remove "$clean_id" >/dev/null 2>&1 || rc=$?
 kill "$holder"; wait "$holder" 2>/dev/null || true
-rm -rf "$T/state/run.lock"
 [[ "$rc" == 75 && -e "$T/home/orph/clean" ]] || fail "a busy remove did not exit 75 untouched (rc=$rc)"
 echo "  ok  orphans remove: unknown id 64 and nothing done, no ids 64, busy 75"
 
@@ -677,7 +736,7 @@ run orphans remove "$wget_id" "$appa_id" >/dev/null || fail "package removal fai
 [[ -z "$(oid wget)" && -z "$(oid appa)" ]] || fail "uninstalled packages still listed"
 rc=0; run orphans remove --force "$forced_id" >/dev/null 2>&1 || rc=$?
 [[ "$rc" == 0 && ! -e "$T/home/orph/forced" ]] || fail "--force on a modified file failed (rc=$rc)"
-[[ ! -e "$T/state/run.lock" ]] || fail "orphans left the lock behind"
+lock_free || fail "orphans left the lock behind"
 echo "  ok  orphans remove: brew uninstall per package, refusal reported, no --force/--zap, lock released"
 
 mkdir -p "$T/outside"; printf 'o\n' > "$T/outside/f"; printf 'm\n' > "$T/home/orph/managed"; printf 'd\n' > "$T/home/orph/dotdot"
@@ -815,7 +874,7 @@ rc=0; out="$(upgrade_tty $'y\nhunter2\n' -)" || rc=$?
 [[ "$(cat "$T/pull-mode")" == "upgrade 1" ]] || fail "upgrade not recorded as a partial upgrade run: $(cat "$T/pull-mode")"
 [[ "$(cat "$T/prune-pw")" == UNSET ]] || fail "TENON_SUDO_PASSWORD still set after the run (prune saw it)"
 [[ "$(cat "$(latest_log)")" == *PULL-OUTPUT* ]] || fail "upgrade did not keep its output in the run log"
-[[ ! -e "$T/state/run.lock" ]] || fail "upgrade left the lock behind"
+lock_free || fail "upgrade left the lock behind"
 [[ "$(yq -p json -o json -r '.mode' "$T/state/progress.jsonl")" == upgrade ]] || fail "upgrade did not claim the progress file"
 
 rc=0; out="$(upgrade_tty $'y\n\n' -)" || rc=$?
@@ -842,11 +901,10 @@ echo "  ok  upgrade: prompts, password reaches ansible-pull and is gone after, d
 
 # 17. A held lock refuses the upgrade AFTER the prompts, without running anything.
 rm -f "$T/pull-calls" "$T/prune-pw"
-mkdir "$T/state/run.lock"; sleep 30 & holder=$!; echo "$holder" > "$T/state/run.lock/pid"
+hold_lock 30
 printf '{"event":"sentinel"}\n' > "$T/state/progress.jsonl"
 rc=0; out="$(upgrade_tty $'y\nhunter2\n' -)" || rc=$?
 kill "$holder"; wait "$holder" 2>/dev/null || true
-rm -rf "$T/state/run.lock"
 [[ "$rc" == 75 ]] || fail "a locked upgrade did not exit 75: rc=$rc"
 [[ "$out" == *"macOS password"* ]] || fail "the lock was checked before the prompts"
 [[ "$out" == *"another run is in progress (pid $holder)"* ]] || fail "refusal does not name the holder: $out"

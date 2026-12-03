@@ -152,46 +152,69 @@ json_num() {
 }
 
 # ONE run at a time: runs share the pull checkout, venv, layer cache and state,
-# and launchd can run a missed job at wake. mkdir is the atomic lock; the pid
-# lets a crashed holder's lock be cleared. A run suspended by sleep keeps its
-# pid, correctly.
-LOCK_DIR="${STATE_DIR}/run.lock"
+# and launchd can run a missed job at wake. The lock is a kernel flock on fd 9,
+# released when the last holder dies (docs/architecture.md, "Run lock").
+LOCK_FILE="${STATE_DIR}/run.lock"
 # Exit code of an interactive command refused because a run holds the lock.
 # Documented in docs/operations.md.
 EXIT_BUSY=75
+# Take the flock on fd 9 and record the holder's pid ($1) in the file. Polls for
+# about a second so a status probe holding the lock for an instant never makes
+# a run give up; exits 75 only when it stays busy.
+LOCK_TAKE='import fcntl, os, sys, time
+deadline = time.monotonic() + 1
+while True:
+    try:
+        fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        break
+    except BlockingIOError:
+        if time.monotonic() >= deadline:
+            sys.exit(75)
+        time.sleep(0.02)
+os.ftruncate(9, 0)
+os.write(9, (sys.argv[1] + "\n").encode())'
+# Exit 75 when another description holds the flock, 0 when free.
+LOCK_PROBE='import fcntl, sys
+with open(sys.argv[1]) as f:
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sys.exit(75)'
 
 # Prints the pid of the live lock holder; fails when no run is in progress. The
 # lock, not progress.jsonl, is the truth about "running" (docs/architecture.md,
 # "Live progress").
 live_lock_pid() {
-    local pid
-    pid="$(cat "$LOCK_DIR/pid" 2>/dev/null || true)"
-    [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null || return 1
+    local pid rc=0
+    [[ -f "$LOCK_FILE" ]] || return 1
+    "$RUNTIME_PY" -c "$LOCK_PROBE" "$LOCK_FILE" 2>/dev/null || rc=$?
+    [[ "$rc" -eq 75 ]] || return 1
+    pid="$(cat "$LOCK_FILE" 2>/dev/null || true)"
+    [[ "$pid" =~ ^[0-9]+$ ]] || return 1
     echo "$pid"
 }
 
 # Returns 0 with the lock held, 1 with the holder's pid in LOCK_HOLDER.
 acquire_lock() {
     mkdir -p "$STATE_DIR" 2>/dev/null || true
-    # Twice: the second pass is after clearing a dead holder's lock.
-    for _ in 1 2; do
-        if mkdir "$LOCK_DIR" 2>/dev/null; then
-            echo "$$" > "$LOCK_DIR/pid"
-            trap 'rm -rf -- "$LOCK_DIR" ${SETUP_PLAN:+"$SETUP_PLAN"}' EXIT
-            return 0
-        fi
-        LOCK_HOLDER="$(cat "$LOCK_DIR/pid" 2>/dev/null || true)"
-        if [[ -n "$LOCK_HOLDER" ]]; then
-            kill -0 "$LOCK_HOLDER" 2>/dev/null && return 1
-        else
-            # No pid yet: mid-write (milliseconds), or died in that gap. Only the
-            # latter is older than a minute.
-            local age
-            age=$(( $(date +%s) - $(file_mtime "$LOCK_DIR" || date +%s) ))
-            (( age > 60 )) || return 1
-        fi
-        rm -rf -- "$LOCK_DIR"
-    done
+    # Old format: a directory with a pid file. Removed only when it holds nothing
+    # else and its holder is gone; rmdir refuses a non-empty directory.
+    if [[ -d "$LOCK_FILE" ]]; then
+        LOCK_HOLDER="$(cat "$LOCK_FILE/pid" 2>/dev/null || true)"
+        [[ -n "$LOCK_HOLDER" ]] && kill -0 "$LOCK_HOLDER" 2>/dev/null && return 1
+        rm -f -- "$LOCK_FILE/pid"
+        rmdir -- "$LOCK_FILE" 2>/dev/null || [[ ! -d "$LOCK_FILE" ]] || return 1
+    fi
+    exec 9>>"$LOCK_FILE" || { printf '%s\n' "tenon: cannot open the run lock ${LOCK_FILE}" >&2; exit 1; }
+    local rc=0
+    "$RUNTIME_PY" -c "$LOCK_TAKE" "$$" || rc=$?
+    [[ "$rc" -eq 0 ]] && return 0
+    if [[ "$rc" -ne 75 ]]; then
+        printf '%s\n' "tenon: cannot take the run lock (${RUNTIME_PY} exited ${rc})" >&2
+        exit 1
+    fi
+    LOCK_HOLDER="$(cat "$LOCK_FILE" 2>/dev/null || true)"
+    exec 9>&-
     return 1
 }
 
@@ -355,7 +378,7 @@ run_foreground() {
 
     # Scoped to the probe: BatchMode fails fast instead of prompting, without
     # changing how the run itself authenticates.
-    if ! GIT_SSH_COMMAND="ssh -o BatchMode=yes -o ConnectTimeout=${CONNECTIVITY_TIMEOUT} -o StrictHostKeyChecking=accept-new" repo_reachable; then
+    if ! GIT_SSH_COMMAND="ssh -o BatchMode=yes -o ConnectTimeout=${CONNECTIVITY_TIMEOUT} -o ControlPath=none -o StrictHostKeyChecking=accept-new" repo_reachable; then
         local msg="${REPO_URL} unreachable (offline, port 22 blocked, or SSH key unavailable); probe errors are in the run log"
         log "RESULT: failed — ${msg}"
         printf '%s\n' "tenon ${mode}: ${msg}" >&2
@@ -1113,7 +1136,7 @@ run_scheduled() {
     # Exported, not a per-command prefix: otherwise the layer sync and ansible-pull
     # could hang on a host-key or passphrase prompt with no TTY.
     # BatchMode turns any such prompt into an immediate failure.
-    export GIT_SSH_COMMAND="ssh -o BatchMode=yes -o ConnectTimeout=${CONNECTIVITY_TIMEOUT} -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o StrictHostKeyChecking=accept-new"
+    export GIT_SSH_COMMAND="ssh -o BatchMode=yes -o ConnectTimeout=${CONNECTIVITY_TIMEOUT} -o ControlPath=none -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o StrictHostKeyChecking=accept-new"
 
     # Probe the transport we use (SSH to the real repo): an HTTPS probe passes
     # where port 22 is blocked, and the pull would then fail like a real breakage.
@@ -1286,7 +1309,6 @@ cmd_setup() {
         return
     fi
     plan="$(mktemp "${TMPDIR:-/tmp}/tenon-setup.XXXXXX")" || return 1
-    # One cleanup for every exit path: acquire_lock's EXIT trap removes this too.
     SETUP_PLAN="$plan"
     trap 'rm -f -- "$SETUP_PLAN"' EXIT
     trap 'exit 130' INT
