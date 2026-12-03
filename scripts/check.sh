@@ -468,16 +468,17 @@ TENON_PY="$TENON_PY" ./tests/machine-cli.sh
 # Diffs carry before/after payloads, so the plugin must record only task, action and dest.
 section_run_state() {
 echo "==> Run state contract"
-rm -f /tmp/cs-state-contract-template.txt /tmp/cs-state-contract-loop-a.txt /tmp/cs-state-contract-loop-b.txt
+cs_sscratch="$(mktemp -d "$TENON_TMP/state-scratch.XXXXXX")/cs-state-contract"
 cs_state="$(mktemp -d "$TENON_TMP/state.XXXXXX")/last-run.json"
 TENON_STATE_FILE="$cs_state" TENON_RUN_MODE=check \
-    ansible-playbook tests/state.yml --check --diff >/dev/null
+    ansible-playbook tests/state.yml -e "state_scratch=$cs_sscratch" --check --diff >/dev/null
 if [[ ! -f "$cs_state" ]]; then
     echo "ERROR: the callback plugin wrote no state file" >&2
     exit 1
 fi
-cs_py "$cs_state" <<'PY'
+cs_py "$cs_state" "$cs_sscratch" <<'PY'
 path = sys.argv[1]
+scratch = sys.argv[2]
 raw = open(path).read()
 d = json.loads(raw)
 
@@ -503,10 +504,10 @@ assert "ansible-local-" not in raw, "a temporary render path was recorded as des
 # (nothing to diff against). One entry per item, not one per task.
 by_dest = {e.get("dest"): e for e in d["changed"]}
 for expected in (
-    "/tmp/cs-state-contract.txt",
-    "/tmp/cs-state-contract-template.txt",
-    "/tmp/cs-state-contract-loop-a.txt",
-    "/tmp/cs-state-contract-loop-b.txt",
+    f"{scratch}.txt",
+    f"{scratch}-template.txt",
+    f"{scratch}-loop-a.txt",
+    f"{scratch}-loop-b.txt",
 ):
     assert expected in by_dest, f"{expected} missing from {sorted(by_dest)}"
 assert d["totals"]["changed"] == 4, d["totals"]
@@ -518,7 +519,7 @@ by_item = {e.get("item"): e for e in d["changed"] if "item" in e}
 for expected in ("alpha-item", "beta-item"):
     assert expected in by_item, f"{expected} missing; got {sorted(by_item)}"
 assert "dest" not in by_item["alpha-item"], "item and dest should not both be set"
-assert by_dest["/tmp/cs-state-contract.txt"]["action"] == "ansible.builtin.copy"
+assert by_dest[f"{scratch}.txt"]["action"] == "ansible.builtin.copy"
 
 # Bare task name: `get_name()` would return "role : name", duplicating `role`
 # and making every consumer strip a prefix to display one.
@@ -857,10 +858,9 @@ PYEOF
 # loop changes everything at once.
 echo "==> Run state truncation"
 cs_tdir="$(mktemp -d "$TENON_TMP/truncation.XXXXXX")"
-cs_tscratch=/tmp/cs-truncation-contract
-rm -rf -- "$cs_tscratch"
+cs_tscratch="$(mktemp -d "$TENON_TMP/truncation-scratch.XXXXXX")"
 cs_run apply 0 trunc-1 TENON_STATE_FILE="$cs_tdir/last-run.json" \
-    TENON_MANIFEST_FILE="$cs_tdir/managed-paths.json" tests/truncation.yml
+    TENON_MANIFEST_FILE="$cs_tdir/managed-paths.json" tests/truncation.yml -e "trunc_dir=$cs_tscratch"
 cs_py "$cs_tdir" <<'PY'
 s = load("last-run.json")
 m = load("managed-paths.json")
@@ -877,7 +877,6 @@ assert len(files) == 250, f"the manifest was capped at {len(files)}"
 assert m["complete"] is True, m["complete"]
 print("  ok  drift truncates and says so; the inventory does not")
 PY
-rm -rf -- "$cs_tscratch"
 }
 
 # Roles against pre-existing user state, and the rendered runner's scheduled path
@@ -1007,11 +1006,10 @@ echo "  ok  2 rows, fields in the order awk expects"
 section_negative() {
 echo "==> Failure is reported as failure"
 cs_fdir="$(mktemp -d "$TENON_TMP/failure.XXXXXX")"
-cs_fscratch=/tmp/cs-failure-contract
-rm -rf -- "$cs_fscratch"
+cs_fscratch="$(mktemp -d "$TENON_TMP/failure-scratch.XXXXXX")"
 if cs_run apply 0 fail-1 TENON_STATE_FILE="$cs_fdir/last-run.json" \
     TENON_MANIFEST_FILE="$cs_fdir/managed-paths.json" TENON_HISTORY_FILE="$cs_fdir/history.jsonl" \
-    tests/failure.yml >/dev/null 2>&1; then
+    tests/failure.yml -e "f=$cs_fscratch" >/dev/null 2>&1; then
     echo "ERROR: tests/failure.yml was expected to fail and did not" >&2
     exit 1
 fi
@@ -1038,7 +1036,7 @@ PYEOF
 # history and the end marker are derived from the same totals.
 : > "$cs_fdir/blocker"
 if cs_run apply 0 fail-2 TENON_STATE_FILE="$cs_fdir/blocker/last-run.json" \
-    TENON_HISTORY_FILE="$cs_fdir/history.jsonl" tests/failure.yml >/dev/null 2>&1; then
+    TENON_HISTORY_FILE="$cs_fdir/history.jsonl" tests/failure.yml -e "f=$cs_fscratch" >/dev/null 2>&1; then
     echo "ERROR: tests/failure.yml was expected to fail and did not" >&2
     exit 1
 fi
@@ -1049,7 +1047,6 @@ assert h[-1]["result"] == "failed" and h[-1]["failed"] == 1, \
     f"an unwritable state file hid a failed run: {h[-1]}"
 print("  ok  an unwritable state file does not hide a failed run")
 PYEOF
-rm -rf -- "$cs_fscratch"
 
 # A guard whose expression always evaluates false looks exactly like a passing
 # suite. Assert the run FAILS, and for the right reason.
@@ -1221,8 +1218,8 @@ echo "  ok  malformed YAML reported once"
 }
 
 # The highest supported layer schema_version is stated in three places that
-# cannot import from each other: bootstrap.sh runs before any checkout exists
-# under `curl | bash`, and the sync helper is deployed standalone. Duplication
+# cannot import from each other: bootstrap.sh runs before the runtime exists,
+# and the sync helper is deployed standalone. Duplication
 # is therefore forced — but disagreement is not. A bump that updates only one
 # would let bootstrap accept a layer the engine then rejects, on a fresh machine,
 # mid-provision. Assert them equal instead of documenting that they should be.
@@ -1282,6 +1279,51 @@ for v in LAYER_CACHE RUNTIME_DIR BACKUP_REPO_DIR; do
     fi
 done
 echo "  ok  bootstrap.sh and local.yml agree on ~/$data_playbook"
+
+# A re-bootstrap takes the lock the runner takes: same file, same snippet. The runner
+# is rendered from a template and bootstrap runs before it exists, so the snippet is
+# written twice.
+echo "==> Run lock agreement"
+state_playbook="$(yq -r '.[0].vars.tenon_state_dir' local.yml | sed 's|^{{ home_dir }}/||')"
+# shellcheck disable=SC2016  # $HOME is matched literally in the source line
+state_bootstrap="$(sed -n 's|^STATE_DIR="\$HOME/\(.*\)"$|\1|p' bootstrap.sh)"
+if [[ -z "$state_playbook" || "$state_bootstrap" != "$state_playbook" ]]; then
+    echo "ERROR: STATE_DIR in bootstrap.sh ('$state_bootstrap') disagrees with tenon_state_dir ('$state_playbook')" >&2
+    exit 1
+fi
+lock_bootstrap="$(sed -n "/^LOCK_TAKE='/,/'\$/p" bootstrap.sh)"
+lock_runner="$(sed -n "/^LOCK_TAKE='/,/'\$/p" roles/drift_correction/templates/tenon.j2)"
+if [[ -z "$lock_bootstrap" || "$lock_bootstrap" != "$lock_runner" ]]; then
+    echo "ERROR: LOCK_TAKE differs between bootstrap.sh and roles/drift_correction/templates/tenon.j2" >&2
+    exit 1
+fi
+# shellcheck disable=SC2016  # $STATE_DIR is matched literally in the source line
+if ! grep -q '^LOCK_FILE="\$STATE_DIR/run.lock"$' bootstrap.sh; then
+    echo "ERROR: bootstrap.sh does not lock \$STATE_DIR/run.lock, the runner's lock file" >&2
+    exit 1
+fi
+echo "  ok  bootstrap.sh and the runner take the same lock the same way"
+
+# Every git network call bootstrap makes, or makes through the scripts it runs, uses
+# the one exported GIT_SSH_COMMAND, whose ControlPath=none keeps an ssh master from
+# inheriting the run lock. A call that sets its own ssh command would bypass it.
+echo "==> Git ssh command coverage"
+if ! grep -qE '^export GIT_SSH_COMMAND=".*-o ControlPath=none' bootstrap.sh; then
+    echo "ERROR: bootstrap.sh does not export a top-level GIT_SSH_COMMAND with ControlPath=none" >&2
+    exit 1
+fi
+git_net="$(grep -nE '\bgit( -C [^ ]+)? (clone|fetch|pull|push|ls-remote)\b' bootstrap.sh scripts/tenon-layers scripts/tenon-machine || true)"
+if [[ -z "$git_net" ]]; then
+    echo "ERROR: no git network call found in bootstrap.sh and its scripts; this check is stale" >&2
+    exit 1
+fi
+git_override="$(grep -nE 'GIT_SSH=|core\.sshCommand|GIT_SSH_COMMAND=' bootstrap.sh scripts/tenon-layers scripts/tenon-machine scripts/tenon_machine.py | grep -v '^bootstrap.sh:[0-9]*:export GIT_SSH_COMMAND=' || true)"
+if [[ -n "$git_override" ]]; then
+    echo "ERROR: something sets its own ssh command, bypassing ControlPath=none:" >&2
+    printf '%s\n' "$git_override" >&2
+    exit 1
+fi
+echo "  ok  $(grep -c . <<<"$git_net") git network calls, all under the exported GIT_SSH_COMMAND"
 
 # bootstrap.sh expands {{ homebrew_prefix }} in adopt_if_present before any
 # profile can be read, so it keeps a copy per platform.

@@ -27,7 +27,7 @@ env.filters["expanduser"] = os.path.expanduser
 env.filters["quote"] = shlex.quote
 env.filters["bool"] = bool
 v = dict(
-    tenon_repo_url="git@example.invalid:o/r.git", tenon_repo_branch="main",
+    tenon_repo_url="git@example.invalid:o/r.git", tenon_repo_branch=os.environ.get("RENDER_BRANCH", "main"),
     tenon_machine_file=t + "/none.yml", tenon_layer_cache=layer_cache,
     tenon_log_dir=t + "/logs", tenon_state_dir=t + "/state",
     tenon_config_dir=t + "/config", tenon_backup_repo_dir=t + "/backups",

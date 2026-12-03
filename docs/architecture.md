@@ -385,9 +385,9 @@ merge; `tenon setup|questions|presets|answer` read the same output. It walks the
 entry first, as the engine lets it win), takes the first declaration of each id
 wholesale, and prints one JSON document: `capabilities`, `questions`, `presets`
 (each item carrying its winning `layer`) and `presets_dropped`. The module runs with
-the runtime's Python, which has PyYAML because ansible-core depends on it. The script
-is obtained like the other helpers (checkout, else raw URL) and is deployed next to them
-with the `cli` tag.
+the runtime's Python, which has PyYAML because ansible-core depends on it. Bootstrap
+runs the script from its engine clone and the CLI from `~/.local/bin`, where it is
+deployed next to the other helpers with the `cli` tag.
 
 It filters for display only: capabilities the platform cannot offer are dropped,
 options implying one are hidden and a default on one moves to the first shown
@@ -432,7 +432,7 @@ mitogen:      "0.3.54"
 ```
 
 A standalone file rather than play vars, because bootstrap has to install this
-before anything can read `local.yml`. One source of truth read by both, so
+before anything can read `local.yml`; it reads it from its engine clone. One source of truth read by both, so
 unlike `PULL_DIR` there is no second spelling to drift and no gate is needed.
 
 **Why pinned.** `brew upgrade` runs unattended at 09:00. Left to Homebrew,
@@ -486,22 +486,40 @@ execution model than production is testing something else.
 
 ## Runtime flow
 
-1. `bootstrap.sh` installs prerequisites and authenticates GitHub over SSH.
-2. The user defines the layers (`tenon_machine.py setup --stage layers`, run by
+1. `bootstrap.sh` installs prerequisites (Homebrew, yq, git, gh, uv) and
+   authenticates GitHub over SSH, uploading a key.
+2. It clones the engine over SSH, at `BOOTSTRAP_BRANCH` (a branch or tag), into
+   `~/.ansible/pull/tenon`. Every engine file bootstrap needs comes from that one
+   clone: `runtime.yml`, `requirements.yml`, `scripts/tenon_machine.py`,
+   `scripts/tenon-layers`, `scripts/tenon-machine`. Nothing else is downloaded
+   except Homebrew's installer, so a private fork bootstraps and a network that
+   blocks `raw.githubusercontent.com` does not matter. A re-bootstrap takes
+   `run.lock` before this step (see "Run lock") and holds it until the command is
+   rendered.
+3. The pinned runtime and the Galaxy collections are installed from the clone.
+4. The user defines the layers (`tenon_machine.py setup --stage layers`, run by
    bootstrap before the CLI exists) in `~/.config/tenon/machine.yml`.
-3. Layers are cloned to `~/.local/share/tenon/layers/<name>/`.
-4. `bootstrap.sh` renders the `tenon` command (`ansible-pull --tags cli`: the
+5. Layers are cloned to `~/.local/share/tenon/layers/<name>/`.
+6. `bootstrap.sh` renders the `tenon` command (`ansible-pull --tags cli`: the
    command and its helpers only). That play reads `machine.yml` and each layer's
    `layer.yml`, so the layers must be recorded and cloned first; it needs no
-   answers, since a question without one takes its default.
-5. `tenon setup` merges the layers' `capabilities.yml`, `questions.yml` and
+   answers, since a question without one takes its default. `ansible-pull` keeps
+   the clone bootstrap made: its git module updates a checkout it did not create
+   (branch, detached tag, changed origin) and refuses only a modified tree.
+7. `tenon setup` merges the layers' `capabilities.yml`, `questions.yml` and
    `presets.yml`, prompts, and writes the answers and selections to the same
    `machine.yml`.
-6. `bootstrap.sh` runs the first apply through `tenon apply`, so that run has the
+8. `bootstrap.sh` runs the first apply through `tenon apply`, so that run has the
    lock, progress, history and state files like every later one. `tenon apply`
    owns the `ansible-pull` argument set from then on.
-7. Thereafter the scheduled agents refresh the orchestrator and the layer cache
+9. Thereafter the scheduled agents refresh the orchestrator and the layer cache
    before every check, so drift covers layer content too.
+
+A tag pin persists: bootstrap passes `-e tenon_repo_branch=<tag>` to the render
+play, the rendered command bakes it into every `ansible-pull -C`, and a re-bootstrap
+resets the clone to the same tag. Moving a fleet to another tag is a new
+`BOOTSTRAP_BRANCH`. A fork keeps the repo name `tenon`: bootstrap clones
+`git@github.com:$BOOTSTRAP_OWNER/tenon.git`.
 
 ### Bootstrap events
 
@@ -514,7 +532,7 @@ execution model than production is testing something else.
 | `error` | `message`, `exit` (number) |
 | `done` | none |
 
-Step ids, in order: `sudo`, `clt` (macOS), `homebrew` (macOS), `prereqs`, `runtime`, `collections`, `github`, `layers`, `clone`, `cli`, `setup`, `apply`. A step is `ok` when the next starts or the run ends; `clt` is emitted only as `skip` when the tools are missing, otherwise `start` then `ok`. A failure emits the step's `fail`, then `error` with the exit code (64 missing input, 65 wrong sudo password, 75 another run holds the lock, 130 SIGINT or SIGTERM), and the process exits with it; success ends with `done`. The `error` message is the last fatal message of the failing step. Strings are JSON-escaped by a bash encoder, since `jq` does not exist before the runtime; invalid UTF-8 is dropped with `iconv -c`.
+Step ids, in order: `sudo`, `clt` (macOS), `homebrew` (macOS), `prereqs`, `github`, `engine`, `runtime`, `collections`, `layers`, `clone`, `cli`, `setup`, `apply`. A step is `ok` when the next starts or the run ends; `clt` is emitted only as `skip` when the tools are missing, otherwise `start` then `ok`. `engine` is the engine clone, preceded on a re-bootstrap by the run lock; `clone` is the layers. A failure emits the step's `fail`, then `error` with the exit code (64 missing input, 65 wrong sudo password, 75 another run holds the lock, 130 SIGINT or SIGTERM), and the process exits with it; success ends with `done`. The `error` message is the last fatal message of the failing step. Strings are JSON-escaped by a bash encoder, since `jq` does not exist before the runtime; invalid UTF-8 is dropped with `iconv -c`.
 
 Events go to fd 3, which no child inherits: external commands bootstrap launches have it closed, and their output goes to stderr. Standard input is `/dev/null`, so nothing waits for a terminal; without `SUDO_ASKPASS`, bootstrap's own `sudo` is `sudo -n` and fails fast.
 
@@ -522,17 +540,26 @@ With `SUDO_ASKPASS` set (the UI passes `scripts/askpass` and `TENON_SUDO_PASSWOR
 
 ### Bootstrap internals
 
-- **No trusted directory under `curl | bash`.** There is no script file, so
-  `$PWD` would be taken for a checkout and an unrelated project's
-  `requirements.yml` used silently. `resolve_script_dir` trusts a directory only
-  if it holds `local.yml` and `scripts/tenon-layers`; otherwise every
-  consumer downloads what it needs. `bash <(curl ...)` resolves to `/dev/fd`
-  and takes the same path.
+- **One clone, one commit.** Bootstrap reads nothing from a URL but Homebrew's
+  installer. After the GitHub step it clones the engine into the pull directory and
+  runs the module, the layer helper, `runtime.yml` and `requirements.yml` from
+  there, so every file bootstrap uses is from the commit `ansible-pull` will keep
+  current, and a private fork works. It never uses the directory `bootstrap.sh`
+  itself sits in: running `./bootstrap.sh` from a development checkout still
+  works, but an uncommitted edit to another file is not used. To try a change,
+  push it to a branch and run with `BOOTSTRAP_BRANCH`. Under `curl | bash` there
+  is no script file to trust, which this makes irrelevant.
+- **A re-bootstrap takes `run.lock`** before it touches the pull directory, the
+  runtime, the layer cache or the rendered command, with the protocol of `tenon.j2`
+  (the same snippet through the runtime Python on fd 9; `check.sh` asserts the two
+  copies and the path agree), and releases it before `tenon setup`, which takes it
+  itself. Another run holding it is exit 75. A first install has no runtime and no
+  scheduled run, so nothing can be running and the lock is skipped. Every git call
+  uses `ControlPath=none`, so no ssh master outlives bootstrap holding the lock.
 - **Bootstrap owns no prompt but its own yes/no questions.** The layer prompts
-  and everything after run in `scripts/tenon_machine.py`, fetched like the other
-  helpers and run with the pinned runtime's Python; `--answers FILE` is passed
-  through to both. `bootstrap.sh` stays one curl-able file, and it needs no
-  `yq` for any of this.
+  and everything after run in `scripts/tenon_machine.py` from the clone with the
+  pinned runtime's Python; `--answers FILE` is passed through to both.
+  `bootstrap.sh` stays one curl-able file, and it needs no `yq` for any of this.
 - **The GitHub readiness probe is an SSH operation**, not `gh auth status`,
   which passes on a token-only login and then fails on clone with
   `Permission denied (publickey)`.
@@ -859,7 +886,8 @@ run. tenon starts no other long-lived children (no `brew services`; launchd-star
 agents are not its children). Failing to take the lock for any reason but busy
 (unopenable file, broken runtime Python) is a hard error with its message, exit 1,
 never a skip. A pre-flock `run.lock/` directory is removed on first use when its
-pid is dead or absent and it holds nothing else.
+pid is dead or absent and it holds nothing else. A re-bootstrap takes the same
+lock before touching the engine checkout (see "Bootstrap internals").
 
 ## Orchestrator primitives
 

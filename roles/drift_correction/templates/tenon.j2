@@ -1296,29 +1296,21 @@ cmd_answer() { machine_module_locked answer "$@"; }
 
 # Prompting needs no lock; only the write does, so a wizard waiting on a person
 # never blocks a scheduled run. The module writes its plan to a file, then
-# records it here under the lock. The layers stage writes straight away.
+# records it here under the lock (both stages). A stage with nothing to write
+# leaves the plan file empty.
 cmd_setup() {
-    local arg previous="" stage=answers plan rc=0
-    for arg in "$@"; do
-        [[ "$previous" == --stage ]] && stage="$arg"
-        [[ "$arg" == --stage=* ]] && stage="${arg#--stage=}"
-        previous="$arg"
-    done
-    if [[ "$stage" == layers ]]; then
-        machine_module_locked setup "$@"
-        return
-    fi
+    local plan rc=0
     plan="$(mktemp "${TMPDIR:-/tmp}/tenon-setup.XXXXXX")" || return 1
     SETUP_PLAN="$plan"
     trap 'rm -f -- "$SETUP_PLAN"' EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM
     machine_module setup --plan-out "$plan" "$@" || rc=$?
-    if [[ $rc -eq 0 ]]; then
+    if [[ $rc -eq 0 && -s "$plan" ]]; then
         require_lock || rc=$?
-    fi
-    if [[ $rc -eq 0 ]]; then
-        machine_module setup-commit --plan "$plan" || rc=$?
+        if [[ $rc -eq 0 ]]; then
+            machine_module setup-commit --plan "$plan" || rc=$?
+        fi
     fi
     rm -f "$plan"
     return "$rc"

@@ -336,6 +336,22 @@ with tempfile.TemporaryDirectory() as scratch:
     result = run(one, "--stage", "layers", tty=False)
     check("the layer prompts without a terminal exit 64", 64, result.code)
 
+    one = lab()
+    before = one.fingerprint()
+    plan = base / "layers-plan.json"
+    run(one, "--stage", "layers", "--plan-out", str(plan), inputs=["y", "y", "x", "rx", "5", "n"])
+    check("the layer prompts with --plan-out write a plan and leave machine.yml alone", (True, before), (plan.exists(), one.fingerprint()))
+    run(one, "--plan", str(plan), command="setup-commit")
+    check("  setup-commit records the layers, keeping answers", [("x", 5)], [(layer.name, layer.priority) for layer in one.machine().layers])
+    run(one, "--stage", "layers", "--plan-out", str(plan), inputs=["y", "y", "y", "ry", "7", "n"])
+    m.write_machine(one.manifest, m.Machine(one.machine().layers, {"scratch": "/concurrent"}, ()))
+    changed = one.fingerprint()
+    result = run(one, "--plan", str(plan), command="setup-commit")
+    check("  a layers plan made before another write is refused with 75", (75, changed), (result.code, one.fingerprint()))
+    plan.write_text("")
+    run(one, "--stage", "layers", "--plan-out", str(plan), inputs=["n"])
+    check("  keeping the layers leaves the plan file empty (nothing to write)", True, not plan.read_text())
+
     print("==> setup: robustness")
     import pty
     import signal

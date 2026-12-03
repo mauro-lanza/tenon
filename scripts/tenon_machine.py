@@ -681,9 +681,15 @@ def setup_layers(args: argparse.Namespace) -> None:
         layers.append(ask_layer(layers))
     pins = {layer.name: layer.ref for layer in machine.layers}
     updated = replace(machine, layers=tuple(replace(layer, ref=pins.get(layer.name, "")) for layer in layers))
-    write_machine(args.manifest, updated)
+    if args.plan_out is None:
+        write_machine(args.manifest, updated)
+        verb = "Wrote"
+    else:
+        args.plan_out.write_text(json.dumps({"stage": "layers", "digest": machine_digest(args.manifest),
+                                             "layers": [layer_row(layer) for layer in updated.layers]}), encoding="utf-8")
+        verb = "Will write"
     if layers:
-        notify("ok", f"Wrote layer manifest ({len(layers)} layer(s)) to {args.manifest}")
+        notify("ok", f"{verb} layer manifest ({len(layers)} layer(s)) to {args.manifest}")
     else:
         notify("warn", "No layers defined — orchestrator will run on safe empty defaults.")
     print()
@@ -866,6 +872,10 @@ def setup_commit(args: argparse.Namespace) -> None:
     plan = json.loads(args.plan.read_text(encoding="utf-8"))
     if plan["digest"] != machine_digest(args.manifest):
         raise MachineError("machine.yml changed while setup was open; re-run tenon setup", EXIT_BUSY)
+    if plan.get("stage") == "layers":
+        layers = tuple(Layer(row["name"], row["repo"], row["priority"], row["ref"] or "") for row in plan["layers"])
+        write_machine(args.manifest, replace(load_machine(args.manifest), layers=layers))
+        return
     save_setup(args.manifest, SetupPlan(plan["answers"], tuple(plan["selected_capabilities"]), tuple(plan["dropped"])), plan["json"])
 
 

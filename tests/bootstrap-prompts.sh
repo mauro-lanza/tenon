@@ -1,8 +1,8 @@
 #!/bin/bash
-# Regression tests for what bootstrap.sh still owns: the restore offer, the hand-offs
-# to the module and to the `tenon` command (layers stage, setup, apply), the
-# checkout detection and the fork override. The prompts themselves live in
-# `tenon setup` and are tested by tests/setup.py.
+# Regression tests for what bootstrap.sh still owns: the engine clone, the run lock,
+# the restore offer, the hand-offs to the module and to the `tenon` command (layers
+# stage, setup, apply), the fork override and the events stream. The prompts
+# themselves live in `tenon setup` and are tested by tests/setup.py.
 
 # The assertions run in subshells; shellcheck cannot see their globals consumed
 # by the sourced functions. File-scoped, so it must stay above the first command.
@@ -51,16 +51,16 @@ printf -- '---\nanswers:\n  editor: "zed"\n' > "$WORK/answers.yml"
     ANSWERS_FILE=""; choose_layers
     ANSWERS_FILE="$WORK/answers.yml"; choose_layers
 ) > "$WORK/layers.out"
-assert_eq "the layers stage runs the module's setup --stage layers, forwarding --answers" \
-    "run_module setup --stage layers|run_module setup --stage layers --answers $WORK/answers.yml" \
-    "$(paste -sd'|' "$WORK/layers.out")"
+assert_eq "the layers stage runs the module's setup --stage layers with a plan file, forwarding --answers" \
+    "run_module setup --stage layers --plan-out PLAN|run_module setup --stage layers --answers $WORK/answers.yml --plan-out PLAN" \
+    "$(paste -sd'|' "$WORK/layers.out" | sed 's|--plan-out [^| ]*|--plan-out PLAN|g')"
 
 # run_module itself: the module's flags come after its subcommand and carry the layer cache and platform.
 mkdir -p "$WORK/fake-bin"
 # shellcheck disable=SC2016 # the stub's $* and $MODULE_ARGS expand when it runs, not here
 printf '#!/bin/bash\necho "$*" > "$MODULE_ARGS"\n' > "$WORK/fake-bin/python"
 chmod +x "$WORK/fake-bin/python"
-( RUNTIME_PY="$WORK/fake-bin/python" MODULE_ARGS="$WORK/module.args" MACHINE_FILE=/m.yml LAYER_CACHE=/cache SCRIPT_DIR="$REPO_ROOT" \
+( RUNTIME_PY="$WORK/fake-bin/python" MODULE_ARGS="$WORK/module.args" MACHINE_FILE=/m.yml LAYER_CACHE=/cache PULL_DIR="$REPO_ROOT" \
     run_module setup --stage layers ) >/dev/null 2>&1
 assert_eq "run_module passes the subcommand first, then manifest, cache, platform and schema version" "1|1|1|1" \
     "$(a="$(<"$WORK/module.args")"
@@ -87,6 +87,12 @@ assert_eq "render_cli renders only the command, with the repo, branch, pull dir 
         "$([[ "$l" == *"-e tenon_repo_url=$REPO_URL"* ]] && echo 1)" \
         "$([[ "$l" == *" --tags cli local.yml" ]] && echo 1)" \
         "$([[ "$(wc -l < "$ORDER" | tr -d ' ')" == 1 ]] && echo 1)")"
+# A tag-pinned bootstrap stays pinned: the tag reaches the play, which renders it into the command (tests/runner.sh).
+: > "$ORDER"
+( RUNTIME_BIN="$WORK/fake-bin" MACHINE_FILE=/m.yml REPO_BRANCH=v1.2.3 render_cli ) >/dev/null 2>&1
+assert_eq "  a tag pin reaches ansible-pull as -C and as tenon_repo_branch" "1|1" \
+    "$(l="$(head -n 1 "$ORDER")"
+       printf '%s|%s' "$([[ "$l" == *" -C v1.2.3 "* ]] && echo 1)" "$([[ "$l" == *"-e tenon_repo_branch=v1.2.3 "* ]] && echo 1)")"
 
 # Runs a function in a subshell against the stub `tenon`; sets hs_rc, hs_out, hs_calls.
 hand_off() {
@@ -107,13 +113,16 @@ TENON_RC=64 hand_off run_setup ""
 assert_eq "  any other failure stops with its code" "64|1" \
     "$hs_rc|$([[ "$hs_out" == *"tenon setup failed (exit 64)"* ]] && echo 1)"
 
-# The whole sequence: layers, clone, render, setup, backup offer, apply.
+# The whole sequence: engine, restore, layers, clone, render, setup, backup offer, apply.
 main_order() {
     : > "$ORDER"; : > "$CALLS"
     (
         reattach_stdin() { INTERACTIVE=0; }
         install_xcode_clt() { :; }; install_homebrew() { :; }; ensure_prereqs() { :; }
         install_runtime() { :; }; install_galaxy_collections() { :; }; ensure_gh_auth() { :; }
+        take_run_lock() { echo "take_run_lock" >> "$ORDER"; }
+        sync_engine() { echo "sync_engine" >> "$ORDER"; }
+        release_run_lock() { echo "release_run_lock" >> "$ORDER"; }
         offer_restore() { echo "offer_restore" >> "$ORDER"; }
         choose_layers() { echo "choose_layers" >> "$ORDER"; }
         clone_layers() { echo "clone_layers" >> "$ORDER"; }
@@ -123,9 +132,45 @@ main_order() {
     )
     paste -sd'|' "$ORDER" | sed 's/ansible-pull [^|]*/render_cli/'
 }
-assert_eq "main hands off in order: restore, layers, clone, render, setup --answers, backup offer, apply" \
-    "offer_restore|choose_layers|clone_layers|render_cli|tenon setup --answers $WORK/answers.yml|offer_backup|tenon apply" \
+assert_eq "main hands off in order: engine under the lock, prompts unlocked, clone and render under it, setup, backup offer, apply" \
+    "take_run_lock|sync_engine|release_run_lock|offer_restore|choose_layers|take_run_lock|clone_layers|render_cli|release_run_lock|tenon setup --answers $WORK/answers.yml|offer_backup|tenon apply" \
     "$(main_order --answers "$WORK/answers.yml")"
+
+# The layer prompt waits on a person, so run.lock is free then; only its write takes the lock.
+LK="$WORK/lk"; mkdir -p "$LK/state"
+lock_state() {
+    # shellcheck disable=SC2153 # TENON_PY comes from check.sh
+    "$TENON_PY" -c 'import fcntl, sys
+f = open(sys.argv[1], "a")
+try:
+    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    print("free")
+except BlockingIOError:
+    print("held")' "$LOCK_FILE"
+}
+printf -- '---\nlayers:\n  - name: "lay"\n    repo: "r"\n    priority: 10\n' > "$LK/machine.yml"
+(
+    STATE_DIR="$LK/state"; LOCK_FILE="$STATE_DIR/run.lock"; RUNTIME_PY="$TENON_PY"; MACHINE_FILE="$LK/machine.yml"
+    PULL_DIR="$REPO_ROOT"; LAYER_CACHE="$LK/cache"; ANSWERS_FILE=""
+    run_module() {
+        local plan="" a prev=""
+        for a in "$@"; do [[ "$prev" == --plan-out || "$prev" == --plan ]] && plan="$a"; prev="$a"; done
+        case "$1" in
+            setup)
+                echo "prompt:$(lock_state)" >> "$LK/states"
+                digest="$("$TENON_PY" -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$MACHINE_FILE")"
+                printf '{"stage":"layers","digest":"%s","layers":[{"name":"new","repo":"r2","priority":20,"ref":null}]}' "$digest" > "$plan" ;;
+            setup-commit)
+                echo "commit:$(lock_state)" >> "$LK/states"
+                "$TENON_PY" "$REPO_ROOT/scripts/tenon_machine.py" setup-commit --manifest "$MACHINE_FILE" --cache "$LK/cache" \
+                    --layers-script x --schema-version 2 --platform Darwin --homebrew-prefix x --plan "$plan" ;;
+        esac
+    }
+    choose_layers
+    echo "after:$(lock_state)" >> "$LK/states"
+) >/dev/null 2>&1
+assert_eq "the layer prompt runs with run.lock free; its write holds the lock, then releases it" "prompt:free|commit:held|after:free" "$(paste -sd'|' "$LK/states")"
+assert_eq "  and the write landed" "new" "$(yq -r '.layers[0].name' "$LK/machine.yml")"
 
 # The first apply goes through the rendered `tenon` command. $1 = ANSWERS_FILE, stdin = the prompt answers.
 # Sets pb_rc, and pb_out (stdout+stderr) and pb_calls (every `tenon` call).
@@ -208,6 +253,7 @@ run_restore() {
         INTERACTIVE="${2:-1}"
         ANSWERS_FILE="${3:-}"
         CONFIG_DIR="$RBACKUP/cfg"
+        PULL_DIR="$REPO_ROOT"
         BACKUP_CONFIG="$RBACKUP/cfg/backup.yml"
         BACKUP_REPO_DIR="$RBACKUP/clone-$RANDOM"
         MACHINE_FILE="${4:-$WORK/restored-$RANDOM.yml}"
@@ -216,23 +262,19 @@ run_restore() {
     )
 }
 
-# The fresh-machine path: no checkout (SCRIPT_DIR empty), so the helper is
-# downloaded. file:// stands in for raw.githubusercontent.com.
-#   $1 raw base URL; prints "<rc>|<ANSWERS_FILE set?>|<leftover temp files>|<output>"
-run_restore_download() {
-    mkdir -p "$WORK/dl-tmp"
+# An unreadable backup repo: the restore offer warns and carries on.
+#   prints "<rc>|<ANSWERS_FILE set?>|<output>"
+run_restore_unreachable() {
     (
         INTERACTIVE=1
         ANSWERS_FILE=""
-        SCRIPT_DIR=""
-        RAW_BASE="$1"
-        TMPDIR="$WORK/dl-tmp"
-        BACKUP_CONFIG="$RBACKUP/cfg/backup.yml"
-        BACKUP_REPO_DIR="$RBACKUP/clone-$RANDOM"
+        PULL_DIR="$REPO_ROOT"
+        printf -- '---\nrepo: "%s"\nmachine: "here"\n' "$WORK/no-such-repo.git" > "$WORK/broken-backup.yml"
+        BACKUP_CONFIG="$WORK/broken-backup.yml"
+        BACKUP_REPO_DIR="$WORK/broken-clone"
         MACHINE_FILE="$WORK/restored-$RANDOM.yml"
         offer_restore < "$WORK/pick-1" > "$WORK/dl-out" 2>&1; rc=$?
-        printf '%s|%s|%s|%s' "$rc" "${ANSWERS_FILE:+set}" \
-            "$(find "$WORK/dl-tmp" -type f | wc -l | tr -d ' ')" "$(<"$WORK/dl-out")"
+        printf '%s|%s|%s' "$rc" "${ANSWERS_FILE:+set}" "$(<"$WORK/dl-out")"
     )
 }
 
@@ -263,50 +305,17 @@ printf -- '---\nlayers: []\n' > "$WORK/already.yml"
 assert_eq "an already-declared machine is not offered a restore" "" \
     "$(run_restore "$WORK/pick-1" 1 "" "$WORK/already.yml")"
 
-# pick-1 is defined above the guards; `run_restore_download` reads it too.
-got="$(run_restore_download "file://$REPO_ROOT")"
-dl_rc="${got%%|*}"; got="${got#*|}"; dl_set="${got%%|*}"; got="${got#*|}"
-dl_tmp="${got%%|*}"; dl_out="${got#*|}"
-assert_eq "a downloaded helper restores and leaves no temp file behind" "0|set|0" "$dl_rc|$dl_set|$dl_tmp"
-got="$(run_restore_download "file://$WORK/no-such-raw-base")"
-dl_rc="${got%%|*}"; got="${got#*|}"; dl_set="${got%%|*}"; got="${got#*|}"
-dl_tmp="${got%%|*}"; dl_out="${got#*|}"
-assert_eq "an undownloadable helper warns and continues, never fails" "0||0|warned" \
-    "$dl_rc|$dl_set|$dl_tmp|$([[ "$dl_out" == *"Could not read the machine backup repo"* ]] && echo warned || echo "$dl_out")"
-
-# ─── Where bootstrap thinks it is running from ───────────────────────────────
-# Under `curl | bash` no directory may be trusted (architecture.md, "Bootstrap internals").
-assert_eq "a real checkout is trusted" "$REPO_ROOT" \
-    "$(resolve_script_dir "$REPO_ROOT/bootstrap.sh")"
-
-# The two invocations with no file behind them. Both must yield nothing, so
-# every consumer downloads what it needs instead of reading a stranger's copy.
-assert_eq "curl | bash trusts no directory" "" "$(resolve_script_dir "")"
-assert_eq "bash <(curl ...) trusts no directory" "" \
-    "$(resolve_script_dir "/dev/fd/63")"
-
-# The case that motivated it: a decoy $PWD carrying both marker files. Piping
-# from here must still refuse, because nothing was passed to verify.
-DECOY="$WORK/decoy"
-mkdir -p "$DECOY/scripts"
-touch "$DECOY/local.yml" "$DECOY/scripts/tenon-layers" "$DECOY/requirements.yml"
-assert_eq "a lookalike \$PWD is not adopted when piped" "" \
-    "$(cd "$DECOY" && resolve_script_dir "")"
-
-# A directory missing either marker is not a checkout, however suggestive.
-HALF="$WORK/half"
-mkdir -p "$HALF/scripts"
-touch "$HALF/scripts/tenon-layers"
-assert_eq "a directory without local.yml is not a checkout" "" \
-    "$(resolve_script_dir "$HALF/bootstrap.sh")"
+got="$(run_restore_unreachable)"
+dl_rc="${got%%|*}"; got="${got#*|}"; dl_set="${got%%|*}"; dl_out="${got#*|}"
+assert_eq "an unreadable backup repo warns and continues, never fails" "0||warned" \
+    "$dl_rc|$dl_set|$([[ "$dl_out" == *"Could not read the machine backup repo"* ]] && echo warned || echo "$dl_out")"
 
 # ─── Running a fork ──────────────────────────────────────────────────────────
-# BOOTSTRAP_OWNER must move the clone URL, the raw-download base and the branch
-# together; a half-applied override would clone one repo and fetch from another.
+# BOOTSTRAP_OWNER must move the clone URL and the branch together; a half-applied
+# override would clone one repo and fetch from another.
 echo "==> bootstrap owner override"
-fork="$(BOOTSTRAP_OWNER=acme BOOTSTRAP_BRANCH=v9 bash -c 'source "$1"; printf "%s|%s" "$REPO_URL" "$RAW_BASE"' _ "$REPO_ROOT/bootstrap.sh")"
-assert_eq "a fork owner and ref reach every URL" \
-    "git@github.com:acme/tenon.git|https://raw.githubusercontent.com/acme/tenon/v9" "$fork"
+fork="$(BOOTSTRAP_OWNER=acme BOOTSTRAP_BRANCH=v9 bash -c 'source "$1"; printf "%s|%s" "$REPO_URL" "$REPO_BRANCH"' _ "$REPO_ROOT/bootstrap.sh")"
+assert_eq "a fork owner and ref reach the clone URL and branch" "git@github.com:acme/tenon.git|v9" "$fork"
 # shellcheck disable=SC2016 # the single-quoted program is for the inner bash, which expands it
 dflt="$(env -u BOOTSTRAP_OWNER -u BOOTSTRAP_BRANCH bash -c 'source "$1"; printf "%s" "$REPO_URL"' _ "$REPO_ROOT/bootstrap.sh")"
 assert_eq "no override keeps the default owner" "git@github.com:mauro-lanza/tenon.git" "$dflt"
@@ -318,14 +327,19 @@ else
     fail "the repo URL is passed to the play" "extra_args lost tenon_repo_url"
 fi
 
-# No prompt or writer is left behind in bash: the questions, presets and the
-# machine.yml writer are the module's alone.
-for gone in manage_layers gather_answers gather_optional_tools choose_preset ask_select ask_text machine_write write_machine load_merged load_answers_file yaml_quote; do
+sha_out="$(BOOTSTRAP_BRANCH=0123456789abcdef0123456789abcdef01234567 TENON_BOOTSTRAP_LIB=1 bash -c 'source "$1"; main' _ "$REPO_ROOT/bootstrap.sh" 2>&1 </dev/null)"; sha_rc=$?
+assert_eq "a commit sha as BOOTSTRAP_BRANCH is refused with a clear error, before anything runs" "64|1" \
+    "$sha_rc|$([[ "$sha_out" == *"must be a branch or tag"* && "$sha_out" != *"Workstation Setup"* ]] && echo 1)"
+# No prompt, writer or download is left behind in bash: the questions, presets and
+# the machine.yml writer are the module's, and every engine file comes from the clone.
+for gone in manage_layers gather_answers gather_optional_tools choose_preset ask_select ask_text machine_write write_machine load_merged load_answers_file yaml_quote fetch_repo_file run_repo_script resolve_script_dir; do
     if grep -q "^${gone}()" "$REPO_ROOT/bootstrap.sh"; then
         fail "bootstrap.sh no longer defines ${gone}" "it is still defined"
     fi
 done
-pass "bootstrap.sh defines no prompt or writer function of the old phase 2"
+pass "bootstrap.sh defines no prompt, writer or download function"
+raw_other="$(grep -n 'raw\.githubusercontent' "$REPO_ROOT/bootstrap.sh" | grep -vc 'Homebrew/install')"
+assert_eq "the only raw.githubusercontent URL in bootstrap.sh is Homebrew's" "0" "$raw_other"
 
 # ── --events: one JSON object per line on stdout, human output on stderr ────
 echo "==> bootstrap --events"
@@ -371,7 +385,11 @@ events_body() {
     PATH="$EV:$TRUSTED"; EV_LOG="$WORK/ev.log"; export EV_LOG
     HOME="$WORK/evhome"; TMPDIR="$WORK/evtmp"; export HOME TMPDIR
     TENON_OS=Darwin; GH_TIMEOUT="${EV_GH_TIMEOUT:-900}"
+    # Every path under the scratch dir: nothing here may reach the real engine, runtime or lock.
+    PULL_DIR="$WORK/evpull"; STATE_DIR="$WORK/evstate"; LOCK_FILE="$STATE_DIR/run.lock"
+    RUNTIME_PY="$WORK/ev-runtime-absent"; LAYER_CACHE="$WORK/evlayers"
     uname() { if [[ "${1:-}" == -m ]]; then echo arm64; else command uname "$@"; fi; }
+    sync_engine() { :; }
     install_runtime() { [[ -z "${EV_FAIL_RUNTIME:-}" ]] || { error "$EV_FAIL_RUNTIME"; exit 1; }; }
     install_galaxy_collections() { [[ -z "${EV_STALE:-}" ]] || error "stale warning"; }
     offer_restore() { :; }; choose_layers() { :; }; clone_layers() { :; }
@@ -409,11 +427,11 @@ else:
     print(" ".join(tokens), end="")
 PY
 }
-steps="sudo clt homebrew prereqs runtime collections"
+steps="sudo clt homebrew prereqs"
 expected=""
 for s in $steps; do expected="$expected $s/start $s/ok"; done
 expected="${expected# } github/start needs-user/gh-device-code/463F-8C99/https://github.com/login/device github/ok"
-for s in layers clone cli setup apply; do expected="$expected $s/start $s/ok"; done
+for s in engine runtime collections layers clone cli setup apply; do expected="$expected $s/start $s/ok"; done
 events_run --events --answers "$WORK/answers.yml"
 assert_eq "--events: every stdout line is JSON with schema 1, steps in order, the real gh 2.106 device code parsed, then done" "0|$expected done" "$ev_rc|$(ev_read summary)"
 assert_eq "  human output went to stderr, not stdout" "1" "$([[ "$(<"$WORK/ev.err")" == *"Workstation Setup"* ]] && echo 1)"
@@ -488,6 +506,178 @@ assert_eq "  the clt step emits skip only when the tools are missing" "1" \
     "$(printf '#!/bin/bash\nexit 1\n' > "$EV/xcode-select"; events_run --events --answers "$WORK/answers.yml"; [[ "$(ev_read summary)" == *"sudo/ok clt/skip homebrew/start"* ]] && echo 1)"
 printf '#!/bin/bash\nexit 0\n' > "$EV/xcode-select"
 
+# ── The engine from one SSH clone, against a fork, with raw.githubusercontent unreachable ──
+echo "==> bootstrap engine clone and run lock"
+FX="$WORK/fx"; mkdir -p "$FX/bin" "$FX/seed"
+FXCORE="$(yq -r '.ansible_core' "$REPO_ROOT/runtime.yml")"
+git init -q -b main "$FX/seed"
+mkdir -p "$FX/seed/scripts"
+cp "$REPO_ROOT/runtime.yml" "$REPO_ROOT/requirements.yml" "$REPO_ROOT/local.yml" "$FX/seed/"
+cp "$REPO_ROOT/scripts/tenon_machine.py" "$REPO_ROOT/scripts/tenon-layers" "$REPO_ROOT/scripts/tenon-machine" "$FX/seed/scripts/"
+fx_commit() { git -C "$FX/seed" add -A; git -C "$FX/seed" -c user.email=t@t -c user.name=t commit -qm "$1"; git -C "$FX/seed" push -q "$FX/fork.git" HEAD:main; }
+git init -q -b main --bare "$FX/fork.git"
+fx_commit one
+git -C "$FX/seed" tag v1; git -C "$FX/seed" push -q "$FX/fork.git" v1
+git init -q -b main "$FX/layer-seed"
+printf 'name: lay\nschema_version: 2\n' > "$FX/layer-seed/layer.yml"
+git -C "$FX/layer-seed" add -A; git -C "$FX/layer-seed" -c user.email=t@t -c user.name=t commit -qm layer
+git clone -q --bare "$FX/layer-seed" "$FX/layer.git"
+# Stubs for everything that would touch the network, the system or the real machine.
+# shellcheck disable=SC2016 # the stubs expand their own variables when they run
+{
+printf '#!/bin/bash\necho "curl $*" >> "$FX_LOG.curl"\nexit 22\n' > "$FX/bin/curl"
+printf '#!/bin/bash\necho "brew $*" >> "$FX_LOG"\n' > "$FX/bin/brew"
+printf '#!/bin/bash\nexit 0\n' > "$FX/bin/gh"
+printf '#!/bin/bash\nexit 0\n' > "$FX/bin/xcode-select"
+cat > "$FX/bin/uv" <<STUB
+#!/bin/bash
+echo "uv \$* engine=\$([[ -f "\$HOME/.ansible/pull/tenon/runtime.yml" ]] && echo yes || echo no)" >> "\$FX_LOG"
+if [[ "\$1 \$2" == "tool install" ]]; then
+    mkdir -p "\$UV_TOOL_BIN_DIR" "\$UV_TOOL_DIR/ansible-core/bin"
+    printf '#!/bin/bash\nexec "%s" "\$@"\n' "$TENON_PY" > "\$UV_TOOL_DIR/ansible-core/bin/python"
+    printf '#!/bin/bash\necho "ansible [core $FXCORE]"\n' > "\$UV_TOOL_BIN_DIR/ansible"
+    printf '#!/bin/bash\necho "ansible-pull \$*" >> "%s"\n' "\$FX_LOG" > "\$UV_TOOL_BIN_DIR/ansible-pull"
+    printf '#!/bin/bash\necho "ansible-galaxy \$*" >> "%s"\n' "\$FX_LOG" > "\$UV_TOOL_BIN_DIR/ansible-galaxy"
+    chmod +x "\$UV_TOOL_DIR/ansible-core/bin/python" "\$UV_TOOL_BIN_DIR"/*
+fi
+STUB
+}
+chmod +x "$FX"/bin/*
+# One bootstrap run in a scratch HOME (bootstrap computes every path from it): the fork is
+# git@github.com:acme/tenon.git, redirected to the local bare repo; any proxied request dies.
+# Env: FX_HOME, FX_BRANCH. Sets fx_rc; stdout -> fx.out, stderr -> fx.err.
+fx_run() {
+    mkdir -p "$FX_HOME/.local/bin" "$FX_HOME/.config/tenon"
+    # shellcheck disable=SC2016
+    [[ -x "$FX_HOME/.local/bin/tenon" ]] || printf '#!/bin/bash\necho "tenon $*" >> "$FX_LOG"\n' > "$FX_HOME/.local/bin/tenon"
+    chmod +x "$FX_HOME/.local/bin/tenon"
+    [[ -f "$FX_HOME/.config/tenon/machine.yml" ]] || printf -- '---\nlayers:\n  - name: "lay"\n    repo: "%s"\n    priority: 10\n' "$FX/layer.git" > "$FX_HOME/.config/tenon/machine.yml"
+    fx_rc=0
+    env HOME="$FX_HOME" PATH="$FX/bin:$PATH" FX_LOG="$FX_HOME/fx.log" HTTPS_PROXY=http://127.0.0.1:9 HTTP_PROXY=http://127.0.0.1:9 \
+        GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="url.$FX/fork.git.insteadOf" GIT_CONFIG_VALUE_0="git@github.com:acme/tenon.git" \
+        BOOTSTRAP_OWNER=acme BOOTSTRAP_BRANCH="${FX_BRANCH:-main}" TENON_BOOTSTRAP_LIB=1 \
+        bash -c 'source "$1"; shift; TENON_OS=Darwin; HOMEBREW_PREFIX="$HOME/brew"
+                 uname() { if [[ "${1:-}" == -m ]]; then echo arm64; else command uname "$@"; fi; }
+                 main "$@"' _ "$REPO_ROOT/bootstrap.sh" "$@" >"$WORK/fx.out" 2>"$WORK/fx.err" </dev/null || fx_rc=$?
+}
+fx_head() { git -C "$1/.ansible/pull/tenon" rev-parse HEAD; }
+fx_branch() { git -C "$1/.ansible/pull/tenon" symbolic-ref -q --short HEAD || echo detached; }
+
+FX_HOME="$FX/home1"; FX_LOG="$FX_HOME/fx.log"
+fx_run --answers "$WORK/answers.yml"
+assert_eq "a fresh bootstrap against a fork reaches the end with raw.githubusercontent unreachable" "0|$(git -C "$FX/fork.git" rev-parse main)" \
+    "$fx_rc|$(fx_head "$FX_HOME")"
+assert_eq "  nothing was downloaded: no curl call at all (Homebrew is present)" "none" "$([[ -s "$FX_HOME/fx.log.curl" ]] && cat "$FX_HOME/fx.log.curl" || echo none)"
+assert_eq "  the runtime and collections came from the clone: it existed when uv ran" "1|1" \
+    "$(grep -c 'uv tool install .* engine=yes' "$FX_HOME/fx.log" | tr -d ' ')|$(grep -c "ansible-galaxy collection install -r $FX_HOME/.ansible/pull/tenon/requirements.yml" "$FX_HOME/fx.log" | tr -d ' ')"
+assert_eq "  a first install skips the lock at the engine step and says why" "1" \
+    "$([[ "$(<"$WORK/fx.out")" == *"First install: no runtime and no scheduled runs yet"* ]] && echo 1)"
+assert_eq "  the command is rendered from the clone, then setup and apply run through it" "1|1|1" \
+    "$(grep -c 'ansible-pull -U git@github.com:acme/tenon.git -C main -d '"$FX_HOME"'/.ansible/pull/tenon ' "$FX_HOME/fx.log" | tr -d ' ')|$(grep -c "^tenon setup --answers $WORK/answers.yml\$" "$FX_HOME/fx.log" | tr -d ' ')|$(grep -c '^tenon apply$' "$FX_HOME/fx.log" | tr -d ' ')"
+
+# Re-run: idempotent, moves to the new commit, repairs a modified tree, takes the lock, reinstalls nothing.
+echo "# local edit" >> "$FX_HOME/.ansible/pull/tenon/local.yml"
+printf 'three\n' > "$FX/seed/f"; fx_commit two
+installs_before="$(grep -c 'uv tool install' "$FX_HOME/fx.log")"
+fx_run --answers "$WORK/answers.yml"
+assert_eq "a re-run moves the clone to the fork's new commit and discards a local edit" "0|$(git -C "$FX/fork.git" rev-parse main)|" \
+    "$fx_rc|$(fx_head "$FX_HOME")|$(git -C "$FX_HOME/.ansible/pull/tenon" status --porcelain)"
+assert_eq "  the runtime is not reinstalled, and no lock-skip line (the lock is taken)" "$installs_before|0" \
+    "$(grep -c 'uv tool install' "$FX_HOME/fx.log")|$(grep -c 'First install' "$WORK/fx.out")"
+fx_run --answers "$WORK/answers.yml"
+assert_eq "  an immediate second re-run changes nothing" "0|$(git -C "$FX/fork.git" rev-parse main)" "$fx_rc|$(fx_head "$FX_HOME")"
+assert_eq "  the lock was taken, and is free again afterwards (setup and apply take it themselves)" "1|free" \
+    "$([[ -f "$FX_HOME/.local/state/tenon/run.lock" ]] && echo 1)|$("$TENON_PY" -c 'import fcntl, sys
+f = open(sys.argv[1], "a")
+try:
+    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    print("free")
+except BlockingIOError:
+    print("held")' "$FX_HOME/.local/state/tenon/run.lock")"
+
+# Re-bootstrap while a run holds the lock: 75, and the engine checkout is not touched.
+printf 'four\n' > "$FX/seed/f"; fx_commit three
+before="$(fx_head "$FX_HOME")"
+"$TENON_PY" -c 'import fcntl, sys, time
+f = open(sys.argv[1], "a")
+fcntl.flock(f, fcntl.LOCK_EX)
+print("held", flush=True)
+time.sleep(60)' "$FX_HOME/.local/state/tenon/run.lock" > "$WORK/holder.out" &
+holder=$!
+for _ in $(seq 1 50); do [[ -s "$WORK/holder.out" ]] && break; sleep 0.1; done
+fx_run --events --answers "$WORK/answers.yml"
+cp "$WORK/fx.out" "$WORK/ev.out"
+kill "$holder" 2>/dev/null; wait "$holder" 2>/dev/null
+assert_eq "a re-bootstrap while the lock is held exits 75 with an error event, before touching the checkout" "75|engine/fail error/75|$before" \
+    "$fx_rc|$(ev_read summary | sed 's/.*\(engine\/fail error\/75\)$/\1/')|$(fx_head "$FX_HOME")"
+
+# A tag pin stays pinned: the clone is detached at the tag, a re-run keeps it there while
+# the fork moves on, and the tag reaches the command's own pull and the play.
+FX_HOME="$FX/home2"; FX_LOG="$FX_HOME/fx.log"; FX_BRANCH=v1
+fx_run --answers "$WORK/answers.yml"
+fx_run --answers "$WORK/answers.yml"
+assert_eq "a tag-pinned bootstrap stays on the tag across a re-run" "0|$(git -C "$FX/fork.git" rev-parse 'v1^{commit}')|detached" \
+    "$fx_rc|$(fx_head "$FX_HOME")|$(fx_branch "$FX_HOME")"
+assert_eq "  and renders the command pinned to it" "2" \
+    "$(grep -c -- '-C v1 -d .* -e tenon_repo_branch=v1 ' "$FX_HOME/fx.log" | tr -d ' ')"
+FX_BRANCH=main
+
+# A runtime that exists but is broken must not stop bootstrap from repairing it: the lock is skipped with a warning.
+FX_HOME="$FX/home1"; FX_LOG="$FX_HOME/fx.log"
+rt="$FX_HOME/.local/share/tenon/runtime"
+printf '#!/bin/bash\nexit 3\n' > "$rt/tools/ansible-core/bin/python"; rm -f "$rt/bin/ansible"
+installs_before="$(grep -c 'uv tool install' "$FX_HOME/fx.log")"
+fx_run --answers "$WORK/answers.yml"
+assert_eq "a broken runtime is reinstalled, with a warning and no lock, not a hard stop" "0|$((installs_before + 1))|1" \
+    "$fx_rc|$(grep -c 'uv tool install' "$FX_HOME/fx.log")|$([[ "$(<"$WORK/fx.out")" == *"is not usable"* ]] && echo 1)"
+fx_run --answers "$WORK/answers.yml"
+assert_eq "  and the next run is back to normal (lock taken, nothing reinstalled)" "0|$((installs_before + 1))|0" \
+    "$fx_rc|$(grep -c 'uv tool install' "$FX_HOME/fx.log")|$(grep -c 'is not usable' "$WORK/fx.out")"
+
+# An interrupted clone leaves a directory without .git: it is replaced, not mistaken for an access problem.
+FX_HOME="$FX/home3"; FX_LOG="$FX_HOME/fx.log"
+mkdir -p "$FX_HOME/.ansible/pull/tenon"; printf 'junk' > "$FX_HOME/.ansible/pull/tenon/partial"
+fx_run --answers "$WORK/answers.yml"
+assert_eq "a pull directory without .git is removed and cloned afresh" "0|$(git -C "$FX/fork.git" rev-parse main)|1" \
+    "$fx_rc|$(fx_head "$FX_HOME")|$([[ "$(<"$WORK/fx.out")" == *"Removing the incomplete engine checkout"* ]] && echo 1)"
+
+# A ref that is no branch or tag keeps git's own reason, and says a sha is not supported.
+FX_HOME="$FX/home4"; FX_LOG="$FX_HOME/fx.log"; FX_BRANCH=nosuch
+fx_run --answers "$WORK/answers.yml"
+assert_eq "a clone of an unknown ref fails with git's reason and the branch-or-tag hint" "1|1|1" \
+    "$fx_rc|$([[ "$(<"$WORK/fx.out")$(<"$WORK/fx.err")" == *"git said:"*"nosuch"* ]] && echo 1)|$([[ "$(<"$WORK/fx.out")$(<"$WORK/fx.err")" == *"a sha is not supported"* ]] && echo 1)"
+FX_BRANCH=main
+
+# A fetch that fails is an error with git's reason, and an error event in events mode; a deleted remote branch is pruned.
+FX_HOME="$FX/home1"; FX_LOG="$FX_HOME/fx.log"
+git -C "$FX/seed" push -q "$FX/fork.git" HEAD:refs/heads/side
+fx_run --answers "$WORK/answers.yml"
+had="$(git -C "$FX_HOME/.ansible/pull/tenon" branch -r | grep -c 'origin/side')"
+git -C "$FX/seed" push -q "$FX/fork.git" --delete side
+fx_run --answers "$WORK/answers.yml"
+assert_eq "a re-run prunes remote branches the fork deleted" "1|0" \
+    "$had|$(git -C "$FX_HOME/.ansible/pull/tenon" branch -r | grep -c 'origin/side')"
+printf 'five\n' > "$FX/seed/f"; fx_commit four
+touch "$FX_HOME/.ansible/pull/tenon/.git/refs/remotes/origin/main.lock"
+fx_run --events --answers "$WORK/answers.yml"
+cp "$WORK/fx.out" "$WORK/ev.out"
+rm -f "$FX_HOME/.ansible/pull/tenon/.git/refs/remotes/origin/main.lock"
+assert_eq "a failing fetch exits 1 with an engine/fail and an error event naming the fetch" "1|1|1" \
+    "$fx_rc|$([[ "$(ev_read summary)" == *"engine/fail error/1" ]] && echo 1)|$([[ "$(ev_read error)" == *"Cannot fetch"* ]] && echo 1)"
+
+# Linux: login and clones need ssh, so the prerequisites install openssh when it is missing (install-only, no -Sy).
+LX="$WORK/lx-bin"; mkdir -p "$LX"
+# shellcheck disable=SC2016
+{
+printf '#!/bin/bash\necho "pacman $*" >> "$LX_LOG"\n' > "$LX/pacman"
+printf '#!/bin/bash\nexec "$@"\n' > "$LX/sudo"
+printf '#!/bin/bash\necho "yq (https://github.com/mikefarah/yq/) version v4"\n' > "$LX/yq"
+for tool in git gh uv; do printf '#!/bin/bash\nexit 0\n' > "$LX/$tool"; done
+}
+chmod +x "$LX"/*
+( PATH="$LX"; export LX_LOG="$WORK/lx.log"; TENON_OS=Linux; SUDO=(sudo); ensure_prereqs_pacman ) >"$WORK/lx.out" 2>&1
+[[ -f "$WORK/lx.log" ]] || cat "$WORK/lx.out" >&2
+assert_eq "Linux prerequisites install openssh when ssh is missing, with --needed and never -Sy" "pacman -S --needed openssh" "$(<"$WORK/lx.log")"
 echo
 if [[ "$FAILURES" -gt 0 ]]; then
     echo "bootstrap tests: ${FAILURES} failure(s)" >&2

@@ -5,14 +5,17 @@ set -euo pipefail
 # tenon bootstrap (orchestrator)
 #
 # Run on a fresh Mac (Apple Silicon) or an Arch-based Linux machine to install
-# prerequisites, define/clone content layers, and kick off the Ansible playbook.
+# prerequisites, check out the engine, define/clone content layers, and kick off
+# the Ansible playbook. Every engine file comes from one SSH clone of the engine
+# repo (`sync_engine`); the only download is Homebrew's installer.
 #
-#   Phase 0  Prerequisites + GitHub auth (no repo access required)
+#   Phase 0  Prerequisites (Homebrew, yq, git, gh, uv), GitHub login + SSH key, then the engine clone;
+#            the pinned runtime and collections are installed from it
 #   Phase 1  Layer selection & fetch (`tenon_machine.py setup --stage layers`, then clone to the layer cache)
 #   Phase 2  Render the tenon command, then `tenon setup` asks the questions and writes ~/.config/tenon/machine.yml
 #   Phase 3  `tenon apply`
 #
-# Usage: curl -fsSL <raw-url>/bootstrap.sh | bash
+# Usage: bash <(curl -fsSL <url of this file>)
 #    or: ./bootstrap.sh
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -32,8 +35,10 @@ PULL_DIR="$HOME/.ansible/pull/tenon"
 RUNTIME_DIR="$HOME/.local/share/tenon/runtime"
 RUNTIME_BIN="$RUNTIME_DIR/bin"
 RUNTIME_PY="$RUNTIME_DIR/tools/ansible-core/bin/python"
-# Must match `tenon_bin_dir` in local.yml.
+# Must match `tenon_bin_dir` and `tenon_state_dir` in local.yml; `run.lock` is the lock tenon.j2 takes.
 TENON_BIN_DIR="$HOME/.local/bin"
+STATE_DIR="$HOME/.local/state/tenon"
+LOCK_FILE="$STATE_DIR/run.lock"
 
 # Darwin or Linux; Phase 0 is the only part that differs.
 TENON_OS="$(uname -s)"
@@ -48,24 +53,23 @@ else
     HOMEBREW_PREFIX="/home/linuxbrew/.linuxbrew"
 fi
 
-# Orchestrator repo. Bootstrap authenticates GitHub before cloning layers or
-# running ansible-pull, so GitHub repos are accessed over SSH consistently.
-# Overridable so a team can run its own fork: BOOTSTRAP_OWNER=acme bash bootstrap.sh
+# Engine repo, over SSH like every layer: a private fork works once GitHub login
+# has put a key on the account. A fork keeps the repo name `tenon` and is selected
+# with BOOTSTRAP_OWNER=acme BOOTSTRAP_BRANCH=<branch or tag> bash bootstrap.sh
 ORCH_OWNER="${BOOTSTRAP_OWNER:-mauro-lanza}"
 ORCH_NAME="tenon"
 REPO_URL="git@github.com:${ORCH_OWNER}/${ORCH_NAME}.git"
 REPO_BRANCH="${BOOTSTRAP_BRANCH:-main}"
-# Raw file base, for the two things fetched before any checkout exists
-# (requirements.yml, the layer sync helper) and for the re-run hint in
-# require_tty. One definition so the hint can never name a URL that 404s.
-RAW_BASE="https://raw.githubusercontent.com/${ORCH_OWNER}/${ORCH_NAME}/${REPO_BRANCH}"
 
 # Highest layer schema_version understood. Duplicates local.yml and
-# scripts/tenon-layers (no checkout exists under `curl | bash`);
+# scripts/tenon-layers, which cannot import from each other;
 # check.sh asserts all three agree.
 SCHEMA_VERSION_MAX=2
 
 export HOMEBREW_NO_ANALYTICS=1
+# One ssh for every git call. ControlPath=none: a ControlPersist master would inherit
+# the run lock (fd 9) and outlive bootstrap (docs/architecture.md, "Run lock").
+export GIT_SSH_COMMAND="ssh -o BatchMode=yes -o ConnectTimeout=5 -o ControlPath=none -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o StrictHostKeyChecking=accept-new"
 
 # Mutable run state, declared once so every function can rely on it being set.
 INTERACTIVE=1
@@ -75,10 +79,9 @@ EVENTS=0
 STEP_ID=""
 STEP_MSG=""
 ERR_MSG=""
-RM_MODULE=""
-RM_LAYERS=""
 GH_PID=""
 GH_LOG=""
+SETUP_PLAN=""
 # Seconds to wait for the GitHub device code to be entered; the code expires after 15 minutes.
 GH_TIMEOUT="${TENON_GH_TIMEOUT:-900}"
 # Prefix for the one sudo call bootstrap makes itself: `-A` when the UI supplied an askpass helper, `-n` in events mode without one.
@@ -105,28 +108,11 @@ reattach_stdin() {
 require_tty() {
     if [[ "$INTERACTIVE" -eq 0 ]]; then
         error "No terminal available for prompts."
-        error "Re-run attached to a TTY, e.g.:"
-        error "    bash <(curl -fsSL ${RAW_BASE}/bootstrap.sh)"
-        error "or clone the repo and run ./bootstrap.sh"
+        error "Re-run attached to a terminal: run ./bootstrap.sh, or save the script and run it"
+        error "(bash <(curl ...) and --events/--answers are the other ways in)."
         exit 1
     fi
 }
-
-# Where this script runs from, only when verifiably this repo: empty under
-# `curl | bash` or `bash <(curl ...)`, so consumers download instead of trusting
-# $PWD (architecture.md, "Bootstrap internals"). Takes the path so tests can cover each case.
-resolve_script_dir() {
-    local src="${1:-}" candidate=""
-    if [[ -n "$src" ]]; then
-        candidate="$(cd "$(dirname "$src")" 2>/dev/null && pwd)"
-    fi
-    # Two markers, both of which a lookalike directory would have to fake.
-    if [[ -n "$candidate" && -f "$candidate/local.yml" \
-          && -f "$candidate/scripts/tenon-layers" ]]; then
-        printf '%s\n' "$candidate"
-    fi
-}
-SCRIPT_DIR="$(resolve_script_dir "${BASH_SOURCE[0]:-}")"
 
 # ─── Colors ───────────────────────────────────────────────────────────────────
 RED='\033[0;31m'
@@ -208,14 +194,13 @@ close_fd3_for_children() {
     done
 }
 
-# Every exit path: stop a background gh login, remove downloads, and in events mode
-# report the failing step, the error and the exit code, or `done`.
+# Every exit path: stop a background gh login and, in events mode, report the
+# failing step, the error and the exit code, or `done`.
 on_exit() {
     local rc=$?
     [[ -z "$GH_PID" ]] || kill "$GH_PID" 2>/dev/null || true
     [[ -z "$GH_LOG" ]] || rm -f "$GH_LOG"
-    [[ -n "$SCRIPT_DIR" && "$RM_MODULE" == "$SCRIPT_DIR/"* ]] || rm -f "$RM_MODULE"
-    [[ -n "$SCRIPT_DIR" && "$RM_LAYERS" == "$SCRIPT_DIR/"* ]] || rm -f "$RM_LAYERS"
+    [[ -z "$SETUP_PLAN" ]] || rm -f "$SETUP_PLAN"
     [[ "$EVENTS" -eq 1 ]] || return 0
     if [[ "$rc" -eq 0 ]]; then
         step_close
@@ -286,25 +271,25 @@ install_homebrew() {
     ok "Homebrew installed"
 }
 
-# yq/git/gh are needed before we can read capabilities or clone layers.
+# yq/git/gh/uv are needed before the engine can be cloned and its runtime installed.
 ensure_prereqs() {
     if [[ "$TENON_OS" == Linux ]]; then
         ensure_prereqs_pacman
         return
     fi
     local pkg
-    for pkg in yq git gh; do
+    for pkg in yq git gh uv; do
         if ! command -v "$pkg" &>/dev/null; then
             info "Installing ${pkg}..."
             brew install "$pkg"
         fi
     done
-    ok "Core prerequisites present (yq, git, gh)"
+    ok "Core prerequisites present (yq, git, gh, uv)"
 }
 
 # Arch's `yq` package is a different tool (a jq wrapper); `go-yq` is mikefarah's,
-# which everything here is written against. uv is installed here too: there is
-# no brew to fall back to in install_runtime.
+# which everything here is written against. uv is installed with the rest: there is
+# no brew to fall back to for the runtime.
 ensure_prereqs_pacman() {
     if ! command -v pacman &>/dev/null; then
         error "No pacman found. On Linux, only Arch-based distributions are supported."
@@ -312,6 +297,7 @@ ensure_prereqs_pacman() {
     fi
     local -a missing=()
     command -v git &>/dev/null || missing+=(git)
+    command -v ssh &>/dev/null || missing+=(openssh)
     command -v gh &>/dev/null || missing+=(github-cli)
     command -v uv &>/dev/null || missing+=(uv)
     if [[ "$(yq --version 2>/dev/null || true)" != *mikefarah* ]]; then
@@ -329,43 +315,12 @@ ensure_prereqs_pacman() {
     ok "Core prerequisites present (yq, git, gh, uv)"
 }
 
-# Fetch a file from the repo: the local checkout when there is a verified one,
-# otherwise the raw URL. Prints the path; returns 1 when the download fails.
-fetch_repo_file() {
-    local name="$1" local_copy="${SCRIPT_DIR:+$SCRIPT_DIR/$1}"
-    if [[ -n "$local_copy" && -f "$local_copy" ]]; then
-        printf '%s\n' "$local_copy"
-        return 0
-    fi
-    local tmp
-    tmp="$(mktemp)"
-    if ! curl -fsSL "$RAW_BASE/$name" -o "$tmp"; then
-        rm -f "$tmp"
-        error "Failed to download $name from $RAW_BASE"
-        return 1
-    fi
-    printf '%s\n' "$tmp"
-}
-
-# Run a repo script (both are self-contained bash) from the checkout or a
-# download, removing the download afterwards. Returns the script's status.
-run_repo_script() {
-    local name="$1" file rc=0
-    shift
-    file="$(fetch_repo_file "$name")" || return 1
-    ext /bin/bash "$file" "$@" || rc=$?
-    [[ -n "$SCRIPT_DIR" && "$file" == "$SCRIPT_DIR/"* ]] || rm -f "$file"
-    return "$rc"
-}
-
 # The engine's own runtime, pinned by runtime.yml, not the `ansible` formula
 # (architecture.md, "The engine's own runtime"). Not on PATH.
 install_runtime() {
-    local pins python_version core_version ansible_version
-    pins="$(fetch_repo_file runtime.yml)" || exit 1
-    python_version="$(yq -r '.python' "$pins")"
-    core_version="$(yq -r '.ansible_core' "$pins")"
-    [[ -n "$SCRIPT_DIR" && "$pins" == "$SCRIPT_DIR/"* ]] || rm -f "$pins"
+    local python_version core_version ansible_version
+    python_version="$(yq -r '.python' "$PULL_DIR/runtime.yml")"
+    core_version="$(yq -r '.ansible_core' "$PULL_DIR/runtime.yml")"
     if [[ -z "$python_version" || "$python_version" == "null" \
        || -z "$core_version" || "$core_version" == "null" ]]; then
         error "runtime.yml did not yield a python and ansible_core version"
@@ -378,8 +333,6 @@ install_runtime() {
         return
     fi
 
-    command -v uv &>/dev/null || { info "Installing uv..."; brew install uv; refresh_shadows; }
-
     info "Installing Python ${python_version} (uv-managed, independent of Homebrew)..."
     uv python install "$python_version"
 
@@ -391,19 +344,15 @@ install_runtime() {
 
 install_galaxy_collections() {
     info "Installing Ansible Galaxy collections..."
-    local reqs
-    reqs="$(fetch_repo_file requirements.yml)" || exit 1
-    ext "$RUNTIME_BIN/ansible-galaxy" collection install -r "$reqs" --upgrade
-    [[ -n "$SCRIPT_DIR" && "$reqs" == "$SCRIPT_DIR/"* ]] || rm -f "$reqs"
+    ext "$RUNTIME_BIN/ansible-galaxy" collection install -r "$PULL_DIR/requirements.yml" --upgrade
     ok "Collections installed"
 }
 
-# GitHub auth must complete before layers are cloned (gh device flow, uploads an
+# GitHub auth must complete before anything is cloned (gh device flow, uploads an
 # SSH key). The probe is an SSH operation, not `gh auth status`
 # (architecture.md, "Bootstrap internals").
 github_ssh_ready() {
-    GIT_SSH_COMMAND="ssh -o BatchMode=yes -o ConnectTimeout=5 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o StrictHostKeyChecking=accept-new" \
-        git ls-remote "$REPO_URL" HEAD &>/dev/null
+    git ls-remote "$REPO_URL" HEAD &>/dev/null
 }
 
 gh_login() {
@@ -510,37 +459,116 @@ ensure_gh_auth() {
     ok "GitHub authenticated and SSH access confirmed"
 }
 
+# A re-bootstrap changes what scheduled runs read (the engine checkout, runtime,
+# layer cache, rendered command), so it takes run.lock first, with the protocol of
+# tenon.j2 (check.sh asserts the snippet and the path agree). A first install has no
+# runtime and no agents, so there is nothing to lock out.
+LOCK_TAKE='import fcntl, os, sys, time
+deadline = time.monotonic() + 1
+while True:
+    try:
+        fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        break
+    except BlockingIOError:
+        if time.monotonic() >= deadline:
+            sys.exit(75)
+        time.sleep(0.02)
+os.ftruncate(9, 0)
+os.write(9, (sys.argv[1] + "\n").encode())'
+
+take_run_lock() {
+    if [[ ! -x "$RUNTIME_PY" ]]; then
+        info "First install: no runtime and no scheduled runs yet, so no run lock (docs/architecture.md, \"Run lock\")."
+        return 0
+    fi
+    local holder rc=0
+    mkdir -p "$STATE_DIR"
+    # A directory is the pre-flock lock: busy while its holder lives, otherwise removed.
+    if [[ -d "$LOCK_FILE" ]]; then
+        holder="$(cat "$LOCK_FILE/pid" 2>/dev/null || true)"
+        if [[ -n "$holder" ]] && kill -0 "$holder" 2>/dev/null; then refuse_if_busy 75; fi
+        rm -f -- "$LOCK_FILE/pid"
+        rmdir -- "$LOCK_FILE" || { error "Cannot remove the old run lock directory ${LOCK_FILE}."; exit 1; }
+    fi
+    exec 9>>"$LOCK_FILE" || { error "Cannot open the run lock ${LOCK_FILE}."; exit 1; }
+    "$RUNTIME_PY" -c "$LOCK_TAKE" "$$" || rc=$?
+    if [[ "$rc" -eq 75 ]]; then
+        exec 9>&-
+        refuse_if_busy 75
+    fi
+    if [[ "$rc" -ne 0 ]]; then
+        # A broken runtime is what install_runtime repairs; it must not stop that.
+        exec 9>&-
+        warn "The runtime (${RUNTIME_PY}) is not usable (exit ${rc}): continuing without the run lock; it is taken again once the runtime is installed."
+    fi
+}
+
+# `tenon setup` and `tenon apply` take the lock themselves.
+release_run_lock() { exec 9>&-; }
+
+# The engine at REPO_BRANCH (a branch or tag) in PULL_DIR: the one checkout every
+# engine file comes from, which ansible-pull then keeps current. A re-run moves it
+# the way ansible-pull's git module does (new origin, fetch, checkout; verified on a
+# branch, a detached tag and a changed origin), and resets a modified tree, which
+# that module would refuse to update.
+sync_engine() {
+    local err
+    if [[ -d "$PULL_DIR/.git" ]]; then
+        err="$(git -C "$PULL_DIR" remote set-url origin "$REPO_URL" 2>&1)" \
+            || { error "Cannot point ${PULL_DIR} at ${REPO_URL}: ${err}"; exit 1; }
+        err="$(git -C "$PULL_DIR" fetch -q --prune --tags --force origin 2>&1)" \
+            || { error "Cannot fetch ${REPO_URL}: ${err}"; exit 1; }
+        if git -C "$PULL_DIR" rev-parse -q --verify "refs/remotes/origin/${REPO_BRANCH}" >/dev/null; then
+            err="$(git -C "$PULL_DIR" checkout -q -f -B "$REPO_BRANCH" "origin/${REPO_BRANCH}" 2>&1)" \
+                || { error "Cannot check out ${REPO_BRANCH}: ${err}"; exit 1; }
+        else
+            git -C "$PULL_DIR" checkout -q -f --detach "$REPO_BRANCH" 2>/dev/null \
+                || { error "${REPO_BRANCH} is neither a branch nor a tag of ${REPO_URL}."; exit 1; }
+        fi
+    else
+        # A directory without .git is what an interrupted clone leaves behind.
+        if [[ -e "$PULL_DIR" ]]; then
+            warn "Removing the incomplete engine checkout ${PULL_DIR}."
+            rm -rf -- "${PULL_DIR:?}"
+        fi
+        mkdir -p "$(dirname "$PULL_DIR")"
+        info "Cloning ${REPO_URL} (${REPO_BRANCH})..."
+        err="$(git clone -q --branch "$REPO_BRANCH" "$REPO_URL" "$PULL_DIR" 2>&1)" \
+            || { error "Cannot clone ${REPO_URL} at ${REPO_BRANCH}: it must be a branch or tag (a sha is not supported) and readable with your SSH key. git said: ${err}"; exit 1; }
+    fi
+    ok "Engine ${REPO_BRANCH} at $(git -C "$PULL_DIR" rev-parse --short HEAD)"
+}
+
 # ═════════════════════════════════════════════════════════════════════════════
 # PHASE 1 — Layer selection & fetch
 # ═════════════════════════════════════════════════════════════════════════════
 
 # Run scripts/tenon_machine.py (the one reader and writer of machine.yml, and the
-# setup prompts) with the pinned runtime: from the checkout or a download. $1 is
-# the subcommand, the rest its arguments. Returns the module's status.
+# setup prompts) from the engine checkout with the pinned runtime. $1 is the
+# subcommand, the rest its arguments. Returns the module's status.
 run_module() {
     [[ -x "$RUNTIME_PY" ]] || { error "The engine runtime is missing ($RUNTIME_PY); it is installed in Phase 0, re-run bootstrap."; return 1; }
-    local rc=0
-    RM_MODULE="$(fetch_repo_file scripts/tenon_machine.py)" || return 1
-    RM_LAYERS="$(fetch_repo_file scripts/tenon-layers)" || {
-        [[ -n "$SCRIPT_DIR" && "$RM_MODULE" == "$SCRIPT_DIR/"* ]] || rm -f "$RM_MODULE"
-        return 1
-    }
-    # Bootstrap's own EXIT trap (main sets it) removes these on Ctrl-C too.
-    # Globals, because a trap may fire after the function's locals are gone.
-    ext "$RUNTIME_PY" "$RM_MODULE" "$1" \
-        --manifest "$MACHINE_FILE" --cache "$LAYER_CACHE" --layers-script "$RM_LAYERS" \
+    ext "$RUNTIME_PY" "$PULL_DIR/scripts/tenon_machine.py" "$1" \
+        --manifest "$MACHINE_FILE" --cache "$LAYER_CACHE" --layers-script "$PULL_DIR/scripts/tenon-layers" \
         --schema-version "$SCHEMA_VERSION_MAX" --platform "$TENON_OS" --homebrew-prefix "$HOMEBREW_PREFIX" \
-        "${@:2}" || rc=$?
-    [[ -n "$SCRIPT_DIR" && "$RM_MODULE" == "$SCRIPT_DIR/"* ]] || rm -f "$RM_MODULE"
-    [[ -n "$SCRIPT_DIR" && "$RM_LAYERS" == "$SCRIPT_DIR/"* ]] || rm -f "$RM_LAYERS"
-    return "$rc"
+        "${@:2}"
 }
 
 # The layer prompts. The CLI does not exist yet, so they run through the module.
+# The module prompts without the lock and writes a plan; the write takes the lock and
+# is refused if machine.yml changed meanwhile (the same guard as `tenon setup`).
 choose_layers() {
     local -a args=(setup --stage layers)
     [[ -z "$ANSWERS_FILE" ]] || args+=(--answers "$ANSWERS_FILE")
-    run_module "${args[@]}"
+    SETUP_PLAN="$(mktemp)"
+    run_module "${args[@]}" --plan-out "$SETUP_PLAN"
+    if [[ -s "$SETUP_PLAN" ]]; then
+        take_run_lock
+        run_module setup-commit --plan "$SETUP_PLAN"
+        release_run_lock
+    fi
+    rm -f "$SETUP_PLAN"
+    SETUP_PLAN=""
 }
 
 # ── Machine backup / restore ─────────────────────────────────────────────────
@@ -549,11 +577,10 @@ choose_layers() {
 BACKUP_CONFIG="$CONFIG_DIR/backup.yml"
 BACKUP_REPO_DIR="$HOME/.local/share/tenon/backups"
 
-# Fails when the helper cannot be obtained, and every caller treats that as
-# "skip", never as "fail": a backup repo being unreachable must not stop a
-# machine being set up.
+# Every caller treats a failure as "skip", never as "fail": a backup repo being
+# unreachable must not stop a machine being set up.
 machine_helper() {
-    run_repo_script scripts/tenon-machine "$@" \
+    ext /bin/bash "$PULL_DIR/scripts/tenon-machine" "$@" \
         --config "$BACKUP_CONFIG" \
         --repo-dir "$BACKUP_REPO_DIR" \
         --machine-file "$MACHINE_FILE"
@@ -623,15 +650,11 @@ offer_backup() {
 
 # Clone/update each layer into the stable layer cache.
 clone_layers() {
-    [[ ! -f "$MACHINE_FILE" ]] && return
-    local module rc=0
-    module="$(fetch_repo_file scripts/tenon_machine.py)" || return 1
-    TENON_RUNTIME_PY="$RUNTIME_PY" TENON_MACHINE_MODULE="$module" run_repo_script scripts/tenon-layers sync \
+    [[ -f "$MACHINE_FILE" ]] || return 0
+    TENON_RUNTIME_PY="$RUNTIME_PY" ext /bin/bash "$PULL_DIR/scripts/tenon-layers" sync \
         --manifest "$MACHINE_FILE" \
         --cache "$LAYER_CACHE" \
-        --schema-version "$SCHEMA_VERSION_MAX" || rc=$?
-    [[ -n "$SCRIPT_DIR" && "$module" == "$SCRIPT_DIR/"* ]] || rm -f "$module"
-    [[ "$rc" -eq 0 ]] || return "$rc"
+        --schema-version "$SCHEMA_VERSION_MAX"
     ok "All layers fetched to ${LAYER_CACHE}"
 }
 
@@ -715,6 +738,11 @@ parse_args() {
     if [[ -n "$ANSWERS_FILE" && ! -f "$ANSWERS_FILE" ]]; then
         error "No such answers file: $ANSWERS_FILE"
         exit 1
+    fi
+    # `git clone --branch` takes a branch or tag only.
+    if [[ "$REPO_BRANCH" =~ ^[0-9a-f]{40}$ ]]; then
+        error "BOOTSTRAP_BRANCH must be a branch or tag; a commit sha is not supported."
+        exit 64
     fi
 }
 
@@ -847,12 +875,18 @@ main() {
     # ── Phase 0 ──────────────────────────────────────────────────────────────
     step prereqs "Core prerequisites"
     ensure_prereqs
+    step github "GitHub authentication"
+    ensure_gh_auth
+    # From here every engine file comes from the clone. A re-bootstrap holds run.lock
+    # while it changes the engine, runtime and layer cache, never while a person is prompted.
+    step engine "Engine checkout"
+    take_run_lock
+    sync_engine
     step runtime "Engine runtime"
     install_runtime
     step collections "Ansible collections"
     install_galaxy_collections
-    step github "GitHub authentication"
-    ensure_gh_auth
+    release_run_lock
 
     # ── Phase 1 ──────────────────────────────────────────────────────────────
     # Before the layer prompts: a restored declaration brings its own layers.
@@ -860,11 +894,13 @@ main() {
     step layers "Layers"
     choose_layers
     step clone "Cloning layers"
+    take_run_lock
     clone_layers
 
     # ── Phase 2 ──────────────────────────────────────────────────────────────
     step cli "Installing the tenon command"
     render_cli
+    release_run_lock
     step setup "Recording answers and capabilities"
     run_setup
     offer_backup

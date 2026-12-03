@@ -11,8 +11,7 @@
   hosts: localhost
   connection: local
   gather_facts: false
-  vars:
-    trunc_dir: /tmp/cs-truncation-contract
+  vars: {}
   tasks:
     - name: Create the scratch directory
       ansible.builtin.file:

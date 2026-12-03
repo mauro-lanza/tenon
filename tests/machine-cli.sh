@@ -386,8 +386,8 @@ snapshot
 expect_rc 75 tn setup --answers "$T/answers.yml" < /dev/null
 [[ "$out" == *"pid $holder"* ]] || fail "setup under a live lock: $out"
 unchanged "a busy setup"
-expect_rc 75 tn setup --stage layers --answers "$T/answers.yml" < /dev/null
-unchanged "a busy layers stage"
+expect_rc 0 tn setup --stage layers --answers "$T/answers.yml" < /dev/null
+unchanged "a layers stage with nothing to write (no lock needed)"
 kill "$holder"
 wait "$holder" 2>/dev/null || true
 holder=""

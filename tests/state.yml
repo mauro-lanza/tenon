@@ -13,8 +13,7 @@
   hosts: localhost
   connection: local
   gather_facts: false
-  vars:
-    state_scratch: /tmp/cs-state-contract
+  vars: {}
   tasks:
     - name: Ensure a stale destination exists
       ansible.builtin.copy:

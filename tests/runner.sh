@@ -16,6 +16,12 @@ RT_PY="$(head -1 "$(command -v ansible)" | sed 's/^#!//')"
 # Rendered for THIS host's platform: the stubs below run its real commands.
 "$RT_PY" tests/render-runner.py "$(uname -s)" "$T" "$T/bin/tenon"
 "$RT_PY" tests/render-runner.py "$(uname -s)" "$T" "$T/bin/tenon-cached" "$T/cache"
+# A tag-pinned bootstrap passes `-e tenon_repo_branch=<tag>`; the command bakes it in and pulls with it.
+RENDER_BRANCH=v1.2.3 "$RT_PY" tests/render-runner.py "$(uname -s)" "$T" "$T/tenon-pinned"
+# shellcheck disable=SC2016  # $REPO_BRANCH is matched literally in the rendered file
+[[ "$(grep -c '^REPO_BRANCH="v1.2.3"$' "$T/tenon-pinned")" == 1 && "$(grep -c -- '-C "\$REPO_BRANCH"' "$T/tenon-pinned")" == 1 ]] \
+    || { echo "ERROR: the rendered command does not pull the pinned tag" >&2; exit 1; }
+echo "  ok  a tag pin reaches the rendered command and its ansible-pull"
 
 # Stubs. The git stub counts calls and fails while $GIT_FAIL is set.
 cat > "$T/bin/git" <<STUB

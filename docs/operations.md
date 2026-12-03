@@ -672,6 +672,11 @@ Then edit `~/.config/tenon/machine.yml`: rename each layer `computer-setup-layer
 ## Running your own fork
 
 `BOOTSTRAP_OWNER=<github-user-or-org> bash bootstrap.sh` clones the engine from
-`<owner>/tenon` instead, and the choice is passed to the play so the
-scheduled agents follow the same repo. `BOOTSTRAP_BRANCH=<branch|tag|sha>` pins
-the engine to a ref the same way.
+`git@github.com:<owner>/tenon.git` instead (a fork keeps the repo name `tenon`; it
+may be private, since the clone happens after the GitHub login), and the choice is
+passed to the play so the scheduled agents follow the same repo.
+`BOOTSTRAP_BRANCH=<branch|tag>` pins the engine to a ref the same way: bootstrap
+clones that ref, renders the command with it, and a re-bootstrap resets the clone
+to it. Bootstrap downloads nothing but Homebrew's installer, so a network that
+blocks `raw.githubusercontent.com` is fine. A re-bootstrap on a machine that is
+already set up refuses (exit 75) while another tenon run holds `run.lock`.

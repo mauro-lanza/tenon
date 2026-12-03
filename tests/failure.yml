@@ -10,8 +10,7 @@
   hosts: localhost
   connection: local
   gather_facts: false
-  vars:
-    f: /tmp/cs-failure-contract
+  vars: {}
   tasks:
     - name: A directory that succeeds
       ansible.builtin.file:
