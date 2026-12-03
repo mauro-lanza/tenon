@@ -1,0 +1,25 @@
+{
+  "current_run": {
+    "indeterminate": true,
+    "log": null,
+    "mode": null,
+    "n": 0,
+    "phase": "launching",
+    "pid": 0,
+    "run_id": null,
+    "started": null,
+    "task": null,
+    "total": null
+  },
+  "head": {
+    "event": "start",
+    "mode": "check",
+    "run_id": "1"
+  },
+  "last": {
+    "event": "task",
+    "n": 4,
+    "task": "No estimate"
+  },
+  "schema": 1
+}

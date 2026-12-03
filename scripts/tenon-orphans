@@ -20,7 +20,7 @@ import sys
 import tempfile
 import time
 
-SCHEMA_VERSION = 1
+SCHEMA = 1
 EXIT_FAILED = 1
 EXIT_USAGE = 64
 PACKAGE_REASON = "may have been installed before tenon"
@@ -182,7 +182,7 @@ def drop(manifest, ids):
 
 def emit_results(results, as_json):
     if as_json:
-        print(json.dumps({"results": results}))
+        print(json.dumps({"schema": SCHEMA, "results": results}))
     else:
         for r in results:
             print(("ok     " if r["ok"] else "FAILED ") + r["id"] + "  " + r["message"])
@@ -192,7 +192,7 @@ def cmd_list(args):
     found = collect(load_manifest(args.manifest), args.brew_prefix, registry_of(args))
     rows = [{"id": i, **o} for i, o in sorted_orphans(found)]
     if args.json:
-        print(json.dumps({"schema_version": SCHEMA_VERSION, "orphans": rows}))
+        print(json.dumps({"schema": SCHEMA, "orphans": rows}))
         return 0
     if not rows:
         print("No orphans.")

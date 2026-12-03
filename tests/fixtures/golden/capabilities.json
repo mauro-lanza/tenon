@@ -1,0 +1,43 @@
+{
+  "capabilities": [
+    {
+      "active": false,
+      "desc": "flag only",
+      "id": "flag",
+      "layer": "a",
+      "offerable": true,
+      "platforms": [
+        "Darwin",
+        "Linux"
+      ],
+      "selected": false
+    },
+    {
+      "active": true,
+      "desc": "override x",
+      "id": "x",
+      "layer": "b",
+      "offerable": false,
+      "packages": {
+        "pacman": "x"
+      },
+      "platforms": [
+        "Linux"
+      ],
+      "selected": true
+    },
+    {
+      "active": true,
+      "desc": "y",
+      "id": "y",
+      "layer": "a",
+      "offerable": false,
+      "platforms": [
+        "Linux"
+      ],
+      "requires": "x",
+      "selected": false
+    }
+  ],
+  "schema": 1
+}

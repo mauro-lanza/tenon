@@ -1,0 +1,48 @@
+{
+  "questions": [
+    {
+      "answer": null,
+      "default": "x",
+      "desc": "Beta",
+      "id": "beta-q",
+      "layer": "beta",
+      "options": [],
+      "type": "text",
+      "validate": ""
+    },
+    {
+      "answer": null,
+      "default": "vim",
+      "desc": "Editor",
+      "id": "editor",
+      "layer": "alpha",
+      "options": [
+        "vim",
+        "zed"
+      ],
+      "type": "select",
+      "validate": ""
+    },
+    {
+      "answer": null,
+      "default": "a@b.c",
+      "desc": "Email",
+      "id": "email",
+      "layer": "alpha",
+      "options": [],
+      "type": "text",
+      "validate": "^[^ @]+@[^ @]+$"
+    },
+    {
+      "answer": null,
+      "default": "false",
+      "desc": "Flag",
+      "id": "flag",
+      "layer": "alpha",
+      "options": [],
+      "type": "bool",
+      "validate": ""
+    }
+  ],
+  "schema": 1
+}

@@ -1,0 +1,13 @@
+{
+  "cache_deleted": true,
+  "pruned": {
+    "answers": [
+      "beta-q"
+    ],
+    "capabilities": [
+      "cap-b"
+    ]
+  },
+  "removed": "beta",
+  "schema": 1
+}

@@ -1,0 +1,12 @@
+{
+  "answers": {
+    "editor": "zed",
+    "email": "set@x.org"
+  },
+  "dropped": [],
+  "schema": 1,
+  "selected_capabilities": [
+    "cap-a"
+  ],
+  "written": true
+}

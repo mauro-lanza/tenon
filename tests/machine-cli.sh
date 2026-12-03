@@ -14,6 +14,14 @@ export PYTHONDONTWRITEBYTECODE=1
 T="$(mktemp -d)"
 trap 'rm -rf -- "$T"; [[ -z "${holder:-}" ]] || kill "$holder" 2>/dev/null || true' EXIT
 fail() { echo "ERROR: $*" >&2; exit 1; }
+# `golden NAME` compares the --json output in $out with tests/fixtures/golden/NAME.json
+# (scratch paths normalised); GOLDEN_UPDATE=1 rewrites the fixture.
+golden() {
+    local file="$ROOT/tests/fixtures/golden/$1.json" got
+    got="$(printf '%s' "$out" | yq -p json -o json -P 'sort_keys(..)' | sed -e "s|$T|<T>|g")"
+    if [[ -n "${GOLDEN_UPDATE:-}" ]]; then mkdir -p "${file%/*}"; printf '%s\n' "$got" > "$file"; return 0; fi
+    [[ "$got" == "$(cat "$file")" ]] || fail "golden $1 differs: $got"
+}
 
 # Octal permission bits; BSD and GNU stat spell it differently.
 file_mode() {
@@ -194,11 +202,13 @@ git_commit "$T/src/alpha" three
 
 # Read-only commands on a machine with no declaration.
 expect_rc 0 tn layers list --json
+golden layers-list-empty
 [[ "$(field '.schema')|$(field '.layers | length')" == "1|0" ]] || fail "empty layers list: $out"
 [[ ! -e "$MACHINE" ]] || fail "a read-only command created machine.yml"
 
 # add: default priority is highest + 10; the layer is synced before it is recorded.
 expect_rc 0 tn layers add alpha "$T/src/alpha" --json
+golden layers-add
 [[ "$(field '.schema')|$(field '.layer.name')|$(field '.layer.priority')|$(field '.layer.ref')|$(field '.layer.synced')" == "1|alpha|10|null|true" ]] \
     || fail "layers add JSON: $out"
 [[ -f "$T/cache/alpha/layer.yml" && "$(file_mode "$MACHINE")" == 600 ]] || fail "add did not sync the layer or write 0600"
@@ -207,6 +217,7 @@ expect_rc 0 tn layers add beta "$T/src/beta" --json
 expect_rc 0 tn layers add gamma "$T/src/gamma" --priority 5 --ref main --json
 [[ "$(field '.layer.priority')|$(field '.layer.ref')" == "5|main" ]] || fail "add --priority/--ref: $out"
 expect_rc 0 tn layers list --json
+golden layers-list
 [[ "$(field '[.layers[].name] | join(",")')|$(field '[.layers[].synced] | join(",")')" == "gamma,alpha,beta|true,true,true" ]] \
     || fail "layers list order or shape: $out"
 [[ "$(file_mode "$MACHINE")" == 600 && -z "$(find "$T" -maxdepth 1 -name '.none.yml.*')" ]] || fail "writer left a temp file or a loose mode"
@@ -240,6 +251,7 @@ echo "  ok  failed or refused add/pin: exit code, reason, entry not recorded, ca
 
 # pin and unpin move the checkout.
 expect_rc 0 tn layers pin alpha v1 --json
+golden layers-pin
 [[ "$(field '.layer.ref')|$(field '.layer.synced')" == "v1|true" && "$(cat "$T/cache/alpha/marker")" == one ]] || fail "pin v1: $out"
 expect_rc 0 tn layers pin alpha --unpin --json
 [[ "$(field '.layer.ref')" == null && "$(cat "$T/cache/alpha/marker")" == two ]] || fail "unpin: $out"
@@ -247,10 +259,12 @@ echo "  ok  pin holds the tag, unpin follows the branch"
 
 # questions, presets and answer.
 expect_rc 0 tn questions --json
+golden questions
 [[ "$(field '.schema')|$(field '[.questions[].id] | sort | join(",")')" == "1|beta-q,editor,email,flag" ]] || fail "questions JSON: $out"
 [[ "$(field '.questions[] | select(.id == "editor") | .answer')|$(field '.questions[] | select(.id == "editor") | .options | join(",")')" == "null|vim,zed" ]] \
     || fail "questions fields: $out"
 expect_rc 0 tn presets --json
+golden presets
 [[ "$(field '.schema')|$(field '.presets[0].id')|$(field '.presets[0].answers.editor')|$(field '.dropped | length')" == "1|starter|zed|0" ]] || fail "presets JSON: $out"
 snapshot
 expect_rc 64 tn answer nope x
@@ -265,6 +279,7 @@ expect_rc 64 tn answer email $'me@x.org\t'
 [[ "$out" == *"control character"* ]] || fail "control character: $out"
 unchanged "a refused answer"
 expect_rc 0 tn answer email '{{ home_dir }}/x' --json
+golden answer
 [[ "$(field '.schema')|$(field '.id')|$(field '.value')" == "1|email|{{ home_dir }}/x" ]] || fail "templated answer skips validate: $out"
 expect_rc 0 tn answer email me@x.org
 expect_rc 0 tn answer editor zed --json
@@ -277,7 +292,8 @@ echo "  ok  questions/presets JSON, answer accepted and refused (64) per type, t
 
 # capabilities select/deselect go through the module writer; the registry JSON gains schema.
 expect_rc 0 tn capabilities --json
-[[ "$(field '.schema')|$(field '.schema_version')" == "1|1" ]] || fail "capabilities --json lacks schema: $out"
+golden capabilities-machine
+[[ "$(field '.schema')|$(field '.schema_version')" == "1|null" ]] || fail "capabilities --json schema keys: $out"
 expect_rc 0 tn capabilities select cap-a cap-b cap-shared
 expect_rc 0 tn capabilities select cap-a
 expect_rc 64 tn capabilities select no-such-capability
@@ -319,6 +335,7 @@ machine = m.load_machine(path)
 m.write_machine(path, dataclasses.replace(machine, answers={**machine.answers, "ghost": "kept"}))
 PY
 expect_rc 0 tn layers remove beta --json
+golden layers-remove
 [[ "$(field '.schema')|$(field '.removed')|$(field '.cache_deleted')|$(field '.pruned.answers | join(",")')|$(field '.pruned.capabilities | join(",")')" == "1|beta|true|beta-q|cap-b" ]] \
     || fail "layers remove JSON: $out"
 [[ ! -e "$T/cache/beta" && -d "$T/cache/alpha" ]] || fail "remove did not delete exactly the layer's cache"
@@ -353,6 +370,7 @@ printf 'answers:\n  editor: zed\n  email: set@x.org\nselected_capabilities: [cap
 expect_rc 64 tn setup < /dev/null
 [[ "$out" == *"needs a terminal"* ]] || fail "setup without a terminal or --answers: $out"
 expect_rc 0 tn setup --answers "$T/answers.yml" --json < /dev/null
+golden setup
 [[ "$(field '.schema')|$(field '.written')|$(field '.answers.editor')|$(field '.selected_capabilities | join(",")')" == "1|true|zed|cap-a" ]] || fail "setup --answers --json: $out"
 [[ "$(yq -r '.answers.email' "$MACHINE")" == "set@x.org" && "$(file_mode "$MACHINE")" == 600 && -z "$(find "$T" -maxdepth 1 -name '.none.yml.*')" ]] \
     || fail "setup did not record the answers cleanly: $(cat "$MACHINE")"

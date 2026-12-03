@@ -1,0 +1,31 @@
+{
+  "backups": [
+    {
+      "path": "/h/.zshrc.bak"
+    }
+  ],
+  "directories": [
+    {
+      "path": "/h/bin"
+    }
+  ],
+  "files": [
+    {
+      "path": "/h/.zshrc",
+      "role": "shell"
+    },
+    {
+      "path": "/h/.gitconfig",
+      "role": "git"
+    }
+  ],
+  "generated": "2026-01-05T00:00:00+0000",
+  "orphans": [
+    {
+      "path": "/h/.old",
+      "role": "tmux",
+      "since": "2026-01-01"
+    }
+  ],
+  "schema": 1
+}

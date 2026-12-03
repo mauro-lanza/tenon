@@ -1,0 +1,5 @@
+{
+  "id": "email",
+  "schema": 1,
+  "value": "{{ home_dir }}/x"
+}

@@ -1,0 +1,13 @@
+{
+  "logs": [
+    {
+      "mode": "apply",
+      "path": "<T>/logs/20260102-000000-apply.log"
+    },
+    {
+      "mode": "check",
+      "path": "<T>/logs/20260101-000000-check.log"
+    }
+  ],
+  "schema": 1
+}

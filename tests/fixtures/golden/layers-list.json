@@ -1,0 +1,26 @@
+{
+  "layers": [
+    {
+      "name": "gamma",
+      "priority": 5,
+      "ref": "main",
+      "repo": "<T>/src/gamma",
+      "synced": true
+    },
+    {
+      "name": "alpha",
+      "priority": 10,
+      "ref": null,
+      "repo": "<T>/src/alpha",
+      "synced": true
+    },
+    {
+      "name": "beta",
+      "priority": 20,
+      "ref": null,
+      "repo": "<T>/src/beta",
+      "synced": true
+    }
+  ],
+  "schema": 1
+}

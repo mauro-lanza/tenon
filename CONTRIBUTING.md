@@ -56,7 +56,7 @@ Extend the tests when you touch what they cover:
   the capability list were both reading stdin. Only driving the prompts with
   scripted answers can see that class of bug.
 - **`tests/bootstrap-prompts.sh`** — what bootstrap still owns: the hand-offs (layers stage, `tenon setup` with `--answers` forwarded, then the first apply through the rendered `tenon` command: busy 75, failed apply, failed check), the restore offer, checkout detection and the fork override.
-- **`tests/runner.sh`** — the rendered runner with `git`/`ansible-pull`/`brew` stubbed: connectivity retry, run lock, success stamps, `status`, `history`/`log`/`progress`/`version` and their `--json` shapes, `layers new`, `layers lint` through the real module, `orphans`.
+- **`tests/runner.sh`** — the rendered runner with `git`/`ansible-pull`/`brew` stubbed: connectivity retry, run lock, success stamps, `status`, `history`/`log`/`progress`/`version` and their `--json` shapes (compared with the golden outputs in `tests/fixtures/golden/`; `GOLDEN_UPDATE=1` rewrites them, review the diff), `layers new`, `layers lint` through the real module, `orphans`.
 - **`tests/{robustness,repositories,logins,upgrade}.yml`** — roles against scratch HOME/repos and a stub `brew`.
 - **`tests/{state,manifest,orphans,truncation,failure,scheduled-agents}.yml`** and `tests/packages-record.yml` —
   the run-state callback and the scheduled-agent lifecycle: what a run records,
@@ -102,11 +102,9 @@ orchestrator's supported maximum in `local.yml`, `bootstrap.sh` and
 `scripts/tenon-layers` — `check.sh` asserts all three agree.
 
 The **run-state file** (`~/.local/state/tenon/last-run.json`) carries
-its own `schema_version`, and it is **not a contract yet**. `tenon
-status` ships in this repo and changes in the same commit, so it is currently
-the only consumer — reshape it freely. It becomes a contract the moment
-something outside this repo reads it: a UI, an MDM extension attribute, a
-teammate's script.
+its own `schema_version`, and it **is a contract**, as are the other state files
+and the `--json` outputs: tenon-ui reads them. Bump the version on a breaking
+change; see "The state-file schemas" in [docs/architecture.md](docs/architecture.md).
 
 ## Gotchas that bite engine code
 

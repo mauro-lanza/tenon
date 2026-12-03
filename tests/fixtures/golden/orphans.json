@@ -1,0 +1,101 @@
+{
+  "orphans": [
+    {
+      "capability": null,
+      "id": "<id>",
+      "kind": "file",
+      "layer": "base",
+      "manager": null,
+      "name": null,
+      "path": "<T>/home/orph/clean",
+      "reason": "unchanged since tenon wrote it",
+      "safe": true,
+      "since": "2026-01-01"
+    },
+    {
+      "capability": null,
+      "id": "<id>",
+      "kind": "file",
+      "layer": null,
+      "manager": null,
+      "name": null,
+      "path": "<T>/home/orph/dir",
+      "reason": "not a regular file",
+      "safe": false,
+      "since": "2026-01-04"
+    },
+    {
+      "capability": null,
+      "id": "<id>",
+      "kind": "file",
+      "layer": null,
+      "manager": null,
+      "name": null,
+      "path": "<T>/home/orph/edited",
+      "reason": "modified since tenon wrote it",
+      "safe": false,
+      "since": "2026-01-02"
+    },
+    {
+      "capability": null,
+      "id": "<id>",
+      "kind": "file",
+      "layer": null,
+      "manager": null,
+      "name": null,
+      "path": "<T>/home/orph/forced",
+      "reason": "modified since tenon wrote it",
+      "safe": false,
+      "since": "2026-01-07"
+    },
+    {
+      "capability": null,
+      "id": "<id>",
+      "kind": "file",
+      "layer": null,
+      "manager": null,
+      "name": null,
+      "path": "<T>/home/orph/forgotten",
+      "reason": "unchanged since tenon wrote it",
+      "safe": true,
+      "since": "2026-01-06"
+    },
+    {
+      "capability": null,
+      "id": "<id>",
+      "kind": "file",
+      "layer": null,
+      "manager": null,
+      "name": null,
+      "path": "<T>/home/orph/nosha",
+      "reason": "no checksum was recorded when tenon last wrote it",
+      "safe": false,
+      "since": "2026-01-03"
+    },
+    {
+      "capability": null,
+      "id": "<id>",
+      "kind": "package",
+      "layer": null,
+      "manager": "brew",
+      "name": "wget",
+      "path": null,
+      "reason": "may have been installed before tenon",
+      "safe": false,
+      "since": "2026-02-01"
+    },
+    {
+      "capability": null,
+      "id": "<id>",
+      "kind": "package",
+      "layer": null,
+      "manager": "cask",
+      "name": "appa",
+      "path": null,
+      "reason": "may have been installed before tenon",
+      "safe": false,
+      "since": "2026-02-02"
+    }
+  ],
+  "schema": 1
+}

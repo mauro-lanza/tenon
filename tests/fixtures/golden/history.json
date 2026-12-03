@@ -1,0 +1,35 @@
+{
+  "entries": [
+    {
+      "changed": 0,
+      "duration_seconds": 5,
+      "failed": 0,
+      "finished": "2026-01-01T01:00:00+0000",
+      "log": "a",
+      "mode": "check",
+      "partial": false,
+      "result": "ok"
+    },
+    {
+      "changed": 3,
+      "duration_seconds": 7,
+      "failed": 1,
+      "finished": "2026-01-02T01:00:00+0000",
+      "log": "b",
+      "mode": "apply",
+      "partial": true,
+      "result": "failed"
+    },
+    {
+      "changed": 2,
+      "duration_seconds": 9,
+      "failed": 0,
+      "finished": "2026-01-03T01:00:00+0000",
+      "log": "c",
+      "mode": "upgrade",
+      "partial": false,
+      "result": "ok"
+    }
+  ],
+  "schema": 1
+}

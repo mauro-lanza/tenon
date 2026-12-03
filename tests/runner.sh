@@ -36,6 +36,14 @@ chmod +x "$T/bin/git" "$T/bin/ansible-pull"
 run() { HOME="$T/home" PROBE_RETRY_DELAY=0 PATH="$T/bin:$PATH" "$T/bin/tenon" "$@"; }
 runc() { HOME="$T/home" PATH="$T/bin:$PATH" "$T/bin/tenon-cached" "$@"; }
 fail() { echo "ERROR: $*" >&2; exit 1; }
+# `golden NAME` reads a --json output on stdin and compares it with tests/fixtures/golden/NAME.json
+# (scratch paths, pids and orphan ids normalised); GOLDEN_UPDATE=1 rewrites the fixture.
+golden() {
+    local file="$ROOT/tests/fixtures/golden/$1.json" got
+    got="$(yq -p json -o json -P 'sort_keys(..)' | sed -e "s|$T|<T>|g" -e 's|"pid": [0-9]*|"pid": 0|' -e 's|"id": "[0-9a-f]\{12\}"|"id": "<id>"|' -e 's|trash/[0-9-]*<T>|trash/<time><T>|' -e 's|"last_success": "[^"]*"|"last_success": "<stamp>"|')"
+    if [[ -n "${GOLDEN_UPDATE:-}" ]]; then mkdir -p "${file%/*}"; printf '%s\n' "$got" > "$file"; return 0; fi
+    [[ "$got" == "$(cat "$file")" ]] || fail "golden $1 differs: $got"
+}
 # `ago N d|M FORMAT`: N days or minutes ago; BSD and GNU date spell it differently.
 ago() {
     if [[ "$(uname -s)" == Darwin ]]; then
@@ -245,6 +253,7 @@ echo "  ok  status: changed/failed/partial/truncated, drift, sync, empty"
 rm -f "$T/state/last-success" "$T/state/last-success-upgrade"
 echo '{"mode":"check","result":"ok","finished":"x"}' > "$T/state/last-run.json"
 js="$(run status --json)"
+golden status <<<"$js"
 [[ "$(yq -p json -r '.last_success' <<<"$js")" == null ]] || fail "last_success not null without a stamp: $js"
 [[ "$(yq -p json -r '.days_since_success' <<<"$js")" == null ]] || fail "days_since_success not null without a stamp"
 [[ "$(yq -p json -r '.stale' <<<"$js")" == false ]] || fail "stale without a stamp"
@@ -277,6 +286,7 @@ err="$(run history abc 2>&1)" && fail "history abc accepted"
 [[ "$err" == *"history: expected a number, got 'abc'"* ]] || fail "bad history n not explained: $err"
 run history -1 >/dev/null 2>&1 && fail "history -1 accepted"
 js="$(run history --json)"
+golden history <<<"$js"
 [[ "$(yq -p json -r '.schema' <<<"$js")" == 1 && "$(yq -p json -r '.entries | length' <<<"$js")" == 3 ]] || fail "history --json shape: $js"
 [[ "$(run history 1 --json | yq -p json -r '.entries | length')" == 1 ]] || fail "history 1 --json is not one entry"
 [[ "$(run history --json 2 | yq -p json -r '.entries[0].mode')" == apply ]] || fail "history --json n is not the tail"
@@ -306,6 +316,7 @@ err="$(run log abc 2>&1)" && fail "log abc accepted"
 rc=0; err="$(run log -1 2>&1)" || rc=$?
 [[ "$rc" == 64 ]] || fail "log -1 exit $rc, want 64"
 [[ "$err" == *"log: expected a number, got '-1'"* ]] || fail "log -1 not rejected: $err"
+run log --list --json | golden log-list
 [[ "$(run log --list --json | yq -p json -o json -I0)" == '{"schema":1,"logs":[{"path":"'"$T"'/logs/20260102-000000-apply.log","mode":"apply"},{"path":"'"$T"'/logs/20260101-000000-check.log","mode":"check"}]}' ]] || fail "log --list --json shape: $(run log --list --json)"
 rm -f "$T"/logs/*.log
 [[ "$(run log --list --json | yq -p json -o json -I0)" == '{"schema":1,"logs":[]}' ]] || fail "empty log --list --json shape changed"
@@ -341,7 +352,7 @@ echo "  ok  headless apply: non-interactive, partial only for user args"
 # 14. manifest: counts and sections from a fixture; missing file is a message.
 [[ "$(run manifest)" == "No manifest yet. Run \`tenon check\` to populate it." ]] || fail "missing manifest message changed"
 cat > "$T/state/managed-paths.json" <<'JSON'
-{"generated":"2026-01-05T00:00:00+0000",
+{"schema_version":1,"generated":"2026-01-05T00:00:00+0000",
  "files":[{"path":"/h/.zshrc","role":"shell"},{"path":"/h/.gitconfig","role":"git"}],
  "directories":[{"path":"/h/bin"}],
  "backups":[{"path":"/h/.zshrc.bak"}],
@@ -354,6 +365,7 @@ for want in "Recorded:  2026-01-05T00:00:00+0000" "Files (2):" "/h/.zshrc" "shel
     "Nothing is deleted automatically."; do
     [[ "$out" == *"$want"* ]] || fail "manifest lacks '$want': $out"
 done
+run manifest --json | golden manifest
 [[ "$(run manifest --json | yq -p json -r '.files | length')" == 2 ]] || fail "manifest --json not the file"
 yq -i -o=json 'del(.backups[]) | del(.orphans[])' "$T/state/managed-paths.json"
 out="$(run manifest)"
@@ -366,6 +378,7 @@ echo "  ok  manifest: counts, sections, --json, empty sections hidden"
 progress_file() { printf '%s\n' "$@" > "$T/state/progress.jsonl"; }
 rm -f "$T/state/progress.jsonl"
 [[ "$(run progress)" == "No run has recorded progress yet." ]] || fail "no-progress message changed"
+run progress --json | golden progress-empty
 [[ "$(run progress --json | yq -p json -o json -I0)" == '{"schema":1,"current_run":null,"head":null,"last":null}' ]] || fail "empty progress --json shape changed"
 
 HEAD='{"event":"start","mode":"apply","run_id":"1","total_estimate":40}'
@@ -386,6 +399,7 @@ progress_file "$HEAD" '{"event":"task","n":50,"task":"Past the estimate"}'
 progress_file '{"event":"start","mode":"check","run_id":"1"}' '{"event":"task","n":4,"task":"No estimate"}'
 [[ "$(run progress)" == "check  task 4 (no estimate yet — needs one completed run of this mode)"$'\n'"  now: No estimate" ]] || fail "no-estimate line changed"
 js="$(run progress --json)"
+golden progress-running <<<"$js"
 [[ "$(yq -p json -r '.head.event + " " + .last.event + " " + (.current_run.pid | tostring)' <<<"$js")" == "start task $holder" ]] || fail "progress --json shape: $js"
 
 progress_file "$HEAD" '{"event":"task","n":10,"task":"Install foo"}'
@@ -420,7 +434,8 @@ echo "  ok  progress: absent, no lock, launching, running, clamp, no estimate, s
 #      shape. Same live lock (pid $holder).
 cr() { run status --json | yq -p json -o json -I0 ".current_run${1:-}"; }
 progress_file '{"event":"start","mode":"check","run_id":"1-1"}'
-[[ "$(run status --json | yq -p json -r '.schema_version')" == 1 ]] || fail "status --json lacks schema_version"
+run status --json | golden status-running
+[[ "$(run status --json | yq -p json -r '.schema_version')" == null ]] || fail "status --json still carries schema_version"
 [[ "$(run status --json | yq -p json -r '.schema')" == 1 ]] || fail "status --json lacks schema"
 LOG="$T/logs/x.log"
 progress_file "{\"schema_version\":1,\"event\":\"launching\",\"mode\":\"apply\",\"run_id\":\"$holder-9\",\"started\":\"2026-01-01T00:00:00+0000\",\"log\":\"$LOG\"}"
@@ -453,6 +468,7 @@ mkdir -p "$T/pull/callback_plugins" "$T/tools/ansible-core/bin"
 cp "$ROOT/callback_plugins/tenon_state.py" "$T/pull/callback_plugins/"
 printf 'python: "3.14"\nansible_core: "2.21.5"\nmitogen: "0.3.54"\n' > "$T/pull/runtime.yml"
 js="$(run version --json)"
+golden version <<<"$js"
 [[ "$(yq -p json -r '.schema' <<<"$js")" == 1 ]] || fail "version --json lacks schema: $js"
 [[ "$(yq -p json -r '.runtime.python.pinned + " " + .runtime.ansible_core.pinned + " " + .runtime.mitogen.pinned' <<<"$js")" == "3.14 2.21.5 0.3.54" ]] || fail "version pins wrong: $js"
 [[ "$(yq -p json -r '.runtime.behind' <<<"$js")" == true && "$(yq -p json -r '.runtime.python.installed' <<<"$js")" == null ]] || fail "missing runtime not behind: $js"
@@ -600,8 +616,9 @@ field() { run orphans --json | yq -p json -r '.orphans[] | select(.path == "'"$1
 
 rm -f "$T/brew-calls"
 js="$(run orphans --json)"
+golden orphans <<<"$js"
 [[ "$(grep -c '^list ' "$T/brew-calls")" == 2 ]] || fail "brew list did not run once per manager: $(cat "$T/brew-calls")"
-[[ "$(yq -p json -r '.schema_version' <<<"$js")" == 1 && "$(yq -p json -r '.orphans | length' <<<"$js")" == 8 ]] || fail "orphans --json shape: $js"
+[[ "$(yq -p json -r '.schema' <<<"$js")" == 1 && "$(yq -p json -r '.schema_version' <<<"$js")" == null && "$(yq -p json -r '.orphans | length' <<<"$js")" == 8 ]] || fail "orphans --json shape: $js"
 [[ "$(field "$T/home/orph/clean" .safe)" == true && "$(field "$T/home/orph/clean" .layer)" == base ]] || fail "an unchanged file is not safe: $js"
 [[ "$(field "$T/home/orph/edited" .safe)" == false && "$(field "$T/home/orph/edited" .reason)" == *modified* ]] || fail "an edited file is safe: $js"
 [[ "$(field "$T/home/orph/nosha" .safe)" == false && "$(field "$T/home/orph/nosha" .reason)" == *checksum* ]] || fail "a file with no checksum is safe: $js"
@@ -628,6 +645,7 @@ rm -rf "$T/state/run.lock"
 echo "  ok  orphans remove: unknown id 64 and nothing done, no ids 64, busy 75"
 
 res="$(run orphans remove --json "$clean_id")" || fail "removing a safe file failed: $res"
+golden orphans-remove <<<"$res"
 [[ "$(yq -p json -r '.results[0].id + " " + (.results[0].ok | tostring)' <<<"$res")" == "$clean_id true" ]] || fail "remove --json: $res"
 [[ ! -e "$T/home/orph/clean" && "$(cat "$T"/backups/trash/*/"${T#/}"/home/orph/clean)" == one ]] || fail "the file was not moved into the trash under its own path"
 [[ -z "$(oid "$T/home/orph/clean")" && "$(yq -p json -r '.orphans | length' "$T/state/managed-paths.json")" == 6 && "$(yq -p json -r '.packages | length' "$T/state/managed-paths.json")" == 1 ]] || fail "removed orphan still listed, or the rest of the manifest changed"
@@ -711,6 +729,7 @@ rm -f "$T/tools/ansible-core/bin/python"
 printf '#!/bin/bash\nexec "%s" "$@"\n' "$RT_PY" > "$T/tools/ansible-core/bin/python"
 chmod +x "$T/tools/ansible-core/bin/python"
 js="$(runc capabilities --json)"
+golden capabilities <<<"$js"
 [[ "$(yq -p json -r '.capabilities | length' <<<"$js")" == 3 ]] || fail "capabilities list wrong: $js"
 [[ "$(yq -p json -r '.capabilities[] | select(.id == "x") | .layer + " " + .desc + " " + (.selected | tostring)' <<<"$js")" == "b override x true" ]] || fail "highest-priority layer did not win: $js"
 [[ "$(yq -p json -r '.capabilities[] | select(.id == "y") | .requires + " " + (.active | tostring) + " " + (.selected | tostring)' <<<"$js")" == "x true false" ]] || fail "requires/adopt wrong: $js"

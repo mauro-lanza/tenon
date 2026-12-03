@@ -65,7 +65,7 @@ Exit codes: see "Exit codes" below.
 The capability registry and the selection in `machine.yml`:
 
 ```bash
-tenon capabilities --json        # {"schema": 1, "schema_version": 1, "capabilities": [{id, desc, layer, selected, active, offerable, platforms, requires?, packages?}]}
+tenon capabilities --json        # {"schema": 1, "capabilities": [{id, desc, layer, selected, active, offerable, platforms, requires?, packages?}]}
 tenon capabilities select ID...  # edits selected_capabilities only; run `tenon apply` after
 tenon capabilities deselect ID...
 ```
@@ -160,10 +160,10 @@ Directories (11):
   …
 ```
 
-Every path here was recorded by the run itself, not from a hand-kept list. If
-the header says `INCOMPLETE`, the last run was narrowed by `--tags` or failed
-part-way and saw only a fraction of the machine — read it as a sample, not an
-inventory. A `Backup copies left behind` section lists `backup: true` residue,
+Every path here was recorded by the run itself, not from a hand-kept list. Only a
+complete run (not narrowed by `--tags`, not failed) rewrites the file, so after a
+partial or failed run it still shows the previous inventory; `Recorded:` says how
+old it is. A `Backup copies left behind` section lists `backup: true` residue,
 which nothing removes automatically.
 
 Ask what this machine has been doing:
@@ -296,7 +296,7 @@ alone tells you nothing.
 | What you change | Behaviour |
 |---|---|
 | Extra files in `~/.zsh/` | Left on disk. Cleanup only removes paths recorded in `~/.zsh/.tenon-snippets` from a previous run. |
-| `~/.config/tenon/machine.yml` edited by hand | Read as-is. Malformed YAML falls back to defaults with a warning. |
+| `~/.config/tenon/machine.yml` edited by hand | Read as-is. Malformed YAML, or a key outside `layers`, `answers` and `selected_capabilities`, is an error that names the file; nothing falls back to defaults. |
 | Local changes in a listed repo | Never touched. Cloning uses `update: false` and only clones repos that are entirely absent. |
 
 ## Non-destructive guarantees
@@ -416,15 +416,15 @@ animating a bar for a process that died.
 
 ## Machine-readable interface
 
-Supported for other programs (versioned; a breaking change bumps `schema_version`).
-Everything else in the state directory is internal.
+Supported for other programs. Every `--json` output carries a top-level `schema`
+(see "The state-file schemas" in `architecture.md`). Everything else in the state
+directory is internal.
 
 `tenon status --json`:
 
 | Field | Meaning |
 |---|---|
-| `schema_version` | `1` |
-| `schema` | `1`, the same number under the name every `--json` output uses |
+| `schema` | `1` |
 | `current_run` | `null` when idle, else the object below |
 | `last_success`, `days_since_success`, `stale` | last successful scheduled run (`null`, `null`, `false` if none) |
 | `days_since_upgrade_success` | days since the last scheduled upgrade, `null` if none |
@@ -447,12 +447,12 @@ the same mode, `null` without history; `indeterminate` is true when `total` is
 null or `n` has passed it. In the instant between taking the lock and writing
 `launching`, `run_id`, `mode`, `started` and `log` are `null`.
 
-`tenon capabilities --json` carries `"schema": 1` and `"schema_version": 1` beside `capabilities`.
+`tenon capabilities --json` carries `"schema": 1` beside `capabilities`.
 
 `tenon orphans --json` lists what was once managed and is still present:
 
 ```json
-{"schema_version": 1, "orphans": [
+{"schema": 1, "orphans": [
   {"id": "3f2a9c1b7d04", "kind": "file", "manager": null, "path": "/Users/you/.config/old/settings.json",
    "name": null, "layer": "tenon-layer-public", "capability": null, "since": "2026-11-20T09:00:12+0100",
    "safe": true, "reason": "unchanged since tenon wrote it"},
@@ -473,7 +473,7 @@ unselected capability <id>; may have been installed outside tenon`), whenever it
 installed; `forget` keeps such an id hidden.
 
 `tenon orphans remove [--force] [--json] [--password-stdin] ID...` and
-`tenon orphans forget [--json] ID...` print `{"results": [{"id", "ok", "message"}]}`
+`tenon orphans forget [--json] ID...` print `{"schema": 1, "results": [{"id", "ok", "message"}]}`
 under `--json`, one entry per id. Both write `<log dir>/YYYYmmdd-HHMMSS-orphans.log` (the command, each item, brew's full output, the results); a failed item's `message` carries the last 10 lines of brew output. They take `run.lock` (busy: 75). An unknown id
 exits 64 and nothing is done. `remove` re-verifies each orphan first:
 

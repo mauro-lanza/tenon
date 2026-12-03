@@ -40,8 +40,8 @@ after an engine update it still syncs with the old one; this step is what lets
 the first run after the update succeed. A layer whose origin has not moved to
 the new schema still fails, with `merge_layer_vars` naming the layer.
 
-Not to be confused with the `schema_version` on the run-state file below, which
-is machine-local and not yet a contract.
+Not to be confused with the `schema_version` on the state files below, which
+are a separate contract.
 
 ### Trust, and pinning a layer
 
@@ -575,33 +575,36 @@ manifest writes are last-write-wins (history replaces by `run_id`).
 it looked at. Without it, `apply --tags repositories` would record "no drift"
 and read as a verdict on the whole machine. `upgrade` is always partial.
 
-### The three schemas, and when they become contracts
+### The state-file schemas, and when they become contracts
 
 | Artifact | Version | Versioned |
 |---|---|---|
 | `last-run.json` | `STATE_SCHEMA_VERSION` | per file |
 | `managed-paths.json` | `MANIFEST_SCHEMA_VERSION` | per file |
 | `history.jsonl` | `HISTORY_SCHEMA_VERSION` | **per line** |
+| `progress.jsonl` | `PROGRESS_SCHEMA_VERSION` | **per line** |
 
-History is versioned per line because a JSONL file has no header, and lines
+History and progress are versioned per line because a JSONL file has no header, and lines
 written months apart genuinely can differ in shape — old ones are never
 rewritten. A reader meeting a mixed file handles each line on its own terms,
 which one file-level version could not express.
 
-Three numbers rather than one, because they answer different questions and will
+One number per file rather than one overall, because they answer different questions and will
 change for different reasons: a field added to the inventory should not force
 every reader of the run summary to re-check its version.
 
-**They are contracts.** tenon-ui, in another repo, reads them (plus
-`progress.jsonl`) and the `--json` outputs of the CLI. Each carries its own
+**They are contracts.** tenon-ui, in another repo, reads them and the `--json` outputs of the CLI. Each carries its own
 version number (above): bump it on a breaking change and update the contract
 tests in `check.sh` ("Run state contract", "Manifest contract"), exactly as
 layers do. Readers tolerate added fields.
 
-Every `--json` output of the CLI carries a top-level integer `schema`. Outputs
-that wrap a state file reuse that file's version; the outputs that are the CLI's
-own (`version`, `history`, `progress`, `log --list`) start at 1 and are bumped on
-a breaking change. `status --json` keeps `schema_version` as well. `tenon
+Every `--json` output of the CLI carries a top-level integer `schema` and never
+`schema_version`; the state files carry `schema_version` and never `schema`
+(per file, per line for JSONL). An output that wraps a state file (`manifest`)
+renames the key; `status --json` embeds `last_run` and `progress --json` its
+head and last lines as written, each with its own `schema_version`. A CLI
+output's `schema` starts at 1 and is bumped on a breaking change; tenon-ui reads
+`schema` from CLI outputs and the files directly for state. `tenon
 version --json` reports the engine commit, the runtime against `runtime.yml`
 (`runtime.behind`), the layer `schema_version` and the four state-file versions,
 read from the pulled checkout, so a reader need not copy those numbers.

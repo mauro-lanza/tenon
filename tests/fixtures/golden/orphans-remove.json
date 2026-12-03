@@ -1,0 +1,10 @@
+{
+  "results": [
+    {
+      "id": "<id>",
+      "message": "moved to <T>/backups/trash/<time><T>/home/orph/clean",
+      "ok": true
+    }
+  ],
+  "schema": 1
+}

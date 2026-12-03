@@ -1,0 +1,10 @@
+{
+  "layer": {
+    "name": "alpha",
+    "priority": 10,
+    "ref": null,
+    "repo": "<T>/src/alpha",
+    "synced": true
+  },
+  "schema": 1
+}

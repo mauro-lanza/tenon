@@ -1,0 +1,41 @@
+{
+  "capabilities": [
+    {
+      "active": false,
+      "desc": "A",
+      "id": "cap-a",
+      "layer": "alpha",
+      "offerable": true,
+      "platforms": [
+        "Darwin",
+        "Linux"
+      ],
+      "selected": false
+    },
+    {
+      "active": false,
+      "desc": "B",
+      "id": "cap-b",
+      "layer": "beta",
+      "offerable": true,
+      "platforms": [
+        "Darwin",
+        "Linux"
+      ],
+      "selected": false
+    },
+    {
+      "active": false,
+      "desc": "Shared",
+      "id": "cap-shared",
+      "layer": "beta",
+      "offerable": true,
+      "platforms": [
+        "Darwin",
+        "Linux"
+      ],
+      "selected": false
+    }
+  ],
+  "schema": 1
+}

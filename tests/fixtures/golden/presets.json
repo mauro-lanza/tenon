@@ -1,0 +1,17 @@
+{
+  "dropped": [],
+  "presets": [
+    {
+      "answers": {
+        "editor": "zed"
+      },
+      "capabilities": [
+        "cap-a"
+      ],
+      "desc": "Starter",
+      "id": "starter",
+      "layer": "alpha"
+    }
+  ],
+  "schema": 1
+}

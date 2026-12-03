@@ -1,0 +1,25 @@
+{
+  "current_run": {
+    "indeterminate": true,
+    "log": null,
+    "mode": null,
+    "n": 0,
+    "phase": "launching",
+    "pid": 0,
+    "run_id": null,
+    "started": null,
+    "task": null,
+    "total": null
+  },
+  "days_since_success": 20,
+  "days_since_upgrade_success": null,
+  "last_run": null,
+  "last_success": "<stamp>",
+  "orphans": 0,
+  "schedule": {
+    "check": "10:00",
+    "upgrade": "09:05"
+  },
+  "schema": 1,
+  "stale": true
+}

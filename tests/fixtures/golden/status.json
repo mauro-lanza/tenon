@@ -1,0 +1,18 @@
+{
+  "current_run": null,
+  "days_since_success": null,
+  "days_since_upgrade_success": null,
+  "last_run": {
+    "finished": "x",
+    "mode": "check",
+    "result": "ok"
+  },
+  "last_success": null,
+  "orphans": 0,
+  "schedule": {
+    "check": "10:00",
+    "upgrade": "09:05"
+  },
+  "schema": 1,
+  "stale": false
+}

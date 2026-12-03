@@ -1,0 +1,31 @@
+{
+  "engine": {
+    "branch": "main",
+    "commit": null,
+    "owner": "o",
+    "repo_url": "git@example.invalid:o/r.git"
+  },
+  "layer_schema_version": 2,
+  "runtime": {
+    "ansible_core": {
+      "installed": null,
+      "pinned": "2.21.5"
+    },
+    "behind": true,
+    "mitogen": {
+      "installed": null,
+      "pinned": "0.3.54"
+    },
+    "python": {
+      "installed": null,
+      "pinned": "3.14"
+    }
+  },
+  "schema": 1,
+  "state_schemas": {
+    "history": 1,
+    "last_run": 1,
+    "manifest": 1,
+    "progress": 1
+  }
+}
