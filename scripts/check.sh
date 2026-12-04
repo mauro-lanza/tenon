@@ -12,7 +12,7 @@ SECTION_TIMEOUT="${TENON_CHECK_SECTION_TIMEOUT:-600}"
 
 # Section names, in run order. Each is a function of the same name with `-`
 # turned into `_`, defined below.
-SECTIONS=(shellcheck bootstrap watchdog layer-merge templates syntax contract machine machine-cli cli-first-run setup run-state
+SECTIONS=(shellcheck bootstrap watchdog layer-merge templates syntax contract machine machine-cli cli-first-run setup run-state runstate
           manifest progress roles runner negative layers agreement ansible-lint)
 
 verbose="${TENON_CHECK_VERBOSE:-0}"
@@ -209,7 +209,7 @@ if ! command -v shellcheck >/dev/null 2>&1; then
     echo "       (it is also the 'shellcheck' capability in the public layer)" >&2
     exit 1
 fi
-shellcheck -S style -x bootstrap.sh scripts/!(tenon-orphans|tenon_machine.py) tests/*.sh
+shellcheck -S style -x bootstrap.sh scripts/!(tenon-orphans|tenon_machine.py|tenon_runstate.py) tests/*.sh
 # Findings differ between versions (0.11 flags SC2016 in a multi-line `bash -c '...'` that 0.12 accepts), and
 # CI installs whatever Homebrew bottles that day, so the version is part of the result.
 echo "  ok  no findings ($(shellcheck --version | sed -n 's/^version: //p'))"
@@ -318,7 +318,7 @@ PY
 # which is the one that will actually import it.
 echo "==> Callback plugin"
 "$TENON_PY" -m py_compile callback_plugins/tenon_state.py
-"$TENON_PY" -c 'import ast; ast.parse(open("scripts/tenon-orphans").read()); ast.parse(open("scripts/tenon_machine.py").read())'
+"$TENON_PY" -c 'import ast; ast.parse(open("scripts/tenon-orphans").read()); ast.parse(open("scripts/tenon_machine.py").read()); ast.parse(open("scripts/tenon_runstate.py").read())'
 "$TENON_PY" - <<'PY'
 import sys
 sys.path.insert(0, "callback_plugins")
@@ -506,6 +506,13 @@ TENON_PY="$TENON_PY" ./tests/machine-cli.sh
 section_cli_first_run() {
 echo "==> The command on a machine with no machine.yml"
 TENON_PY="$TENON_PY" ./tests/cli-first-run.sh
+}
+
+# The read-only run-state views (tenon_runstate.py): the rules that need a clock or a
+# held lock are tested in-process, the commands end to end in the runner section.
+section_runstate() {
+echo "==> Run-state views: progress ownership, thresholds, history rows"
+"$TENON_PY" tests/runstate.py
 }
 
 # The state file is a consumed interface (`tenon status`, and a UI later).
@@ -1008,39 +1015,6 @@ for expect in "2 cask(s) could not be installed" "cask-bad-a: boom-A" "cask-bad-
 done
 [[ "$cr_out" != *"cask-fine:"* ]] || { echo "ERROR: a SUCCESSFUL cask was reported as failed" >&2; exit 1; }
 echo "  ok  failed casks collected and reported, successes not"
-
-echo "==> History rendering"
-# A broken yq expression fails silently (rows vanish), so check the rendered rows.
-# Lifted from the runner template, so the tested expression is the one that runs.
-hist_expr="$(sed -n "s/.*| yq -p json -r '\(.*\)' \\\\$/\1/p" \
-    roles/drift_correction/templates/tenon.j2)"
-if [[ -z "$hist_expr" ]]; then
-    echo "ERROR: could not lift the history yq expression out of the runner" >&2
-    echo "       (looked for the HISTORY_TSV_EXPR line)" >&2
-    exit 1
-fi
-hist_fixture="$(mktemp "$TENON_TMP/history.XXXXXX")"
-cat > "$hist_fixture" <<'JSONL'
-{"changed":0,"duration_seconds":48.5,"failed":0,"finished":"2026-09-03T21:43:28+0200","mode":"check","ok":163,"partial":false,"result":"ok","run_id":"a"}
-{"changed":2,"duration_seconds":11.4,"failed":1,"finished":"2026-09-03T21:44:54+0200","mode":"apply","ok":78,"partial":true,"result":"failed","run_id":"b"}
-JSONL
-# Captured into a variable, not piped into grep: check.sh runs with pipefail and
-# `grep -q` SIGPIPEs the producer, which racily fails a passing assertion.
-hist_out="$(yq -p json -r "$hist_expr" < "$hist_fixture")"
-hist_rows="$(printf '%s\n' "$hist_out" | grep -c . || true)"
-if [[ "$hist_rows" -ne 2 ]]; then
-    echo "ERROR: the history expression rendered $hist_rows row(s), expected 2" >&2
-    echo "       expression: $hist_expr" >&2
-    exit 1
-fi
-# Field order is what awk positionally depends on downstream.
-if [[ "$(printf '%s\n' "$hist_out" | tail -1)" \
-      != "2026-09-03T21:44:54+0200	apply	failed	true	2	1	11.4" ]]; then
-    echo "ERROR: the history expression changed shape" >&2
-    printf '%s\n' "$hist_out" >&2
-    exit 1
-fi
-echo "  ok  2 rows, fields in the order awk expects"
 }
 
 # `result` was derived from a stats key Ansible does not emit ("failed" rather

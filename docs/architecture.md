@@ -169,8 +169,8 @@ platform differences in one place and out of the files it writes.
 `roles/core/vars/platform/<system>.yml`, which `core` loads first by
 `ansible_facts['system']`: `homebrew_prefix`, the uv and log paths, which role
 owns scheduling (`launchd` or none) and system settings (`osx_defaults` or
-none), the candidate package managers with their probe paths, and the few
-commands the runner needs (`stat`, `date`, notification). `local.yml` and the
+none), the candidate package managers with their probe paths, and the notification command the
+runner needs. `local.yml` and the
 roles read the profile; nothing else branches on the OS. `check.sh` asserts
 every profile has the same keys, and that `bootstrap.sh` (which runs before any
 profile can be read) agrees on `homebrew_prefix`.
@@ -672,6 +672,26 @@ check runs daily and succeeds, so the shared stamp cannot show an upgrade that
 keeps skipping. `status` reports "BEHIND" once it is 3 days old. The scheduled
 probe retries three times and logs the git error rather than discarding it.
 
+### Run state module
+
+`status`, `progress`, `history`, `version` and `log` are `scripts/tenon_runstate.py`,
+a module of their own. Run state is a concern separate from `machine.yml` and the
+layer merge (`tenon_machine.py`): the callback and the runner write the files, and
+this only reads them. Each command renders its text and its `--json` from the same
+typed values, so the two cannot disagree, and JSON comes from `json.dumps` rather
+than `printf` and `yq`. The run path (lock, tee, `PIPESTATUS`, sudo, the launchd
+entry) stays bash: it is process plumbing, and the module writes no state file.
+
+The runner passes every path as a flag, so the module names no file. It uses only
+the standard library and runs on the pinned runtime's Python, like `tenon_machine.py`:
+`python3` is not guaranteed on every platform, and a second interpreter would double
+the compatibility surface. Without the runtime the runner prints one error naming the
+fix (`tenon apply` needs the runtime too, so the fix is `bootstrap.sh`). It reads the schema
+constants from the callback plugin as text (the plugin imports ansible), and the
+stalled and upgrade-behind thresholds are constants in it.
+`tests/runstate.py` covers the rules that need a clock or a held lock; `runner.sh`
+and the golden outputs cover the commands.
+
 ## The manifest: what this system owns
 
 The same callback writes `managed-paths.json` — every filesystem path the run
@@ -882,7 +902,7 @@ failure is visible instead of reading as a running run.
 non-null only while `run.lock` is held by a live pid; the progress file supplies
 the details, and only if its run id starts with that pid (otherwise it is still
 the previous run, and the fields are null). A held lock whose progress file has
-not moved for 300 seconds reports phase `stalled`: the process is alive, so it
+not moved for `STALLED_AFTER_SECONDS` (`operations.md`) reports phase `stalled`: the process is alive, so it
 is not reported as dead, but it is not advancing either. A progress file with no
 `end` and no live lock is an interrupted run.
 

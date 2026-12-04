@@ -531,6 +531,15 @@ mkdir -p "$T/pull/callback_plugins" "$T/tools/ansible-core/bin"
 rm -f "$T/tools/ansible-core/bin/python"
 cp "$ROOT/callback_plugins/tenon_state.py" "$T/pull/callback_plugins/"
 printf 'python: "3.14"\nansible_core: "2.21.5"\nmitogen: "0.3.54"\n' > "$T/pull/runtime.yml"
+# No runtime at all: the views need its Python, so one error names the fix, and nothing is printed on stdout.
+rc=0; out="$(run version --json 2>"$T/version.err")" || rc=$?
+[[ "$rc" == 1 && -z "$out" && "$(cat "$T/version.err")" == *"engine runtime is missing"*"bootstrap.sh"* ]] || fail "missing runtime not reported (rc=$rc): $out $(cat "$T/version.err")"
+rc=0; run status >/dev/null 2>&1 || rc=$?
+[[ "$rc" == 1 ]] || fail "status without a runtime exit $rc, want 1"
+# A runtime whose probes fail (no version, no ansible, no mitogen) still reports its pins: behind.
+# shellcheck disable=SC2016  # the stub's $1/$* expand when it runs
+printf '#!/bin/bash\n[[ "$1" == *tenon_runstate.py ]] && exec "%s" "$@"\nexit 1\n' "$RT_PY" > "$T/tools/ansible-core/bin/python"
+chmod +x "$T/tools/ansible-core/bin/python"
 js="$(run version --json)"
 golden version <<<"$js"
 [[ "$(yq -p json -r '.schema' <<<"$js")" == 1 ]] || fail "version --json lacks schema: $js"
@@ -538,7 +547,8 @@ golden version <<<"$js"
 [[ "$(yq -p json -r '.runtime.behind' <<<"$js")" == true && "$(yq -p json -r '.runtime.python.installed' <<<"$js")" == null ]] || fail "missing runtime not behind: $js"
 [[ "$(yq -p json -r '.engine.owner + " " + .engine.branch' <<<"$js")" == "o main" ]] || fail "version engine fields wrong: $js"
 [[ "$(yq -p json -r '(.layer_schema_version | tostring) + " " + (.state_schemas | to_entries | map(.key + "=" + (.value | tostring)) | join(","))' <<<"$js")" == "2 last_run=1,manifest=1,history=1,progress=1" ]] || fail "version schemas wrong: $js"
-printf '#!/bin/bash\nif [[ "$*" == *mitogen* ]]; then echo 0.3.54; else echo 3.14.2; fi\n' > "$T/tools/ansible-core/bin/python"
+# shellcheck disable=SC2016  # the stub's $1/$* expand when it runs
+printf '#!/bin/bash\n[[ "$1" == *tenon_runstate.py ]] && exec "%s" "$@"\nif [[ "$*" == *mitogen* ]]; then echo 0.3.54; else echo 3.14.2; fi\n' "$RT_PY" > "$T/tools/ansible-core/bin/python"
 printf '#!/bin/bash\necho "ansible [core 2.21.5]"\n' > "$T/bin/ansible"
 chmod +x "$T/tools/ansible-core/bin/python" "$T/bin/ansible"
 [[ "$(run version --json | yq -p json -r '.runtime.behind')" == false ]] || fail "matching runtime reported behind: $(run version --json)"

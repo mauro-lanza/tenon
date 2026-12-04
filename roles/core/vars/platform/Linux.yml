@@ -15,8 +15,6 @@ tenon_platform:
     flatpak: /usr/bin/flatpak
     uv: /usr/bin/uv
   runner:
-    mtime: stat -c %Y "$1"
-    stamp_epoch: date -d "$1" '+%s'
     notify: notify-send "$1" "$2"
     # pacman and chsh need root and a task never prompts, so apply asks up front.
     sudo_on_apply: true

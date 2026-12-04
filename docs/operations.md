@@ -437,7 +437,8 @@ directory is internal.
 | `days_since_upgrade_success` | days since the last scheduled upgrade, `null` if none |
 | `orphans` | count of stored orphans (files, packages, installed packages of unselected capabilities as of the last complete run), `0` if none; never runs `brew list`, so a package removed by hand counts until the next run |
 | `schedule` | `{"upgrade": "HH:MM", "check": "HH:MM"}`, or `null` |
-| `last_run` | the `last-run.json` contents, `null` if none |
+| `last_run` | the `last-run.json` contents, `null` if none or unreadable |
+| `warnings` | present only when something is wrong: a list of messages, e.g. that `last-run.json` exists but is unreadable (text mode prints the first as `Warning: …`) |
 
 `current_run` is non-null only while `run.lock` is held by a live process:
 
@@ -448,7 +449,7 @@ directory is internal.
 ```
 
 `phase` is `launching` (before ansible starts: git, layer sync; `task` null,
-`n` 0), `running`, or `stalled` (process alive, no progress for 300 seconds).
+`n` 0), `running`, or `stalled` (process alive, no progress for `STALLED_AFTER_SECONDS`, 300 s, in `scripts/tenon_runstate.py`).
 `total` is the largest task count among the last 5 completed non-partial runs of
 the same mode, `null` without history; `indeterminate` is true when `total` is
 null or `n` has passed it. In the instant between taking the lock and writing

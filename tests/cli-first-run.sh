@@ -36,6 +36,7 @@ HOME="$H" ANSIBLE_COLLECTIONS_PATH="$REAL_HOME/.ansible/collections:$PWD/.ansibl
     -e tenon_repo_url=git@example.invalid:o/tenon.git -e tenon_repo_branch=main > "$T/play.log" 2>&1 \
     || { cat "$T/play.log" >&2; fail "the cli-tagged play failed without a machine.yml"; }
 [[ -x "$H/.local/bin/tenon" ]] || fail "the play rendered no tenon command"
+[[ -f "$H/.local/bin/tenon_runstate.py" ]] || fail "the play deployed no tenon_runstate.py for the read-only commands"
 [[ ! -e "$MACHINE" && ! -e "$CACHE" ]] || fail "the cli-tagged play created machine.yml or the layer cache"
 PLATFORM_DIR="$H/.local/share/tenon/platform"
 [[ "$(stat -f %Lp "$PLATFORM_DIR" 2>/dev/null || stat -c %a "$PLATFORM_DIR")" == 755 ]] || fail "$PLATFORM_DIR is not mode 0755"
@@ -67,6 +68,20 @@ expect_rc 0 presets --json
 expect_rc 0 layers list --json
 [[ "$(field '.layers | length')" == 0 && ! -e "$MACHINE" ]] || fail "layers list --json with no machine.yml: $out"
 echo "  ok  status, questions, presets and layers list answer with no machine.yml and no layer cache, and write nothing"
+
+expect_rc 0 status
+[[ "$out" == "No run recorded yet. Run \`tenon check\` to populate it." ]] || fail "status on an empty machine: $out"
+expect_rc 0 version --json
+[[ "$(field '.schema')|$(field '.engine.branch')|$(field '.runtime.behind')|$(field '.layer_schema_version')" == "1|main|null|2" ]] || fail "version --json before any checkout: $out"
+expect_rc 0 version
+[[ "$out" == *"Layer schema: 2"* ]] || fail "version on an empty machine: $out"
+expect_rc 0 history --json
+[[ "$(field '.schema')|$(field '.entries | length')" == "1|0" ]] || fail "history --json on an empty machine: $out"
+expect_rc 0 progress --json
+[[ "$(field '.schema')|$(field '.current_run')|$(field '.head')|$(field '.last')" == "1|null|null|null" ]] || fail "progress --json on an empty machine: $out"
+expect_rc 0 log --list --json
+[[ "$(field '.schema')|$(field '.logs | length')" == "1|0" ]] || fail "log --list --json on an empty machine: $out"
+echo "  ok  status, version, history, progress and log answer on a fresh install"
 
 expect_rc 0 layers add lay "$T/layer.git" --json
 [[ "$(field '.layer.name')|$(field '.layer.synced')" == "lay|true" && -f "$MACHINE" && -f "$CACHE/lay/layer.yml" ]] || fail "layers add on an empty machine: $out"

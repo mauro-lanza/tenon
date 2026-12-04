@@ -59,12 +59,12 @@ BACKUP_CONFIG="{{ tenon_config_dir }}/backup.yml"
 BACKUP_REPO_DIR="{{ tenon_backup_repo_dir }}"
 # Days without a successful scheduled run before `status` reports STALE.
 STALE_AFTER_DAYS={{ drift_correction_stale_after_days }}
-# Local times of the engine's own scheduled agents, for `status --json`; null
+# Local times of the engine's own scheduled agents, for `status --json`; none
 # where there is no scheduler or the agents are off.
 {% if tenon_platform.scheduler != 'none' and drift_correction_enabled | bool %}
-SCHEDULE_JSON='{"upgrade": "{{ '%02d:%02d' | format(drift_correction_upgrade_schedule_hour | int, drift_correction_upgrade_schedule_minute | int) }}", "check": "{{ '%02d:%02d' | format(drift_correction_schedule_hour | int, drift_correction_schedule_minute | int) }}"}'
+SCHEDULE_ARGS=(--schedule {{ '%02d:%02d' | format(drift_correction_upgrade_schedule_hour | int, drift_correction_upgrade_schedule_minute | int) }} {{ '%02d:%02d' | format(drift_correction_schedule_hour | int, drift_correction_schedule_minute | int) }})
 {% else %}
-SCHEDULE_JSON=null
+SCHEDULE_ARGS=()
 {% endif %}
 # Pinned in runtime.yml: an unattended `brew upgrade` must not move ansible-core.
 RUNTIME_BIN="{{ tenon_runtime_bin }}"
@@ -94,6 +94,7 @@ BIN_DIR="{{ tenon_bin_dir }}"
 export TENON_PLATFORM_DIR="{{ tenon_platform_dir }}"
 LAYER_SYNC="${BIN_DIR}/tenon-layers"
 MACHINE_MODULE="${BIN_DIR}/tenon_machine.py"
+RUNSTATE_MODULE="${BIN_DIR}/tenon_runstate.py"
 MACHINE_SYNC="${BIN_DIR}/tenon-machine"
 CONNECTIVITY_TIMEOUT={{ drift_correction_connectivity_timeout }}
 # expanduser: a human answers this path, and `~` does not expand inside a quoted
@@ -112,19 +113,9 @@ ARGS=(-U "$REPO_URL" -C "$REPO_BRANCH" -d "$PULL_DIR"
 [[ -f "$MACHINE_FILE" ]] && ARGS+=(-e "@${MACHINE_FILE}" -e "tenon_machine_file=${MACHINE_FILE}")
 [[ -n "$LAYER_CACHE" ]] && ARGS+=(-e "tenon_layer_cache=${LAYER_CACHE}")
 
-# The three platform-specific commands, rendered from the platform profile.
+# The platform-specific notification command, rendered from the platform profile.
 notify() {
     {{ tenon_platform.runner.notify }} 2>/dev/null || true
-}
-
-# Epoch mtime of a path.
-file_mtime() {
-    {{ tenon_platform.runner.mtime }} 2>/dev/null
-}
-
-# Epoch seconds of a `%Y-%m-%dT%H:%M:%S%z` stamp.
-stamp_epoch() {
-    {{ tenon_platform.runner.stamp_epoch }} 2>/dev/null
 }
 
 notify_failed() {
@@ -132,25 +123,6 @@ notify_failed() {
 }
 
 log() { printf '%s\n' "$*" >> "${RUN_LOG:-/dev/null}"; }
-
-# A JSON string, or null for an empty value.
-json_str() {
-    local s="${1//\\/\\\\}" c ch i
-    s="${s//\"/\\\"}"
-    if [[ "$s" == *[[:cntrl:]]* ]]; then
-        for i in $(seq 1 31); do
-            printf -v ch '%b' "\\0$(printf '%03o' "$i")"
-            printf -v c '\\u%04x' "$i"
-            s="${s//"$ch"/$c}"
-        done
-    fi
-    if [[ -z "$1" ]]; then printf null; else printf '"%s"' "$s"; fi
-}
-
-# A JSON number, or null when the value is not one.
-json_num() {
-    if [[ "$1" =~ ^[0-9]+$ ]]; then printf '%s' "$1"; else printf null; fi
-}
 
 # ONE run at a time: runs share the pull checkout, venv, layer cache and state,
 # and launchd can run a missed job at wake. The lock is a kernel flock on fd 9,
@@ -174,27 +146,6 @@ while True:
         time.sleep(0.02)
 os.ftruncate(9, 0)
 os.write(9, (sys.argv[1] + "\n").encode())'
-# Exit 75 when another description holds the flock, 0 when free.
-LOCK_PROBE='import fcntl, sys
-with open(sys.argv[1]) as f:
-    try:
-        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        sys.exit(75)'
-
-# Prints the pid of the live lock holder; fails when no run is in progress. The
-# lock, not progress.jsonl, is the truth about "running" (docs/architecture.md,
-# "Live progress").
-live_lock_pid() {
-    local pid rc=0
-    [[ -f "$LOCK_FILE" ]] || return 1
-    "$RUNTIME_PY" -c "$LOCK_PROBE" "$LOCK_FILE" 2>/dev/null || rc=$?
-    [[ "$rc" -eq 75 ]] || return 1
-    pid="$(cat "$LOCK_FILE" 2>/dev/null || true)"
-    [[ "$pid" =~ ^[0-9]+$ ]] || return 1
-    echo "$pid"
-}
-
 # Returns 0 with the lock held, 1 with the holder's pid in LOCK_HOLDER.
 acquire_lock() {
     mkdir -p "$STATE_DIR" 2>/dev/null || true
@@ -588,174 +539,41 @@ cmd_upgrade() {
     return "$rc"
 }
 
-# ─── Version ─────────────────────────────────────────────────────────────────
-# True when the installed value is the pin or a patch of it ("3.14" pins "3.14.2").
-matches_pin() {
-    [[ -n "$2" && ( "$1" == "$2" || "$1" == "$2".* ) ]]
-}
-
-# The constant's value from the engine checkout's callback plugin, the one place
-# that defines the state-file schema versions.
-state_schema() {
-    sed -n "s/^$1 = \([0-9][0-9]*\)\$/\1/p" "${PULL_DIR}/callback_plugins/tenon_state.py" 2>/dev/null | head -n 1
+# ─── Run state views ─────────────────────────────────────────────────────────
+# Read-only commands live in scripts/tenon_runstate.py (docs/architecture.md,
+# "Run state module"); this passes it the paths. The runtime Python, as for
+# tenon_machine.py. `tenon apply` needs the runtime too (lock, ansible-pull), so
+# without it only bootstrap can restore it.
+runstate() {
+    if [[ ! -x "$RUNTIME_PY" ]]; then
+        printf '%s\n' "tenon: the engine runtime is missing (${RUNTIME_PY}). Run ${PULL_DIR}/bootstrap.sh to install it; \`tenon apply --tags runtime\` cannot run without it." >&2
+        return 1
+    fi
+    "$RUNTIME_PY" "$RUNSTATE_MODULE" "$@"
 }
 
 cmd_version() {
-    case "${1:-}" in
-        ""|--json) ;;
-        *) printf '%s\n' "Usage: tenon version [--json]" >&2; return 64 ;;
-    esac
-    local commit owner pin_py pin_core pin_mitogen have_py have_core have_mitogen behind=null
-    commit="$(git -C "$PULL_DIR" rev-parse HEAD 2>/dev/null || true)"
-    owner="$(sed -n 's|^.*[:/]\([^:/]*\)/[^/]*$|\1|p' <<<"$REPO_URL")"
-    pin_py="$(yq -r '.python // ""' "${PULL_DIR}/runtime.yml" 2>/dev/null || true)"
-    pin_core="$(yq -r '.ansible_core // ""' "${PULL_DIR}/runtime.yml" 2>/dev/null || true)"
-    pin_mitogen="$(yq -r '.mitogen // ""' "${PULL_DIR}/runtime.yml" 2>/dev/null || true)"
-    have_py="$("$RUNTIME_PY" -c 'import platform; print(platform.python_version())' 2>/dev/null || true)"
-    have_core="$("$RUNTIME_BIN/ansible" --version 2>/dev/null | sed -n '1s/.*core \([^]]*\)\].*/\1/p')"
-    have_mitogen="$("$RUNTIME_PY" -c "import mitogen; print('.'.join(str(p) for p in mitogen.__version__))" 2>/dev/null || true)"
-    if [[ -n "$pin_py" && -n "$pin_core" && -n "$pin_mitogen" ]]; then
-        if matches_pin "$have_py" "$pin_py" && [[ "$have_core" == "$pin_core" && "$have_mitogen" == "$pin_mitogen" ]]; then
-            behind=false
-        else
-            behind=true
-        fi
-    fi
-
-    if [[ "${1:-}" == "--json" ]]; then
-        printf '{\n  "schema": 1,\n'
-        printf '  "engine": {"commit": %s, "branch": %s, "owner": %s, "repo_url": %s},\n' \
-            "$(json_str "$commit")" "$(json_str "$REPO_BRANCH")" "$(json_str "$owner")" "$(json_str "$REPO_URL")"
-        printf '  "runtime": {\n'
-        printf '    "python": {"pinned": %s, "installed": %s},\n' "$(json_str "$pin_py")" "$(json_str "$have_py")"
-        printf '    "ansible_core": {"pinned": %s, "installed": %s},\n' "$(json_str "$pin_core")" "$(json_str "$have_core")"
-        printf '    "mitogen": {"pinned": %s, "installed": %s},\n' "$(json_str "$pin_mitogen")" "$(json_str "$have_mitogen")"
-        printf '    "behind": %s\n  },\n' "$behind"
-        printf '  "layer_schema_version": {{ tenon_schema_version }},\n'
-        printf '  "state_schemas": {"last_run": %s, "manifest": %s, "history": %s, "progress": %s}\n}\n' \
-            "$(json_num "$(state_schema STATE_SCHEMA_VERSION)")" "$(json_num "$(state_schema MANIFEST_SCHEMA_VERSION)")" \
-            "$(json_num "$(state_schema HISTORY_SCHEMA_VERSION)")" "$(json_num "$(state_schema PROGRESS_SCHEMA_VERSION)")"
-        return 0
-    fi
-
-    echo "Engine:    ${commit:0:12}${commit:+ }(${REPO_BRANCH}, ${owner:-?})"
-    echo "Python:    ${have_py:-missing} (pinned ${pin_py:-?})"
-    echo "ansible:   ${have_core:-missing} (pinned ${pin_core:-?})"
-    echo "mitogen:   ${have_mitogen:-missing} (pinned ${pin_mitogen:-?})"
-    [[ "$behind" != true ]] || echo "Runtime:   BEHIND its pins — run \`tenon apply --tags runtime\`"
-    echo "Layer schema: {{ tenon_schema_version }}"
+    runstate version --pull-dir "$PULL_DIR" --runtime-py "$RUNTIME_PY" --runtime-bin "$RUNTIME_BIN" \
+        --repo-url "$REPO_URL" --repo-branch "$REPO_BRANCH" --layer-schema-version {{ tenon_schema_version }} "$@"
 }
-
-# ─── Run state ───────────────────────────────────────────────────────────────
-# The stamp in a success file, whitespace stripped; empty if missing.
-read_stamp() {
-    [[ -f "$1" ]] || return 0
-    tr -d '[:space:]' < "$1"
-}
-
-# Whole days since the last successful scheduled run; empty if there has never
-# been one.
-days_since_success() {
-    local stamp then_ts now
-    stamp="$(read_stamp "${1:-$LAST_SUCCESS_FILE}")"
-    [[ -n "$stamp" ]] || return 0
-    then_ts=$(stamp_epoch "$stamp") || return 0
-    now=$(date '+%s')
-    echo $(( (now - then_ts) / 86400 ))
-}
-
-# Renders the changed/failed list. `dest` is optional, so the row is
-# tab-separated and collapsed here; mikefarah yq has no if/then/else.
-state_task_list() {
-    [[ -f "$LAST_RUN_FILE" ]] || return 0
-    yq -r "${1}[] | \"  - \" + .task + \"\t\" + (.dest // .item // \"\")" "$LAST_RUN_FILE" 2>/dev/null \
-        | sed -e 's/\t$//' -e 's/\t/  →  /' || true
-}
-
-# Days without a successful scheduled upgrade before `status` reports BEHIND.
-UPGRADE_BEHIND_DAYS=3
 
 cmd_status() {
-    local days changed result mode finished dur partial truncated failed_n stamp
-    days="$(days_since_success)"
+    runstate status --last-run "$LAST_RUN_FILE" --manifest "$MANIFEST_FILE" --progress "$PROGRESS_FILE" --lock "$LOCK_FILE" \
+        --last-success "$LAST_SUCCESS_FILE" --upgrade-success "$UPGRADE_SUCCESS_FILE" --stale-after-days "$STALE_AFTER_DAYS" \
+        ${SCHEDULE_ARGS[@]+"${SCHEDULE_ARGS[@]}"} "$@"
+}
 
-    if [[ "${1:-}" == "--json" ]]; then
-        # Composed here, so consumers need not redo the date maths for staleness.
-        printf '{\n'
-        printf '  "schema": 1,\n'
-        printf '  "current_run": %s,\n' "$(current_run_json)"
-        stamp="$(read_stamp "$LAST_SUCCESS_FILE")"
-        if [[ -n "$stamp" ]]; then stamp="\"$stamp\""; else stamp=null; fi
-        printf '  "last_success": %s,\n' "$stamp"
-        printf '  "days_since_success": %s,\n' "${days:-null}"
-        printf '  "stale": %s,\n' "$( [[ -n "$days" && "$days" -ge "$STALE_AFTER_DAYS" ]] && echo true || echo false )"
-        printf '  "schedule": %s,\n' "$SCHEDULE_JSON"
-        printf '  "days_since_upgrade_success": %s,\n' "$(days_since_success "$UPGRADE_SUCCESS_FILE" | grep . || echo null)"
-        printf '  "orphans": %s,\n' "$(orphan_count)"
-        printf '  "last_run": '
-        if [[ -f "$LAST_RUN_FILE" ]]; then cat "$LAST_RUN_FILE"; else printf 'null\n'; fi
-        printf '}\n'
-        return 0
-    fi
+cmd_progress() {
+    runstate progress --progress "$PROGRESS_FILE" --lock "$LOCK_FILE" "$@"
+}
 
-    if [[ ! -f "$LAST_RUN_FILE" ]]; then
-        echo "No run recorded yet. Run \`tenon check\` to populate it."
-        return 0
-    fi
+# The user's own arguments follow `--`: the module owns their grammar.
+cmd_history() {
+    runstate history --history "$HISTORY_FILE" -- "$@"
+}
 
-    # One yq call, `|`-delimited: a whitespace delimiter would collapse empty fields.
-    # `changed` is the length of the recorded list, not `.totals.changed`: Ansible
-    # counts a looped task once, so the two would disagree.
-    IFS='|' read -r mode result finished dur changed partial truncated failed_n < <(
-        yq -r '[.mode // "", .result // "", .finished // "", .duration_seconds // "", (.changed | length), .partial // "", .truncated // "", .totals.failed // ""] | join("|")' "$LAST_RUN_FILE" 2>/dev/null
-    ) || true
-
-    echo "Last run:  ${mode:-?} — ${result:-?} at ${finished:-?}${dur:+ (${dur}s)}"
-    # A tag-limited run must not read as a verdict on the whole machine.
-    if [[ "$partial" == "true" ]]; then
-        echo "           (partial run — only part of the configuration was evaluated)"
-    fi
-
-    if [[ "${changed:-0}" -gt 0 ]]; then
-        if [[ "$mode" == "check" ]]; then
-            echo "Drift:     ${changed} task(s) would change:"
-        else
-            echo "Changed:   ${changed} task(s):"
-        fi
-        state_task_list ".changed"
-        [[ "$truncated" == "true" ]] && echo "  … list truncated"
-    else
-        echo "Drift:     none"
-    fi
-
-    if [[ "${failed_n:-0}" -gt 0 ]]; then
-        echo "Failed:    ${failed_n} task(s):"
-        state_task_list ".failed"
-        echo "           Run \`tenon log\` for the detail."
-    fi
-
-    # The detail lives in `tenon orphans`; this is the pointer.
-    local orphan_n
-    orphan_n="$(orphan_count)"
-    if [[ "$orphan_n" -gt 0 ]]; then
-        echo "Orphans:   ${orphan_n} file(s) or package(s) no longer managed but still present"
-        echo "           See \`tenon orphans\`. Nothing is removed unless you confirm it."
-    fi
-
-    # A machine that silently stopped syncing looks healthy until someone checks.
-    if [[ -z "$days" ]]; then
-        echo "Sync:      no successful scheduled run recorded yet"
-    elif [[ "$days" -ge "$STALE_AFTER_DAYS" ]]; then
-        echo "Sync:      STALE — last successful scheduled run was ${days} day(s) ago"
-    else
-        echo "Sync:      ok — last successful scheduled run ${days} day(s) ago"
-    fi
-    # Only once an upgrade has been recorded: a machine without the agent is not nagged.
-    local up_days
-    up_days="$(days_since_success "$UPGRADE_SUCCESS_FILE")"
-    if [[ -n "$up_days" && "$up_days" -ge "$UPGRADE_BEHIND_DAYS" ]]; then
-        echo "Upgrade:   BEHIND — last successful scheduled upgrade was ${up_days} day(s) ago (see \`tenon log --list\`)"
-    fi
+cmd_log() {
+    runstate log --log-dir "$LOG_DIR" -- "$@"
 }
 
 # ─── What this system owns ───────────────────────────────────────────────────
@@ -814,13 +632,6 @@ ORPHANS_PY="$RUNTIME_PY"
 BREW_PREFIX={{ tenon_platform.homebrew_prefix | quote }}
 TRASH_DIR="${BACKUP_REPO_DIR}/trash"
 
-# Stored orphans only: `brew list` is too slow for a command a UI polls.
-orphan_count() {
-    local n
-    n="$(yq -r '(.orphans // [] | length) + (.package_orphans // [] | length) + (.unselected_packages // [] | length)' "$MANIFEST_FILE" 2>/dev/null || true)"
-    if [[ "$n" =~ ^[0-9]+$ ]]; then echo "$n"; else echo 0; fi
-}
-
 cmd_orphans() {
     local sub=list a pw_stdin=0 n_ids=0
     local -a ids=() flags=()
@@ -873,157 +684,6 @@ cmd_orphans() {
     return "$rc"
 }
 
-# ─── Run history ─────────────────────────────────────────────────────────────
-# Answers "when did this machine last apply anything" after run logs are pruned.
-cmd_history() {
-    local n=20 json=0 a
-    for a in "$@"; do
-        if [[ "$a" == --json ]]; then json=1; else n="$a"; fi
-    done
-    [[ "$n" =~ ^[0-9]+$ ]] || { printf '%s\n' "history: expected a number, got '$n'" >&2; return 64; }
-    if [[ $json -eq 1 ]]; then
-        # Each entry keeps its own schema_version: the file is versioned per line.
-        # Only complete lines are kept, so a truncated last line costs that line, not all.
-        local entries=""
-        if [[ -s "$HISTORY_FILE" ]]; then
-            entries="$(tail -n "$n" "$HISTORY_FILE" | sed -n '/^{.*}$/p' | yq ea -p json -o json -I0 '[select(. != null)]')" || return 1
-        fi
-        printf '{"schema": 1, "entries": %s}\n' "${entries:-[]}"
-        return 0
-    fi
-    if [[ ! -f "$HISTORY_FILE" ]]; then
-        echo "No history yet. It is appended to by every run."
-        return 0
-    fi
-
-    # One yq over the whole slice, not one per line.
-    #
-    # `partial` is a plain field, turned into the asterisk by awk: yq has no
-    # if/then/else (see docs/findings.md).
-    {
-        printf '%-26s %-8s %-8s %8s %8s %9s\n' FINISHED MODE RESULT CHANGED FAILED DURATION
-        # HISTORY_TSV_EXPR: kept on one line so check.sh can lift it out and test
-        # it. A broken expression fails silently: the rows vanish.
-        tail -n "$n" "$HISTORY_FILE" \
-            | yq -p json -r '[.finished, .mode, .result, (.partial | tostring), (.changed | tostring), (.failed | tostring), (.duration_seconds | tostring)] | @tsv' \
-            | awk -F'\t' '{
-                mode = $2 ($4 == "true" ? "*" : "")
-                printf "%-26s %-8s %-8s %8s %8s %8ss\n", $1, mode, $3, $5, $6, $7
-              }'
-    }
-    echo
-    echo "* = partial run (narrowed by tags or arguments)"
-}
-
-# ─── Live progress ───────────────────────────────────────────────────────────
-# Seconds without progress before `progress` reports a run as stalled.
-PROGRESS_STALLED_SECONDS=300
-
-# The `current_run` value of `status --json`: null unless the lock is held by a
-# live pid. The progress file only describes the run whose id starts with that
-# pid; in the moment between taking the lock and `launching`, it still holds the
-# previous run, so the fields are null.
-current_run_json() {
-    local pid head last_task='' phase=launching age
-    pid="$(live_lock_pid)" || { echo null; return 0; }
-    head="$(head -n1 "$PROGRESS_FILE" 2>/dev/null || true)"
-    if [[ "$(yq -p json -r '.run_id // ""' <<<"$head" 2>/dev/null)" != "${pid}-"* ]]; then
-        head='{}'
-    fi
-    if [[ "$head" != '{}' && "$(yq -p json -r '.event' <<<"$head" 2>/dev/null)" == start ]]; then
-        phase=running
-        age=$(( $(date +%s) - $(file_mtime "$PROGRESS_FILE" || echo 0) ))
-        [[ "$age" -gt "$PROGRESS_STALLED_SECONDS" ]] && phase=stalled
-        last_task="$(tail -n 20 "$PROGRESS_FILE" \
-            | yq -p json -o json -I0 'select(.event == "task")' 2>/dev/null | tail -n 1)"
-    fi
-    [[ -n "$last_task" ]] || last_task='{}'
-    CR_PID="$pid" CR_PHASE="$phase" CR_N="$(yq -p json '.n // 0' <<<"$last_task" 2>/dev/null)" \
-        CR_TASK="$(yq -p json -r '.task // ""' <<<"$last_task" 2>/dev/null)" \
-        yq -p json -o json -I0 '
-            {"run_id": (.run_id // null), "mode": (.mode // null), "pid": (env(CR_PID) | to_number),
-             "started": (.started // null), "log": (.log // null), "phase": strenv(CR_PHASE),
-             "task": (strenv(CR_TASK) | select(length > 0) // null), "n": (env(CR_N) | to_number),
-             "total": (.total_estimate // null),
-             "indeterminate": ((.total_estimate // null) == null or (env(CR_N) | to_number) > .total_estimate)}' <<<"$head"
-}
-
-# For runs you did not start (09:00 upgrade, 10:00 check): otherwise invisible
-# while they run. Interactive runs print their own progress.
-cmd_progress() {
-    if [[ "${1:-}" == "--json" ]]; then
-        # head/last are null when the file is absent or its line is half-written.
-        local jhead=null jlast=null
-        if [[ -f "$PROGRESS_FILE" ]]; then
-            jhead="$(head -n1 "$PROGRESS_FILE" | yq -p json -o json -I0 2>/dev/null || true)"
-            jlast="$(tail -n1 "$PROGRESS_FILE" | yq -p json -o json -I0 2>/dev/null || true)"
-        fi
-        printf '{"schema": 1, "current_run": %s, "head": %s, "last": %s}\n' \
-            "$(current_run_json)" "${jhead:-null}" "${jlast:-null}"
-        return 0
-    fi
-    if [[ ! -f "$PROGRESS_FILE" ]]; then
-        echo "No run has recorded progress yet."
-        return 0
-    fi
-    local head last head_event mode total last_event result tasks n current
-    head="$(head -n1 "$PROGRESS_FILE")"
-    last="$(tail -n1 "$PROGRESS_FILE")"
-    # Empty fields survive `read` because `|` is not whitespace; a half-written
-    # line leaves them empty. Task goes last: it may hold `|`.
-    IFS='|' read -r head_event mode total < <(yq -r \
-        '[.event, (.mode | tostring), (.total_estimate // 0)] | join("|")' <<<"$head" 2>/dev/null)
-    IFS='|' read -r last_event result tasks n current < <(yq -r \
-        '[.event, (.result // ""), (.tasks | tostring), (.n // 0), (.task // "")] | join("|")' <<<"$last" 2>/dev/null)
-
-    if [[ "$last_event" == "end" && -n "$result" ]]; then
-        printf 'Not running. Last run: %s — %s (%s task(s))\n' "$mode" "$result" "$tasks"
-        return 0
-    fi
-
-    # No end marker does not mean live: the run may have been killed. The lock
-    # tells the two apart.
-    if ! live_lock_pid >/dev/null; then
-        printf 'Not running. The last run (%s) was interrupted at task %s.\n' "$mode" "${n:-0}"
-        return 0
-    fi
-
-    if [[ "$head_event" == "launching" ]]; then
-        printf '%s  starting — syncing layers and fetching the orchestrator\n' "$mode"
-        return 0
-    fi
-
-    local age
-    age=$(( $(date +%s) - $(file_mtime "$PROGRESS_FILE" || echo 0) ))
-    if [[ "$age" -gt "$PROGRESS_STALLED_SECONDS" ]]; then
-        printf 'Stalled — no progress for %sm, at task %s.\n' \
-            "$(( age / 60 ))" "${n:-?}"
-        printf '  last: %s\n' "$current"
-        return 0
-    fi
-
-    if [[ "${total:-0}" -gt 0 ]]; then
-        local pct filled bar i
-        pct=$(( 100 * n / total ))
-        # The estimate is the previous run of this mode, so clamp rather than
-        # render past 100%.
-        [[ "$pct" -gt 100 ]] && pct=100
-        filled=$(( pct / 5 ))
-        # Built a character at a time: printf with no arguments still prints its
-        # format once.
-        bar=""
-        for (( i = 0; i < 20; i++ )); do
-            if (( i < filled )); then bar+="#"; else bar+="."; fi
-        done
-        printf '%s  [%s] %s%%  %s/%s\n' "$mode" "$bar" "$pct" "$n" "$total"
-    else
-        # First run of a mode has no previous run to size against.
-        printf '%s  task %s (no estimate yet — needs one completed run of this mode)\n' \
-            "$mode" "$n"
-    fi
-    printf '  now: %s\n' "$current"
-}
-
 # ─── Machine declaration backup ──────────────────────────────────────────────
 # Lives in scripts/tenon-machine: bootstrap.sh needs the same operations
 # before this template is deployed. Same split as tenon-layers.
@@ -1038,37 +698,6 @@ cmd_machine() {
         --repo-dir "$BACKUP_REPO_DIR" \
         --machine-file "$MACHINE_FILE" \
         "$@"
-}
-
-# Log names are `YYYYmmdd-HHMMSS-<mode>.log`, so lexical order is chronological.
-cmd_log() {
-    local arg="${1:-100}" json=0
-    [[ "${2:-}" == "--json" && "$arg" == "--list" ]] && json=1
-    set -- "$LOG_DIR"/*.log
-    if [[ ! -f "$1" ]]; then
-        if [[ $json -eq 1 ]]; then echo '{"schema": 1, "logs": []}'; else echo "No logs yet in $LOG_DIR"; fi
-        return 0
-    fi
-    if [[ "$arg" == "--list" ]]; then
-        if [[ $json -eq 1 ]]; then
-            local f name mode sep=""
-            printf '{"schema": 1, "logs": ['
-            while IFS= read -r f; do
-                name="${f##*/}"
-                mode="${name#*-*-}"
-                printf '%s{"path": %s, "mode": %s}' "$sep" "$(json_str "$f")" "$(json_str "${mode%.log}")"
-                sep=", "
-            done < <(printf '%s\n' "$@" | sort -r)
-            printf ']}\n'
-        else
-            printf '%s\n' "$@" | sort -r
-        fi
-        return 0
-    fi
-    [[ "$arg" =~ ^[0-9]+$ ]] || { printf '%s\n' "log: expected a number, got '$arg'" >&2; return 64; }
-    local latest="${!#}"
-    printf '%s\n\n' "── $latest"
-    tail -n "$arg" "$latest"
 }
 
 # ─── Repository list scaffold ────────────────────────────────────────────────

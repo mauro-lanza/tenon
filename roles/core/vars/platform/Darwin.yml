@@ -21,10 +21,6 @@ tenon_platform:
     uv: /opt/homebrew/bin/uv
   # Rendered into the runner, so it carries only this platform's commands.
   runner:
-    # $1 = path; prints epoch seconds.
-    mtime: stat -f %m "$1"
-    # $1 = a %Y-%m-%dT%H:%M:%S%z stamp; prints epoch seconds.
-    stamp_epoch: date -j -f '%Y-%m-%dT%H:%M:%S%z' "$1" '+%s'
     # $1 = title, $2 = message.
     notify: /usr/bin/osascript -e "display notification \"${2}\" with title \"${1}\""
     # apply never prompts here: casks that need root are reported instead.

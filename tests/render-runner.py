@@ -22,6 +22,9 @@ root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 with open(os.path.join(root, "roles/core/vars/platform", platform + ".yml")) as f:
     profile = yaml.safe_load(f)["tenon_platform"]
 shutil.copytree(os.path.join(root, "roles/core/vars/platform"), os.path.join(t, "platform"), dirs_exist_ok=True)
+# Deployed next to the command, as the cli play does, so every rendered runner can run its read-only commands.
+os.makedirs(os.path.join(t, "bin"), exist_ok=True)
+shutil.copy(os.path.join(root, "scripts/tenon_runstate.py"), os.path.join(t, "bin/tenon_runstate.py"))
 
 # Ansible renders templates with trim_blocks, and provides `quote`.
 env = jinja2.Environment(undefined=jinja2.StrictUndefined, keep_trailing_newline=True, trim_blocks=True)

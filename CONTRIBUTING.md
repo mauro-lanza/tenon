@@ -57,6 +57,7 @@ Extend the tests when you touch what they cover:
   scripted answers can see that class of bug.
 - **`tests/bootstrap-prompts.sh`** — what bootstrap still owns: the hand-offs (layers stage, `tenon setup` with `--answers` forwarded, then the first apply through the rendered `tenon` command: busy 75, failed apply, failed check), the restore offer, checkout detection and the fork override.
 - **`tests/runner.sh`** — the rendered runner with `git`/`ansible-pull`/`brew` stubbed: connectivity retry, run lock, success stamps, `status`, `history`/`log`/`progress`/`version` and their `--json` shapes (compared with the golden outputs in `tests/fixtures/golden/`; `GOLDEN_UPDATE=1` rewrites them, review the diff), `layers new`, `layers lint` through the real module, `orphans`.
+- **`tests/runstate.py`** — the read-only commands' module (`scripts/tenon_runstate.py`) in-process: which run `progress.jsonl` belongs to, the stalled threshold, staleness arithmetic, history rows, the runtime-against-pins rule. `render-runner.py` deploys the module next to a rendered runner.
 - **`tests/{robustness,repositories,logins,upgrade}.yml`** — roles against scratch HOME/repos and a stub `brew`.
 - **`tests/{state,manifest,orphans,truncation,failure,scheduled-agents}.yml`** and `tests/packages-record.yml` —
   the run-state callback and the scheduled-agent lifecycle: what a run records,
@@ -66,7 +67,7 @@ Extend the tests when you touch what they cover:
   layer merge module (`scripts/tenon_machine.py`, as `bootstrap.sh` calls it) and the core role
   over one fixture and compares them field by field; intended differences are listed in the
   script with their reason. It also pins the menu order and the winner of each overlapping id.
-- **`tests/cli-first-run.sh`** — the `cli`-tagged play run for real with no `machine.yml` and no layer cache (what `bootstrap.sh --events` leaves), then `status`, `questions`, `presets`, `layers list|add` and `setup --json --answers` through the command it deployed.
+- **`tests/cli-first-run.sh`** — the `cli`-tagged play run for real with no `machine.yml` and no layer cache (what `bootstrap.sh --events` leaves), then `status`, `version`, `history`, `progress`, `log --list`, `questions`, `presets`, `layers list|add` and `setup --json --answers` through the command it deployed (which includes the `tenon_runstate.py` helper).
 - **`tests/machine-cli.sh`** (with `tests/fixtures/machine-{canonical,legacy}.yml`) — the one `machine.yml` writer and the commands over it, through the rendered runner against a scratch HOME and local git repos: canonical byte-for-byte round-trip, `layers list|add|pin|remove` (rollback, pruning, cache deletion), `questions`, `answer`, `presets`, `capabilities select|deselect`, the `run.lock` refusal (75), and that `tenon-layers` and the module reject the same bad layer entries.
 - **`tests/contract.yml`** — the merge logic. Confirm list vars append, scalar
   vars take the highest-priority value, capability ids collide correctly, and
