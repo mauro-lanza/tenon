@@ -1250,11 +1250,13 @@ cmd_layers() {
     if [[ "$sub" == "sync" || "$sub" == "lint" ]]; then
         has_arg --cache "${args[@]+"${args[@]}"}" || [[ -z "$LAYER_CACHE" ]] \
             || args=(--cache "$LAYER_CACHE" "${args[@]+"${args[@]}"}")
+    fi
+    if [[ "$sub" == "sync" ]]; then
         has_arg --manifest "${args[@]+"${args[@]}"}" || [[ ! -f "$MACHINE_FILE" ]] \
             || args=(--manifest "$MACHINE_FILE" "${args[@]+"${args[@]}"}")
     fi
 
-    # Lint also checks this machine's own selections, unless pointed at one layer.
+    # Lint also takes this machine's layer order and checks its selections, unless pointed at one layer.
     if [[ "$sub" == "lint" && -f "$MACHINE_FILE" ]]; then
         has_arg --layer "${args[@]+"${args[@]}"}" || has_arg --machine "${args[@]+"${args[@]}"}" \
             || args+=(--machine "$MACHINE_FILE")

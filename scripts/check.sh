@@ -1236,15 +1236,18 @@ for expect in \
     "capability 'badplatforms' platforms: must be a non-empty list" \
     "requires cycle: cyc-a -> cyc-b -> cyc-a" \
     "question 'yesno' value yes is unquoted" \
-    "question 'yesno' value 1.50 is unquoted"
+    "question 'yesno' value 1.50 is unquoted" \
+    "question 'yesno' value 012 is unquoted" \
+    "question 'yesno' value 1_000 is unquoted" \
+    "question 'yesno' value 1:30 is unquoted"
 do
     if ! grep -qF "$expect" <<<"$lint_out"; then
         echo "ERROR: linter did not report: $expect" >&2
         exit 1
     fi
 done
-echo "  ok  all 23 broken references rejected"
-for unflagged in "value no is unquoted" "value 2.50 is unquoted" "value fine is unquoted"; do
+echo "  ok  all 26 broken references rejected"
+for unflagged in "value no is unquoted" "value 2.50 is unquoted" "value fine is unquoted" "value 42 is unquoted" "value 010 is unquoted"; do
     if grep -qF "$unflagged" <<<"$lint_out"; then
         echo "ERROR: the linter flagged a quoted or plain string: $unflagged" >&2
         exit 1
@@ -1259,6 +1262,51 @@ if [[ "$malformed_count" -ne 1 ]]; then
     exit 1
 fi
 echo "  ok  malformed YAML reported once"
+
+# Layer order comes from machine.yml: the higher layer's declaration of an id replaces the lower one's,
+# platforms included, and the override is noted, not warned about.
+order_out="$(./scripts/tenon-layers lint --cache "$PWD/tests/fixtures/lint-order/cache" --machine tests/fixtures/lint-order/machine.yml 2>&1)" && {
+    echo "ERROR: lint accepted a capability that its winning layer leaves offerable nowhere" >&2
+    exit 1
+}
+for expect in \
+    "capability 'y' is offerable on no platform" \
+    "capability 'x' from low is overridden by high" \
+    "question 'q' from low is overridden by high"
+do
+    [[ "$order_out" == *"$expect"* ]] || { echo "ERROR: ordered lint did not report: $expect: $order_out" >&2; exit 1; }
+done
+unordered_out="$(./scripts/tenon-layers lint --cache "$PWD/tests/fixtures/lint-order/cache" 2>&1)" || true
+[[ "$unordered_out" == *"layer order is unknown"* && "$unordered_out" != *"is overridden by"* && "$unordered_out" != *"offerable on no platform"* ]] \
+    || { echo "ERROR: lint without --machine did not say the order is unknown, noted overrides, or judged an ambiguous id's platforms: $unordered_out" >&2; exit 1; }
+echo "  ok  machine.yml orders the layers: winner's platforms, override notes; without it the order is reported unknown and shared ids skip the platform check"
+
+# An explicit null or false schema_version is refused, by lint and by the sync check alike.
+for version in null false; do
+    layer_dir="$(mktemp -d "$TENON_TMP/schema.XXXXXX")"
+    printf 'name: sv\nschema_version: %s\n' "$version" > "$layer_dir/layer.yml"
+    check_out="$("$TENON_PY" scripts/tenon_machine.py check-layer sv "$layer_dir" --schema-version 2 2>&1)" && {
+        echo "ERROR: check-layer accepted schema_version: $version" >&2
+        exit 1
+    }
+    lint_sv_out="$(./scripts/tenon-layers lint --layer "$layer_dir" 2>&1)" && {
+        echo "ERROR: lint accepted schema_version: $version" >&2
+        exit 1
+    }
+    [[ "$check_out" == *"non-integer schema_version: '$version'"* && "$lint_sv_out" == *"non-integer schema_version: '$version'"* ]] \
+        || { echo "ERROR: schema_version: $version rejected for the wrong reason: $check_out / $lint_sv_out" >&2; exit 1; }
+done
+echo "  ok  an explicit null or false schema_version is rejected"
+
+# A malformed `requires` or `platforms` is a lint error naming the capability, never a traceback.
+shape_out="$(./scripts/tenon-layers lint --layer "$PWD/tests/fixtures/lint-shape" 2>&1)" && {
+    echo "ERROR: lint accepted a list requires and a scalar platforms" >&2
+    exit 1
+}
+[[ "$shape_out" == *"capability 'multi' requires: must be a single capability id"* \
+    && "$shape_out" == *"capability 'scalar' platforms: must be a non-empty list"* && "$shape_out" != *Traceback* ]] \
+    || { echo "ERROR: malformed requires/platforms reported wrongly: $shape_out" >&2; exit 1; }
+echo "  ok  malformed requires and platforms are reported by lint"
 }
 
 # The highest supported layer schema_version is stated in three places that
@@ -1380,33 +1428,6 @@ for platform in Darwin Linux; do
     fi
 done
 echo "  ok  bootstrap.sh and the platform profiles agree"
-
-echo "==> Lint platform list agreement"
-lp_profiles="$(for f in roles/core/vars/platform/*.yml; do basename "$f" .yml; done | sort | tr '\n' ' ')"
-lp_lint="$(sed -n 's/^LINT_PLATFORMS="\(.*\)"$/\1/p' scripts/tenon-layers | tr ' ' '\n' | sort | tr '\n' ' ')"
-if [[ -z "$lp_lint" || "$lp_profiles" != "$lp_lint" ]]; then
-    echo "ERROR: LINT_PLATFORMS ('$lp_lint') disagrees with the platform profiles ('$lp_profiles')" >&2
-    exit 1
-fi
-echo "  ok  lint knows every platform profile"
-
-lm_profiles="$(yq -r '.tenon_platform.package_managers | keys | .[]' roles/core/vars/platform/*.yml | sort -u | tr '\n' ' ')"
-lm_lint="$(sed -n 's/^LINT_MANAGERS="\(.*\)"$/\1/p' scripts/tenon-layers | tr ' ' '\n' | sort | tr '\n' ' ')"
-if [[ -z "$lm_lint" || "$lm_profiles" != "$lm_lint" ]]; then
-    echo "ERROR: LINT_MANAGERS ('$lm_lint') disagrees with the profiles' package managers ('$lm_profiles')" >&2
-    exit 1
-fi
-echo "  ok  lint knows every package manager"
-
-for platform in Darwin Linux; do
-    pm_profile="$(yq -r '.tenon_platform.package_managers | keys | .[]' "roles/core/vars/platform/$platform.yml" | tr '\n' ' ')"
-    pm_lint="$(sed -n "s/^MANAGERS_$platform=\"\(.*\)\"\$/\1/p" scripts/tenon-layers | tr ' ' '\n' | grep -v '^$' | tr '\n' ' ')"
-    if [[ -z "$pm_lint" ]] || [[ "$(tr ' ' '\n' <<<"$pm_profile" | sort | tr '\n' ' ')" != "$(tr ' ' '\n' <<<"$pm_lint" | sort | tr '\n' ' ')" ]]; then
-        echo "ERROR: MANAGERS_$platform ('$pm_lint') disagrees with the $platform profile ('$pm_profile')" >&2
-        exit 1
-    fi
-done
-echo "  ok  capability platforms follow each profile's package managers"
 }
 
 # A gate, not an advisory: .ansible-lint waives the two rules that contradict

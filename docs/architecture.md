@@ -213,8 +213,8 @@ merge module), `capabilities
 select` (exit 64) and `lint` (a capability offerable nowhere, or a preset naming
 one) all use it; apply only warns about a selected capability that is not
 offerable (`tenon_unofferable_selections`), the backstop for a hand-edited
-`machine.yml` or an `--answers` file. Lint still derives it in bash
-(`PLATFORMS_EXPR`, `MANAGERS_<platform>`, kept equal to the profiles by `check.sh`) until it moves to the module.
+`machine.yml` or an `--answers` file. Lint judges the winning layer's declaration
+of each id too, not a union across layers.
 
 Derivation was chosen over a layer-declared platform list because a declared list
 is one more string that can be wrong, and the failure is the same silent "found
@@ -407,11 +407,23 @@ with the last write winning, and keep the registry complete.
 every intended difference.
 
 The module reads YAML with PyYAML, as Ansible does, so it follows YAML 1.1: an
-unquoted `yes`/`no`/`on`/`off` is a bool and `1.50` is `1.5`. `tenon-layers lint`
-warns about such unquoted question values and defaults. A `requires` cycle is
+unquoted `yes`/`no`/`on`/`off` is a bool and `1.50` is `1.5`. A `requires` cycle is
 an error: `tenon_machine.py merged` fails on one among the offerable
-capabilities, and `tenon_machine.py cycles` (run by lint with the runtime's
-Python, the winning layer's `requires` over every capability) on any.
+capabilities, and lint on any.
+
+**Lint.** `tenon_machine.py lint` (run by `tenon-layers lint`, the only bash
+left besides the git sync) checks every id reference and shape rule a layer can get
+silently wrong, on the same registry: ids resolve across all layers, a capability
+(or a preset naming one) offerable nowhere is an error, and unquoted question
+values that YAML 1.1 reads as a bool or number are a note. `--layer DIR` judges one
+layer alone (unresolved ids are then notes). `--cache DIR --machine FILE` judges the
+layers machine.yml lists, lowest priority first (a tie goes to the later entry, as
+at runtime), and also checks its `selected_capabilities`; a layer in the cache but
+not in machine.yml is not read. Overriding an id in a lower layer is how layers are
+meant to combine, so it is a note (`capability 'x' from a is overridden by b`),
+never a warning. Without `--machine`, `--cache` reads the layers by name, which
+fixes which declaration wins but is not a priority order, so it says so once and
+notes no overrides.
 
 `tenon setup --answers <file>` (which `bootstrap.sh --answers <file>` passes
 through) skips every prompt and takes the whole preference set from a file with

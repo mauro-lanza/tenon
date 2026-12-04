@@ -1,0 +1,2 @@
+capabilities:
+  - {id: x, desc: "pacman only, replaces low's", packages: {pacman: a}}

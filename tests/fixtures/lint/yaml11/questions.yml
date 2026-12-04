@@ -8,3 +8,8 @@ questions:
       - {value: 1.50}
       - {value: "2.50"}
       - {value: fine}
+      - {value: 012}
+      - {value: 1_000}
+      - {value: 1:30}
+      - {value: 42}
+      - {value: "010"}

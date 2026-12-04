@@ -1,0 +1,3 @@
+capabilities:
+  - {id: x, desc: "on both platforms", packages: {brew: a, pacman: a}}
+  - {id: y, desc: "brew only, requires x", packages: {brew: b}, requires: x}

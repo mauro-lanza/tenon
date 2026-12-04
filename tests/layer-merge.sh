@@ -223,9 +223,10 @@ for shape in "listreq|multi|requires" "scalarplat|bare|platforms"; do
         || { echo "ERROR: a malformed $field was reported wrongly: $shape_out" >&2; exit 1; }
 done
 echo "  ok  a malformed requires or platforms fails with the layer, id and field, not a traceback"
-"$PY" scripts/tenon_machine.py cycles "$FIXTURE/cache/low" "$FIXTURE/cache/mid" "$FIXTURE/cache/high" \
-    || { echo "ERROR: the winning layers' requires have no cycle, but cycles reported one" >&2; exit 1; }
-echo "  ok  cycles reads the winning layer's requires"
+lint_out="$("$PY" scripts/tenon_machine.py lint --schema-version 2 --cache "$FIXTURE/cache" --machine "$FIXTURE/machine.yml" 2>&1 || true)"
+[[ "$lint_out" != *"requires cycle"* ]] \
+    || { echo "ERROR: the winning layers' requires have no cycle, but lint reported one: $lint_out" >&2; exit 1; }
+echo "  ok  lint reads the winning layer's requires"
 
 # A manifest without layers is an empty menu; a layer without a priority is a clear error.
 merged_module "$FIXTURE/machine-nolayers.yml" > "$WORK/nolayers.json" || { echo "ERROR: the module failed on a manifest without layers" >&2; exit 1; }

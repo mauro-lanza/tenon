@@ -128,6 +128,13 @@ and counts every option of a select, including ones this platform hides. `questi
 reports the stored `answer`, `null` while the default applies. `presets` is a
 read-only prefill and is never stored. Without `--json` each prints one line per item.
 
+`tenon layers lint` checks that every id reference in the layers resolves (see "Lint"
+in `architecture.md`). It reads the cache and `machine.yml` the CLI passes, so layers
+are taken in priority order and an id one layer overrides in another is noted;
+`--layer DIR` lints one directory alone, `--cache DIR` without `--machine FILE` reads
+the layers by name and says the order is unknown. It exits 1 when it finds an error
+(notes never fail it).
+
 `add`, `pin`, `remove`, `answer` and `capabilities select|deselect` write
 `machine.yml` and take `run.lock` (busy: 75); the others do not. A write replaces
 the file atomically (mode 0600; a symlinked `machine.yml` is written through, the

@@ -75,16 +75,19 @@ Extend the tests when you touch what they cover:
   `schema_version`, malformed `capabilities.yml`). These assert a bad layer is
   *rejected for the stated reason*, so a guard cannot silently degrade into a
   no-op that still looks like a passing suite.
-- **`tests/fixtures/lint/`** — the layer linter (also the `cycle` and `yaml11` layers). Capabilities, questions and
+- **`tests/fixtures/lint/`** — the layer linter (also the `cycle` and `yaml11` layers; `lint-order/` and `lint-shape/` cover machine.yml ordering and malformed `requires`/`platforms`). Capabilities, questions and
   presets refer to each other by id, and every such reference fails *silently*
   when wrong: a preset naming a capability that does not exist simply selects
   nothing. Each broken reference in the fixture must be reported by name.
 
-Lint your own layers after editing them:
+Lint your own layers after editing them (one layer alone, or the stack in the order `machine.yml` gives):
 
 ```bash
-tenon layers lint --cache ~/.local/share/tenon/layers
+tenon layers lint --cache ~/.local/share/tenon/layers --machine ~/.config/tenon/machine.yml
+./scripts/tenon-layers lint --layer ../tenon-layer-work
 ```
+
+`tenon layers lint` passes the cache and `machine.yml` itself. Without `--machine`, `--cache` reads the layers by name and notes no overrides.
 
 Every `shell_config_files` key must resolve to `files/<key>` or `templates/<key>.j2` (in the linted layer, or anywhere in the stack with `--cache`).
 

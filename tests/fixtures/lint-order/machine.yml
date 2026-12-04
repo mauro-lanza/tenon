@@ -1,0 +1,5 @@
+---
+layers:
+  - {name: high, priority: 20, repo: r}
+  - {name: low, priority: 10, repo: r}
+selected_capabilities: []

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read and write machine.yml, ask the setup questions, and merge the layers' capabilities, questions and presets.
+"""Read and write machine.yml, ask the setup questions, merge the layers' capabilities, questions and presets, and lint them.
 
 Run with the pinned runtime's Python (PyYAML ships with ansible-core, which reads the same YAML 1.1).
 Output is JSON on stdout; an error is a message on stderr and a non-zero exit (64 for a bad argument or value).
@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from collections import Counter
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, NoReturn
@@ -33,6 +34,17 @@ LAYER_KEYS = ("name", "repo", "priority", "ref")
 MACHINE_KEYS = ("layers", "answers", "selected_capabilities")
 PLAIN_KEY = re.compile(r"[A-Za-z][A-Za-z0-9._-]*")
 YAML_WORDS = {"y", "n", "yes", "no", "on", "off", "true", "false", "null"}
+BOOL_TAG, FLOAT_TAG, INT_TAG, STR_TAG = (f"tag:yaml.org,2002:{kind}" for kind in ("bool", "float", "int", "str"))
+PLAIN_DECIMAL = re.compile(r"[-+]?(0|[1-9][0-9]*)")
+YAML11_BOOL = re.compile(r"y|Y|yes|Yes|YES|n|N|no|No|NO|on|On|ON|off|Off|OFF")
+UV_TEMPLATE = re.compile(r"\{\{[^}]*\}\}")
+UV_SPEC = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*(@\S+)?|/\S*")
+REMOVED_CAPABILITY_KEYS = ("type", "tap", "manager")
+# Layer vars no role reads any more (renamed by the package unification); a layer still setting one would silently install nothing.
+REMOVED_VARS = (
+    "homebrew_baseline_formulae", "homebrew_baseline_casks", "homebrew_baseline_taps", "homebrew_adopt_casks", "homebrew_update",
+    "upgrade_casks_exclude", "upgrade_casks_greedy", "packages_pacman_baseline", "packages_aur_baseline", "packages_flatpak_baseline",
+)
 # Intentionally not bootstrap.sh's old dated header: a fixed text keeps a rewrite of an unchanged declaration a no-op.
 HEADER = """---
 # This machine's declaration, written by tenon. Change it with `tenon layers`, `tenon answer` and `tenon capabilities`.
@@ -216,9 +228,20 @@ def layer_dirs_by_priority(manifest: Path, cache: Path) -> list[Path]:
     return [cache / layer.name for layer in reversed(sorted(layers, key=lambda layer: layer.priority))]
 
 
+def merge_entries(layers: list[tuple[str, list[Any]]]) -> list[dict[str, Any]]:
+    """Entries from each named layer (highest priority first), the first to declare an id winning wholesale."""
+    merged: dict[str, dict[str, Any]] = {}
+    for name, entries in layers:
+        for entry in entries:
+            if not isinstance(entry, dict) or not entry.get("id"):
+                continue
+            merged.setdefault(str(entry["id"]), {**entry, "id": str(entry["id"]), "layer": name})
+    return list(merged.values())
+
+
 def merge_layer_file(layers: list[Path], filename: str, key: str) -> list[dict[str, Any]]:
     """Entries of `key` from each layer's `filename` (highest priority first), the first to declare an id winning wholesale."""
-    merged: dict[str, dict[str, Any]] = {}
+    documents: list[tuple[str, list[Any]]] = []
     for layer in layers:
         path = layer / filename
         if not path.is_file():
@@ -228,12 +251,8 @@ def merge_layer_file(layers: list[Path], filename: str, key: str) -> list[dict[s
         except yaml.YAMLError:
             print(f"Layer '{layer.name}' has an invalid {filename} - skipping it.", file=sys.stderr)
             continue
-        entries = document.get(key) if isinstance(document, dict) else None
-        for entry in entries or []:
-            if not isinstance(entry, dict) or not entry.get("id"):
-                continue
-            merged.setdefault(str(entry["id"]), {**entry, "id": str(entry["id"]), "layer": layer.name})
-    return list(merged.values())
+        documents.append((layer.name, (document.get(key) if isinstance(document, dict) else None) or []))
+    return merge_entries(documents)
 
 
 def layers_script_env() -> dict[str, str]:
@@ -241,32 +260,40 @@ def layers_script_env() -> dict[str, str]:
     return {**os.environ, "TENON_RUNTIME_PY": sys.executable, "TENON_MACHINE_MODULE": str(Path(__file__).resolve())}
 
 
-def platform_managers() -> dict[str, set[str]]:
-    """Each platform's package managers, from its profile."""
+def platform_managers() -> dict[str, tuple[str, ...]]:
+    """Each platform's package managers in profile order, from its profile."""
     if not PLATFORM_DIR.is_dir():
         raise MachineError(f"the platform profiles are missing at {PLATFORM_DIR}; run `tenon apply --tags cli`")
     return {
-        profile.stem: set(yaml.safe_load(profile.read_text(encoding="utf-8"))["tenon_platform"]["package_managers"])
+        profile.stem: tuple(yaml.safe_load(profile.read_text(encoding="utf-8"))["tenon_platform"]["package_managers"])
         for profile in sorted(PLATFORM_DIR.glob("*.yml"))
     }
 
 
-def check_capability_shape(capability: dict[str, Any]) -> None:
-    """`requires` is one id and `platforms` a list; anything else would be matched or derived wrongly, so it is refused where it enters."""
+def capability_shape_problem(capability: dict[str, Any]) -> str | None:
+    """Why `requires` is not one id or `platforms` not a list; either would be matched or derived wrongly."""
     for field, kind, wanted in (("requires", str, "an id"), ("platforms", list, "a list")):
         value = capability.get(field)
         if value is not None and not isinstance(value, kind):
-            raise MachineError(f"Layer '{capability['layer']}' capability '{capability['id']}': {field} must be {wanted}, got {value!r}")
+            return f"{field} must be {wanted}, got {value!r}"
+    return None
 
 
-def capability_platforms(capability: dict[str, Any], managers: dict[str, set[str]]) -> list[str]:
+def check_capability_shape(capability: dict[str, Any]) -> None:
+    """Refuse a malformed capability where it enters the registry."""
+    problem = capability_shape_problem(capability)
+    if problem:
+        raise MachineError(f"Layer '{capability['layer']}' capability '{capability['id']}': {problem}")
+
+
+def capability_platforms(capability: dict[str, Any], managers: dict[str, tuple[str, ...]]) -> list[str]:
     """A declared `platforms:`, else those whose managers its packages use, plus every platform for extensions and each config entry's platform; none of these means all."""
     declared = capability.get("platforms")
     if isinstance(declared, list):
         return declared
     packages = capability.get("packages")
     used = set(packages) if isinstance(packages, dict) else set()
-    found = {platform for platform, owned in managers.items() if used & owned}
+    found = {platform for platform, owned in managers.items() if used.intersection(owned)}
     if capability.get("extensions"):
         found |= set(managers)
     config = capability.get("config")
@@ -318,12 +345,16 @@ def capability_registry(manifest: Path, cache: Path, platform: str, homebrew_pre
     return rows
 
 
-def registry(args: argparse.Namespace) -> None:
+def read_registry(args: argparse.Namespace) -> list[dict[str, Any]]:
     if not args.manifest.is_file():
         raise MachineError(f"Layer manifest does not exist: {args.manifest}")
     if not args.cache.is_dir():
         raise MachineError(f"No layer cache at: {args.cache}; run `tenon layers sync`")
-    print(json.dumps({"schema": SCHEMA, "capabilities": capability_registry(args.manifest, args.cache, args.platform, args.homebrew_prefix)}))
+    return capability_registry(args.manifest, args.cache, args.platform, args.homebrew_prefix)
+
+
+def registry(args: argparse.Namespace) -> None:
+    print(json.dumps({"schema": SCHEMA, "capabilities": read_registry(args)}))
 
 
 def is_present(adopt_if_present: str, home: Path, homebrew_prefix: str) -> bool:
@@ -451,13 +482,327 @@ def merged(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
-def cycles(args: argparse.Namespace) -> None:
-    """Fail on a `requires` cycle in the capabilities of every layer, offerable on any platform or not."""
-    capabilities = [
-        {"id": c["id"], "requires": text(c.get("requires"))}
-        for c in merge_layer_file(list(reversed(args.layers)), "capabilities.yml", "capabilities")
-    ]
-    fail_on_requires_cycle(capabilities)
+def lint_capability_label(layer_name: str, capability: dict[str, Any]) -> str:
+    return f"[{layer_name}] capability '{capability.get('id')}'"
+
+
+@dataclass(frozen=True)
+class LintLayer:
+    path: Path
+    capabilities: list[dict[str, Any]]
+    questions: list[dict[str, Any]]
+    presets: list[dict[str, Any]]
+    vars_files: list[tuple[str, Any]]
+    invalid: frozenset[Path]
+
+    @property
+    def name(self) -> str:
+        return self.path.name
+
+
+@dataclass
+class LintReport:
+    single_layer: bool
+    errors: int = 0
+
+    def error(self, message: str) -> None:
+        print(f"  ERROR: {message}", file=sys.stderr)
+        self.errors += 1
+
+    def note(self, message: str) -> None:
+        print(f"  note:  {message}")
+
+    def unresolved(self, message: str) -> None:
+        """An id that resolves nowhere is certainly wrong only with every layer in view; one layer alone may rely on another."""
+        if self.single_layer:
+            self.note(f"{message} (unresolved here; may resolve against another layer)")
+        else:
+            self.error(message)
+
+
+def mapping_entries(document: Any, key: str) -> list[dict[str, Any]]:
+    value = document.get(key) if isinstance(document, dict) else None
+    return [entry for entry in value if isinstance(entry, dict)] if isinstance(value, list) else []
+
+
+def strings(value: Any) -> list[str]:
+    return [str(item) for item in value] if isinstance(value, list) else []
+
+
+def read_layer_yaml(path: Path, report: LintReport, invalid: set[Path]) -> Any:
+    """A layer file's data; None when it is absent or malformed, which is reported once here so nothing downstream repeats it."""
+    if not path.is_file():
+        return None
+    try:
+        return yaml.safe_load(path.read_text(encoding="utf-8"))
+    except yaml.YAMLError:
+        report.error(f"{path.parent.name}/{path.name} is not valid YAML")
+        invalid.add(path)
+        return None
+
+
+def schema_problem(name: str, document: Any, supported: int) -> str | None:
+    """Why a layer's schema_version is unusable; an absent key means 1, an explicit null or false is refused."""
+    version = document.get("schema_version", 1) if isinstance(document, dict) else 1
+    if isinstance(version, str) and re.fullmatch(r"[0-9]+", version):
+        version = int(version)
+    if isinstance(version, bool) or not isinstance(version, int):
+        return f"Layer '{name}' has a non-integer schema_version: '{json.dumps(version)}'"
+    if version != supported:
+        return f"Layer '{name}' requires schema_version {version}, but this orchestrator supports {supported}"
+    return None
+
+
+def check_synced_layer(args: argparse.Namespace) -> None:
+    """Fail unless a synced layer directory has a layer.yml named for its manifest entry and on the supported schema_version."""
+    path = args.directory / "layer.yml"
+    if not path.is_file():
+        raise MachineError(f"Layer '{args.name}' is missing layer.yml")
+    try:
+        document = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except yaml.YAMLError as error:
+        raise MachineError(f"Layer '{args.name}' layer.yml is not valid YAML") from error
+    declared_name = document.get("name") if isinstance(document, dict) else None
+    if str(declared_name or "") != args.name:
+        raise MachineError(f"Layer '{args.name}' layer.yml name is '{declared_name or ''}'")
+    problem = schema_problem(args.name, document, args.schema_version)
+    if problem:
+        raise MachineError(problem)
+
+
+def load_lint_layer(path: Path, supported_schema: int, platforms: dict[str, tuple[str, ...]], report: LintReport) -> LintLayer:
+    """Read one layer's files, reporting a missing layer.yml, a wrong schema, malformed YAML, platform-less vars files and repeated ids."""
+    name = path.name
+    invalid: set[Path] = set()
+    layer_document = read_layer_yaml(path / "layer.yml", report, invalid)
+    if not (path / "layer.yml").is_file():
+        report.error(f"[{name}] is missing layer.yml")
+    elif path / "layer.yml" not in invalid:
+        problem = schema_problem(name, layer_document, supported_schema)
+        if problem:
+            report.error(problem)
+    documents = {stem: read_layer_yaml(path / f"{stem}.yml", report, invalid) for stem in ("capabilities", "questions", "vars", "presets")}
+    vars_files: list[tuple[str, Any]] = [("vars.yml", documents["vars"])]
+    for file in sorted((path / "vars").glob("*.yml")):
+        vars_files.append((f"vars/{file.name}", read_layer_yaml(file, report, invalid)))
+        if file.stem not in platforms:
+            report.error(f"[{name}] vars/{file.name} names no platform (expected one of: {' '.join(platforms)})")
+    layer = LintLayer(
+        path, mapping_entries(documents["capabilities"], "capabilities"), mapping_entries(documents["questions"], "questions"),
+        mapping_entries(documents["presets"], "presets"), vars_files, frozenset(invalid),
+    )
+    for kind, entries in (("capability", layer.capabilities), ("question", layer.questions)):
+        ids = [str(entry["id"]) for entry in entries if entry.get("id") is not None]
+        repeated = sorted({i for i in ids if ids.count(i) > 1})
+        if repeated:
+            report.error(f"[{name}] {kind} id declared twice in this layer: {' '.join(repeated)}")
+    return layer
+
+
+def yaml_child(node: yaml.Node | None, key: str) -> yaml.Node | None:
+    if isinstance(node, yaml.MappingNode):
+        for key_node, value_node in node.value:
+            if isinstance(key_node, yaml.ScalarNode) and key_node.value == key:
+                return value_node
+    return None
+
+
+def yaml_items(node: yaml.Node | None) -> list[yaml.Node]:
+    return list(node.value) if isinstance(node, yaml.SequenceNode) else []
+
+
+def is_ambiguous_scalar(node: yaml.Node | None) -> bool:
+    """An unquoted scalar that YAML 1.1 reads as a bool, float or non-decimal integer, which YAML 1.2 reads differently or not as a number."""
+    return (
+        isinstance(node, yaml.ScalarNode) and node.style is None
+        and (
+            node.tag == FLOAT_TAG
+            or (node.tag in (BOOL_TAG, STR_TAG) and bool(YAML11_BOOL.fullmatch(node.value)))
+            or (node.tag == INT_TAG and not PLAIN_DECIMAL.fullmatch(node.value))
+        )
+    )
+
+
+def ambiguous_question_values(path: Path) -> list[tuple[str, str]]:
+    """(question id, text) of each unquoted default or option value that is ambiguous; needs the node style, which loading discards."""
+    found = []
+    for question in yaml_items(yaml_child(yaml.compose(path.read_text(encoding="utf-8")), "questions")):
+        question_id = yaml_child(question, "id")
+        candidates = [yaml_child(question, "default")] + [yaml_child(option, "value") for option in yaml_items(yaml_child(question, "options"))]
+        found += [(question_id.value if isinstance(question_id, yaml.ScalarNode) else "null", node.value) for node in candidates if is_ambiguous_scalar(node)]
+    return found
+
+
+def check_lint_layer(layer: LintLayer, layers: list[LintLayer], capability_ids: set[str], question_ids: set[str],
+                platforms: dict[str, tuple[str, ...]], report: LintReport) -> None:
+    """Every cross-reference and shape rule for one layer; an id is resolved against all `layers`, as at runtime."""
+    name = layer.name
+    managers = list(dict.fromkeys(manager for owned in platforms.values() for manager in owned))
+    platform_names = " or ".join(platforms)
+    capabilities = layer.capabilities
+
+    def resolves(key: Any) -> bool:
+        return any((other.path / "files" / str(key)).exists() or (other.path / "templates" / f"{key}.j2").exists() for other in layers)
+
+    for c in capabilities:
+        required = c.get("requires")
+        if required and not isinstance(required, str):
+            report.error(f"{lint_capability_label(name, c)} requires: must be a single capability id")
+        elif required and required not in capability_ids:
+            report.unresolved(f"[{name}] capability requires '{required}', which no layer declares")
+    for c in capabilities:
+        for key in c:
+            if key in REMOVED_CAPABILITY_KEYS:
+                report.error(f"{lint_capability_label(name, c)} uses removed key '{key}:' (see packages:/extensions: in the example layer)")
+    for c in capabilities:
+        for key in c:
+            if key in ("packages", "extensions") and not isinstance(c[key], dict):
+                report.error(f"{lint_capability_label(name, c)} {key}: must be a mapping of manager -> names")
+    for c in capabilities:
+        if isinstance(c.get("packages"), dict):
+            for manager, names in c["packages"].items():
+                if manager not in managers or not isinstance(names, str):
+                    report.error(f"{lint_capability_label(name, c)} packages: key '{manager}' must be one of {' '.join(managers)}, with a string value")
+    for c in capabilities:
+        if isinstance(c.get("packages"), dict) and isinstance(c["packages"].get("uv"), str):
+            for spec in UV_TEMPLATE.sub("/x", c["packages"]["uv"]).split(" "):
+                if spec and not UV_SPEC.fullmatch(spec):
+                    report.error(f"{lint_capability_label(name, c)} packages: uv spec '{spec}' must be a bare PyPI name, name@url or an absolute directory")
+    config_rules = (
+        (lambda entry: not ("src" in entry and "dest" in entry), "has a config: entry missing src: or dest:"),
+        (lambda entry: "mode" in entry, "config: uses mode: -- replaced by 'executable: true'"),
+        (lambda entry: "executable" in entry and not isinstance(entry["executable"], bool), "config: has a non-boolean executable:"),
+        (lambda entry: "platform" in entry and not (isinstance(entry["platform"], str) and entry["platform"] in platforms),
+         f"config: has a platform: that is not {platform_names}"),
+    )
+    for broken, problem in config_rules:
+        for c in capabilities:
+            if any(broken(entry) for entry in mapping_entries(c, "config")):
+                report.error(f"{lint_capability_label(name, c)} {problem}")
+    for c in capabilities:
+        listed = c.get("platforms")
+        if "platforms" in c and not (isinstance(listed, list) and listed and all(isinstance(p, str) and p in platforms for p in listed)):
+            report.error(f"{lint_capability_label(name, c)} platforms: must be a non-empty list of {platform_names}")
+    for c in capabilities:
+        for entry in mapping_entries(c, "config"):
+            if entry.get("src") is not None and not resolves(entry["src"]):
+                report.unresolved(f"[{name}] config src '{entry['src']}' matches no files/{entry['src']} or templates/{entry['src']}.j2")
+    for file_name, document in layer.vars_files:
+        for entry in mapping_entries(document, "shell_config_files"):
+            if entry.get("key") is not None and not resolves(entry["key"]):
+                report.unresolved(f"[{name}] shell_config_files key '{entry['key']}' matches no files/{entry['key']} or templates/{entry['key']}.j2")
+        for var in document if isinstance(document, dict) else []:
+            if var in REMOVED_VARS:
+                report.error(f"[{name}] {file_name} sets '{var}', which no role reads any more (see packages_baseline in the example layer)")
+    for preset in layer.presets:
+        for capability in strings(preset.get("capabilities")):
+            if capability not in capability_ids:
+                report.unresolved(f"[{name}] preset selects capability '{capability}', which no layer declares")
+    for preset in layer.presets:
+        answers = preset.get("answers")
+        for question in answers if isinstance(answers, dict) else []:
+            if str(question) not in question_ids:
+                report.unresolved(f"[{name}] preset answers question '{question}', which no layer declares")
+    for question in layer.questions:
+        for option in mapping_entries(question, "options"):
+            for capability in strings(option.get("implies")):
+                if capability not in capability_ids:
+                    report.unresolved(f"[{name}] question implies capability '{capability}', which no layer declares")
+    questions_path = layer.path / "questions.yml"
+    if questions_path.is_file() and questions_path not in layer.invalid:
+        for question_id, value in ambiguous_question_values(questions_path):
+            report.note(f"[{name}] question '{question_id}' value {value} is unquoted; YAML 1.1 reads it as a bool or number, so quote it")
+
+
+def note_overrides(layers: list[LintLayer], report: LintReport) -> None:
+    """Overriding an id is how layers are meant to combine, so it is a note; `layers` run from lowest to highest priority."""
+    for kind, entries_of in (("capability", lambda layer: layer.capabilities), ("question", lambda layer: layer.questions)):
+        declared_in: dict[str, list[str]] = {}
+        for layer in layers:
+            for entry_id in dict.fromkeys(str(entry["id"]) for entry in entries_of(layer) if entry.get("id") is not None):
+                declared_in.setdefault(entry_id, []).append(layer.name)
+        for entry_id, names in declared_in.items():
+            if len(names) > 1:
+                report.note(f"{kind} '{entry_id}' from {', '.join(names[:-1])} is overridden by {names[-1]}")
+
+
+def check_offerable(layers: list[LintLayer], platforms: dict[str, tuple[str, ...]], order_known: bool, report: LintReport) -> None:
+    """A requires cycle, and a capability (or a preset naming one) offerable on no platform, judged on the winning declaration of each id.
+
+    Without a known order the winner of an id several layers declare is arbitrary, so such ids are left out of the platform check.
+    """
+    winners = merge_entries([(layer.name, layer.capabilities) for layer in reversed(layers)])
+    usable = [c for c in winners if capability_shape_problem(c) is None]
+    cycle = find_requires_cycle({c["id"]: text(c.get("requires")) for c in usable})
+    if cycle:
+        report.error("requires cycle: " + " -> ".join(cycle))
+    declared_in = Counter(str(c["id"]) for layer in layers for c in layer.capabilities if c.get("id"))
+    checked = [c for c in usable if order_known or declared_in[c["id"]] == 1]
+    offered = narrow_by_requires({c["id"]: capability_platforms(c, platforms) for c in checked}, {c["id"]: c.get("requires") for c in checked})
+    dead = sorted(capability for capability, where in offered.items() if not where)
+    for capability in dead:
+        report.error(f"capability '{capability}' is offerable on no platform: its platforms and those of what it requires share none")
+    for layer in layers:
+        for preset in layer.presets:
+            for capability in strings(preset.get("capabilities")):
+                if capability in dead:
+                    report.error(f"[{layer.name}] preset selects capability '{capability}', which is offerable on no platform")
+
+
+def lint(args: argparse.Namespace) -> None:
+    """Check that capabilities, questions and presets resolve against each other, as `tenon-layers lint` reports.
+
+    One --layer is judged alone; --cache judges the layers machine.yml lists, lowest priority first, or every layer in the cache by name when no machine.yml is given.
+    """
+    platforms = platform_managers()
+    report = LintReport(single_layer=args.layer is not None)
+    if args.machine is not None and not args.machine.is_file():
+        raise MachineError(f"No such machine file: {args.machine}")
+    ordered = args.machine is not None
+    if args.layer is not None:
+        if not args.layer.is_dir():
+            raise MachineError(f"No such layer directory: {args.layer}")
+        directories = [args.layer]
+    elif args.cache is not None:
+        if not args.cache.is_dir():
+            raise MachineError(f"No such layer cache: {args.cache}")
+        if ordered:
+            declared = sorted(load_machine(args.machine).layers, key=lambda layer: layer.priority)
+            if not declared:
+                raise MachineError(f"No layers in {args.machine}")
+            directories = [args.cache / layer.name for layer in declared]
+            for directory in directories:
+                if not directory.is_dir():
+                    report.error(f"[{directory.name}] is in {args.machine} but not in the cache {args.cache}; run `tenon layers sync`")
+            directories = [directory for directory in directories if directory.is_dir()]
+        else:
+            directories = sorted(d for d in args.cache.iterdir() if (d / "layer.yml").is_file())
+            if not directories:
+                raise MachineError(f"No layers found in {args.cache}")
+            report.note("no --machine, so the layer order is unknown: layers are read by name, overrides are not noted, and ids declared in several layers are not checked for platforms")
+    else:
+        raise MachineError("lint needs --cache DIR or --layer DIR")
+
+    layers = [load_lint_layer(directory, args.schema_version, platforms, report) for directory in directories]
+    capability_ids = [str(c["id"]) for layer in layers for c in layer.capabilities if c.get("id") is not None]
+    question_ids = [str(q["id"]) for layer in layers for q in layer.questions if q.get("id") is not None]
+    for layer in layers:
+        check_lint_layer(layer, layers, set(capability_ids), set(question_ids), platforms, report)
+    if ordered and len(layers) > 1:
+        note_overrides(layers, report)
+    check_offerable(layers, platforms, ordered, report)
+
+    in_a_preset = {capability for layer in layers for preset in layer.presets for capability in strings(preset.get("capabilities"))}
+    uncovered = sorted(set(capability_ids) - in_a_preset)
+    if uncovered:
+        report.note(f"{len(uncovered)} capability(ies) in no preset: {' '.join(uncovered)}")
+    if args.machine is not None:
+        for selected in load_machine(args.machine).selected_capabilities:
+            if selected not in capability_ids:
+                report.error(f"[machine] selected_capabilities names '{selected}', which no layer declares")
+    if report.errors:
+        raise MachineError(f"{report.errors} cross-reference problem(s)")
+    print(f"  ok  {len(capability_ids)} capabilities, {len(question_ids)} questions: all references resolve")
 
 
 def declared_ids(layer: Path) -> tuple[set[str], set[str]]:
@@ -624,8 +969,15 @@ def answer(args: argparse.Namespace) -> None:
 
 
 def change_selection(args: argparse.Namespace, add: bool) -> None:
+    """Validated up front so a typo changes nothing; a stale id already selected may still be deselected."""
     machine = load_machine(args.manifest)
     ids = list(dict.fromkeys(args.ids))
+    known = {c["id"]: c for c in read_registry(args)}
+    for capability in ids:
+        if add and capability in known and not known[capability]["offerable"]:
+            raise MachineError(f"capability '{capability}' is not offerable on {args.platform}: it targets {', '.join(known[capability]['platforms'])}", EXIT_USAGE)
+        if capability not in known and (add or capability not in machine.selected_capabilities):
+            raise MachineError(f"no layer declares capability '{capability}'", EXIT_USAGE)
     current = machine.selected_capabilities
     selected = current + tuple(i for i in ids if i not in current) if add else tuple(c for c in current if c not in ids)
     write_machine(args.manifest, replace(machine, selected_capabilities=selected))
@@ -963,24 +1315,22 @@ class ArgumentParser(argparse.ArgumentParser):
 def main() -> None:
     parser = ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    merge = commands.add_parser("merged", help="the merged capabilities, questions and presets, as bootstrap.sh offers them")
-    merge.add_argument("--manifest", type=Path, required=True)
-    merge.add_argument("--cache", type=Path, required=True)
-    merge.add_argument("--platform", required=True)
-    merge.add_argument("--homebrew-prefix", required=True)
-    merge.set_defaults(run=lambda args: print(json.dumps(merged(args))))
-    listing = commands.add_parser("registry", help="the merged capability registry with where each is offerable, as `tenon capabilities --json` prints it")
-    listing.add_argument("--manifest", type=Path, required=True)
-    listing.add_argument("--cache", type=Path, required=True)
-    listing.add_argument("--platform", required=True)
-    listing.add_argument("--homebrew-prefix", required=True)
-    listing.set_defaults(run=registry)
-    check = commands.add_parser("cycles", help="fail on a requires cycle; layer directories in ascending priority, the last winning")
-    check.add_argument("layers", type=Path, nargs="+")
-    check.set_defaults(run=cycles)
-
     manifest_only = ArgumentParser(add_help=False)
     manifest_only.add_argument("--manifest", type=Path, required=True)
+    registry_source = ArgumentParser(add_help=False, parents=[manifest_only])
+    registry_source.add_argument("--cache", type=Path, required=True)
+    registry_source.add_argument("--platform", required=True)
+    registry_source.add_argument("--homebrew-prefix", required=True)
+    commands.add_parser("merged", parents=[registry_source], help="the merged capabilities, questions and presets, as bootstrap.sh offers them").set_defaults(
+        run=lambda args: print(json.dumps(merged(args))))
+    commands.add_parser("registry", parents=[registry_source], help="the merged capability registry with where each is offerable, as `tenon capabilities --json` prints it").set_defaults(run=registry)
+    check = commands.add_parser("lint", help="check that capabilities, questions and presets resolve against each other")
+    check.add_argument("--layer", type=Path)
+    check.add_argument("--cache", type=Path)
+    check.add_argument("--machine", type=Path, help="machine.yml: orders the cache's layers and has its selections checked")
+    check.add_argument("--schema-version", type=int, required=True)
+    check.set_defaults(run=lint)
+
     environment = ArgumentParser(add_help=False, parents=[manifest_only])
     environment.add_argument("--cache", type=Path, required=True)
     environment.add_argument("--layers-script", type=Path, required=True)
@@ -1010,8 +1360,8 @@ def main() -> None:
     reply = command("answer", [environment], answer, "record the answer to a question")
     reply.add_argument("key")
     reply.add_argument("value")
-    command("select", [manifest_only], lambda args: change_selection(args, add=True), "add capability ids to the selection").add_argument("ids", nargs="+")
-    command("deselect", [manifest_only], lambda args: change_selection(args, add=False), "remove capability ids from the selection").add_argument("ids", nargs="+")
+    command("select", [registry_source], lambda args: change_selection(args, add=True), "add capability ids to the selection").add_argument("ids", nargs="+")
+    command("deselect", [registry_source], lambda args: change_selection(args, add=False), "remove capability ids from the selection").add_argument("ids", nargs="+")
     command("validate", [manifest_only], validate, "check every layer entry of the manifest")
     prompts = command("setup", [environment], setup, "prompt for the layers or for the answers and capability selection, then record them")
     prompts.add_argument("--stage", choices=("layers", "answers"), default="answers")
@@ -1020,6 +1370,10 @@ def main() -> None:
     prompts.add_argument("--plan-out", type=Path)
     command("setup-commit", [environment], setup_commit, "record the plan `setup --plan-out` wrote").add_argument("--plan", type=Path, required=True)
     command("layer-name", [], lambda args: check_layer_name(args.name, EXIT_USAGE), "check a layer name").add_argument("name")
+    synced = command("check-layer", [], check_synced_layer, "check a synced layer's layer.yml: its name and schema_version")
+    synced.add_argument("name")
+    synced.add_argument("directory", type=Path)
+    synced.add_argument("--schema-version", type=int, required=True)
 
     args = parser.parse_args()
     try:

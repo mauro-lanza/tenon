@@ -3,12 +3,13 @@ set -euo pipefail
 
 PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:${PATH:-}"
 
-# Lint runs the layer merge module with the engine runtime's Python; `tenon` exports its own path.
+# Everything but the git sync runs in tenon_machine.py with the engine runtime's Python; `tenon` exports its own path.
 RUNTIME_PY="${TENON_RUNTIME_PY:-$HOME/.local/share/tenon/runtime/tools/ansible-core/bin/python}"
 # bootstrap.sh runs this script from a download and points the override at its own copy of the module.
 MACHINE_MODULE="${TENON_MACHINE_MODULE:-$(dirname "${BASH_SOURCE[0]}")/tenon_machine.py}"
-# Where the module reads each platform's package managers; the CLI deploys them here.
-export TENON_PLATFORM_DIR="${TENON_PLATFORM_DIR:-$HOME/.local/share/tenon/platform}"
+# Where the module reads each platform's package managers; the CLI deploys them here. A checkout's script uses the repo's profiles.
+[[ -d "$(dirname "${BASH_SOURCE[0]}")/../roles/core/vars/platform" ]] \
+    || export TENON_PLATFORM_DIR="${TENON_PLATFORM_DIR:-$HOME/.local/share/tenon/platform}"
 
 usage() {
     cat <<'EOF'
@@ -30,9 +31,11 @@ lint  Check that a layer's cross-references resolve. Capabilities, questions and
       SILENTLY when it is wrong: a preset naming a capability that does not exist
       selects nothing, and an `implies:` naming one installs nothing. --cache
       lints the whole merged set (ids resolve across layers, as at runtime);
-      --layer lints one directory on its own. --machine also checks that every
-      selected_capabilities id in a machine.yml exists in the lint set; an
-      unknown one is otherwise dropped without a word.
+      --layer lints one directory on its own. --machine (machine.yml) gives the
+      layer order, so an id one layer overrides in another is noted, and also
+      checks that every selected_capabilities id exists in the lint set; an
+      unknown one is otherwise dropped without a word. Without --machine, --cache
+      reads the cache's layers by name and notes no overrides.
 EOF
 }
 
@@ -62,28 +65,7 @@ normalize_repo_url() {
 # Duplicates local.yml's tenon_schema_version; check.sh asserts they agree.
 schema_version_max=2
 validate_layer() {
-    local name="$1" dest="$2" schema_version_max="$3"
-    [[ -f "$dest/layer.yml" ]] || die "Layer '$name' is missing layer.yml"
-
-    local layer_name
-    layer_name="$(yq -r '.name // ""' "$dest/layer.yml")"
-    [[ "$layer_name" == "$name" ]] || die "Layer '$name' layer.yml name is '$layer_name'"
-
-    local problem
-    problem="$(schema_problem "$name" "$dest/layer.yml" "$schema_version_max")"
-    [[ -z "$problem" ]] || die "$problem"
-}
-
-# Prints why a layer's schema_version is unusable; nothing when it matches.
-schema_problem() {
-    local name="$1" file="$2" want="$3" sv
-    sv="$(yq -r '.schema_version // 1' "$file")"
-    # Must be a plain integer: bash `((` errors on `2.0` and would accept the layer.
-    [[ "$sv" =~ ^[0-9]+$ ]] \
-        || { echo "Layer '$name' has a non-integer schema_version: '${sv}'"; return 0; }
-    if (( sv != want )); then
-        echo "Layer '$name' requires schema_version ${sv}, but this orchestrator supports ${want}"
-    fi
+    machine_module check-layer "$1" "$2" --schema-version "$3" || exit 1
 }
 
 sync_layers() {
@@ -190,368 +172,6 @@ sync_layers() {
     done
 }
 
-# ─── lint ────────────────────────────────────────────────────────────────────
-# Capabilities, questions and presets reference each other by id, and EVERY one
-# of those references degrades silently when wrong: bootstrap matches the id
-# against the merged registry, finds nothing, and moves on. A typo in a preset
-# is invisible until you notice a tool was never installed.
-#
-# Ids resolve across ALL layers at runtime (the registries are merged before
-# anything is read), so --cache lints the merged set. --layer lints one
-# directory as its own universe, which is what the example layer and the test
-# fixtures need.
-
-lint_fail_count=0
-lint_note_count=0
-# Platform profile names (roles/core/vars/platform/*.yml), and every package
-# manager any of them declares; check.sh asserts both match the profiles.
-LINT_PLATFORMS="Darwin Linux"
-LINT_MANAGERS="brew cask pacman aur flatpak uv"
-# Each platform profile's package_managers; check.sh asserts both match. Lint
-# alone still derives platforms in bash; tenon_machine.py reads the profiles itself.
-MANAGERS_Darwin="brew cask uv"
-MANAGERS_Linux="pacman aur flatpak uv"
-export MANAGERS_Darwin MANAGERS_Linux
-# yq expression, run on one capability: its platforms from `platforms:`, else
-# from the managers of its packages, `extensions:` (any platform) and the
-# `platform:` of its config entries; nothing platform-specific means both.
-# shellcheck disable=SC2016 # a yq program: $pk/$k are yq variables
-PLATFORMS_EXPR='(.platforms // (
-    (((.packages | select(tag == "!!map")) // {}) | keys) as $pk
-    | ((if ($pk | any_c(. as $k | strenv(MANAGERS_Darwin) | split(" ") | any_c(. == $k))) then ["Darwin"] else [] end)
-     + (if ($pk | any_c(. as $k | strenv(MANAGERS_Linux) | split(" ") | any_c(. == $k))) then ["Linux"] else [] end))
-    + (if ((.extensions // {}) | length) > 0 then ["Darwin", "Linux"] else [] end)
-    + [.config[]? | .platform | select(. != null)]
-    | unique
-    | (select(length > 0) // ["Darwin", "Linux"])))'
-# A capability is offerable only where everything it `requires` is, so narrow
-# each platform list by its requirement's until nothing changes.
-# shellcheck disable=SC2016 # a yq program: $all/$c/$p are yq variables
-NARROW_BY_REQUIRES='. as $all | map(. as $c | .platforms |= [.[] | . as $p | select(($c.requires == null)
-    or (([$all[] | select(.id == $c.requires)] | length) == 0)
-    or (([$all[] | select(.id == $c.requires and (.platforms | any_c(. == $p)))] | length) > 0))])'
-narrow_by_requires() {
-    local json="$1" next
-    while :; do
-        next="$(printf '%s' "$json" | yq -p json -o json -I0 "$NARROW_BY_REQUIRES")"
-        [[ "$next" == "$json" ]] && break
-        json="$next"
-    done
-    printf '%s' "$json"
-}
-# Layer var names that no role reads any more (renamed by the package
-# unification); a layer still setting one would silently install nothing.
-LINT_REMOVED_VARS="homebrew_baseline_formulae homebrew_baseline_casks homebrew_baseline_taps homebrew_adopt_casks homebrew_update upgrade_casks_exclude upgrade_casks_greedy packages_pacman_baseline packages_aur_baseline packages_flatpak_baseline"
-lint_err()  { printf '  ERROR: %s\n' "$*" >&2; lint_fail_count=$((lint_fail_count + 1)); }
-lint_note() { printf '  note:  %s\n' "$*"; lint_note_count=$((lint_note_count + 1)); }
-
-# An unresolved id is only definitely wrong with the whole merged set in view,
-# so --cache errors and --layer only notes (cross-layer references are legal).
-LINT_SCOPE="cache"
-lint_ref_problem() {
-    if [[ "$LINT_SCOPE" == "cache" ]]; then
-        lint_err "$*"
-    else
-        lint_note "$* (unresolved here; may resolve against another layer)"
-    fi
-}
-
-# Files found malformed by lint_validate; lint_read skips them so each is
-# reported once instead of cascading into "reference does not resolve" errors.
-lint_invalid=$'\n'
-
-lint_validate() {
-    local file="$1"
-    [[ -f "$file" ]] || return 0
-    yq '.' "$file" >/dev/null 2>&1 && return 0
-    lint_err "$(basename "$(dirname "$file")")/$(basename "$file") is not valid YAML"
-    lint_invalid+="$file"$'\n'
-}
-
-# Emit a yq projection over a file, or nothing when the file is absent/invalid.
-lint_read() {
-    local file="$1" expr="$2"
-    [[ -f "$file" && "$lint_invalid" != *$'\n'"$file"$'\n'* ]] || return 0
-    yq -r "$expr" "$file" 2>/dev/null | grep -v '^null$' || true
-}
-
-lint_has()   { [[ $'\n'"$2"$'\n' == *$'\n'"$1"$'\n'* ]]; }
-lint_count() { printf '%s\n' "$1" | grep -cv '^$' || true; }
-
-# A layer file key resolves to files/<key> or templates/<key>.j2 in any given dir.
-lint_file_resolves() {
-    local key="$1" d
-    shift
-    for d in "$@"; do
-        [[ -e "$d/files/$key" || -e "$d/templates/$key.j2" ]] && return 0
-    done
-    return 1
-}
-
-lint_layers() {
-    local cache="" single="" machine=""
-    while [[ $# -gt 0 ]]; do
-        case "$1" in
-            --machine) machine="${2:?--machine needs a FILE}"; shift 2 ;;
-            --cache) cache="${2:?--cache needs a DIR}"; shift 2 ;;
-            --layer) single="${2:?--layer needs a DIR}"; shift 2 ;;
-            --manifest) shift 2 ;;   # accepted and ignored: lint reads the cache
-            -h|--help) usage; exit 0 ;;
-            *) die "Unknown argument: $1" ;;
-        esac
-    done
-
-    local -a dirs=()
-    [[ -x "$RUNTIME_PY" ]] || die "lint needs the engine runtime ($RUNTIME_PY); run \`tenon apply --tags runtime\`"
-    if [[ -n "$single" ]]; then
-        [[ -d "$single" ]] || die "No such layer directory: $single"
-        dirs=("$single")
-        LINT_SCOPE="layer"
-    elif [[ -n "$cache" ]]; then
-        [[ -d "$cache" ]] || die "No such layer cache: $cache"
-        local d
-        for d in "$cache"/*/; do
-            [[ -f "${d}layer.yml" ]] && dirs+=("${d%/}")
-        done
-        [[ ${#dirs[@]} -gt 0 ]] || die "No layers found in $cache"
-    else
-        die "lint needs --cache DIR or --layer DIR"
-    fi
-
-    # ── Universe of ids, merged across every layer being linted ──────────────
-    # Duplicates ACROSS layers are legal and are the override mechanism: a
-    # higher-priority layer redeclares an id to replace it wholesale (the
-    # personal layer does exactly this to pre-fill the git identity questions).
-    # Only a duplicate WITHIN one layer is a bug, since the two entries silently
-    # collapse to whichever the merge reaches last.
-    local all_caps="" all_questions="" all_preset_caps="" d ids dupes name problem
-    for d in "${dirs[@]}"; do
-        name="$(basename "$d")"
-
-        [[ -f "$d/layer.yml" ]] || lint_err "[$name] is missing layer.yml"
-        problem="$(schema_problem "$name" "$d/layer.yml" "$schema_version_max" 2>/dev/null)"
-        [[ -z "$problem" ]] || lint_err "$problem"
-
-        local f
-        for f in capabilities questions vars presets; do
-            lint_validate "$d/$f.yml"
-        done
-
-        # vars/<platform>.yml merges after vars.yml only on that platform. A
-        # misspelt name would silently never load anywhere.
-        for f in "$d"/vars/*.yml; do
-            [[ -e "$f" ]] || continue
-            lint_validate "$f"
-            [[ " $LINT_PLATFORMS " == *" $(basename "$f" .yml) "* ]] \
-                || lint_err "[$name] vars/$(basename "$f") names no platform (expected one of: $LINT_PLATFORMS)"
-        done
-
-        ids="$(lint_read "$d/capabilities.yml" '.capabilities[]?.id')"
-        dupes="$(printf '%s\n' "$ids" | grep -v '^$' | sort | uniq -d || true)"
-        [[ -n "$dupes" ]] && lint_err "[$name] capability id declared twice in this layer: $(printf '%s' "$dupes" | tr '\n' ' ')"
-        all_caps+="$ids"$'\n'
-
-        ids="$(lint_read "$d/questions.yml" '.questions[]?.id')"
-        dupes="$(printf '%s\n' "$ids" | grep -v '^$' | sort | uniq -d || true)"
-        [[ -n "$dupes" ]] && lint_err "[$name] question id declared twice in this layer: $(printf '%s' "$dupes" | tr '\n' ' ')"
-        all_questions+="$ids"$'\n'
-
-        all_preset_caps+="$(lint_read "$d/presets.yml" '.presets[]?.capabilities[]?')"$'\n'
-    done
-    all_caps="$(printf '%s' "$all_caps" | grep -v '^$' || true)"
-    all_questions="$(printf '%s' "$all_questions" | grep -v '^$' || true)"
-    all_preset_caps="$(printf '%s' "$all_preset_caps" | grep -v '^$' || true)"
-
-    for d in "${dirs[@]}"; do
-        local ref
-        name="$(basename "$d")"
-
-        # capability.requires -> a real capability
-        while IFS= read -r ref; do
-            [[ -z "$ref" ]] && continue
-            lint_has "$ref" "$all_caps" \
-                || lint_ref_problem "[$name] capability requires '$ref', which no layer declares"
-        done <<< "$(lint_read "$d/capabilities.yml" '.capabilities[]? | select(.requires) | .requires')"
-
-        # Keys from the pre-unification shape. The engine ignores them, so a
-        # capability still using them would quietly install nothing.
-        local bad_key
-        # shellcheck disable=SC2016 # `$id` is a yq variable, not a shell one
-        while read -r ref bad_key; do
-            [[ -z "$ref" ]] && continue
-            lint_err "[$name] capability '$ref' uses removed key '$bad_key:' (see packages:/extensions: in the example layer)"
-        done <<< "$(lint_read "$d/capabilities.yml" '.capabilities[]? | .id as $id | keys[] | select(test("^(type|tap|manager)$")) | $id + " " + .')"
-
-        # packages: and extensions: are mappings of manager -> space-separated
-        # names. A string has no manager to route to.
-        # shellcheck disable=SC2016 # `$id` is a yq variable, not a shell one
-        while read -r ref bad_key; do
-            [[ -z "$ref" ]] && continue
-            lint_err "[$name] capability '$ref' $bad_key: must be a mapping of manager -> names"
-        done <<< "$(lint_read "$d/capabilities.yml" '.capabilities[]? | .id as $id | to_entries[] | select(.key == "packages" or .key == "extensions") | select((.value | type) != "!!map") | $id + " " + .key')"
-
-        # An unknown package manager installs nothing on any platform.
-        # shellcheck disable=SC2016 # `$id` is a yq variable, not a shell one
-        while read -r ref bad_key; do
-            [[ -z "$ref" ]] && continue
-            lint_err "[$name] capability '$ref' packages: key '$bad_key' must be one of $LINT_MANAGERS, with a string value"
-        done <<< "$(lint_read "$d/capabilities.yml" '.capabilities[]? | select((.packages | type) == "!!map") | .id as $id | .packages | to_entries[] | select((.key | test("^('"${LINT_MANAGERS// /|}"')$") | not) or (.value | type) != "!!str") | $id + " " + .key')"
-
-        # uv specs must be a bare name, name@url or an absolute directory: the
-        # engine matches installed tools by name, so a pin or extra reinstalls every run.
-        # shellcheck disable=SC2016 # `$id` is a yq variable, not a shell one
-        while read -r ref bad_key; do
-            [[ -z "$ref" ]] && continue
-            lint_err "[$name] capability '$ref' packages: uv spec '$bad_key' must be a bare PyPI name, name@url or an absolute directory"
-        done <<< "$(lint_read "$d/capabilities.yml" '.capabilities[]? | select((.packages.uv | type) == "!!str") | .id as $id | .packages.uv | sub("\{\{[^}]*\}\}"; "/x") | split(" ")[] | select(length > 0) | select(test("^([A-Za-z0-9][A-Za-z0-9._-]*(@\S+)?|/\S*)$") | not) | $id + " " + .')"
-
-        # config: entries. `src`/`dest` are the whole contract; `executable`
-        # is the only optional key. `mode:` was the old spelling -- catch it,
-        # because an unknown key is silently ignored by the engine and the file
-        # would quietly deploy without its executable bit.
-        while IFS= read -r ref; do
-            [[ -z "$ref" ]] && continue
-            lint_err "[$name] capability '$ref' has a config: entry missing src: or dest:"
-        done <<< "$(lint_read "$d/capabilities.yml" '.capabilities[]? | select([.config[]? | select((has("src") and has("dest")) | not)] | length > 0) | .id')"
-
-        while IFS= read -r ref; do
-            [[ -z "$ref" ]] && continue
-            lint_err "[$name] capability '$ref' config: uses mode: -- replaced by 'executable: true'"
-        done <<< "$(lint_read "$d/capabilities.yml" '.capabilities[]? | select([.config[]? | select(has("mode"))] | length > 0) | .id')"
-
-        while IFS= read -r ref; do
-            [[ -z "$ref" ]] && continue
-            lint_err "[$name] capability '$ref' config: has a non-boolean executable:"
-        # yq v4 reports YAML tags, so a real boolean is "!!bool" -- NOT jq's
-        # "boolean", which would match nothing and pass everything.
-        done <<< "$(lint_read "$d/capabilities.yml" '.capabilities[]? | select([.config[]? | select(has("executable")) | select(.executable | type != "!!bool")] | length > 0) | .id')"
-
-        while IFS= read -r ref; do
-            [[ -z "$ref" ]] && continue
-            lint_err "[$name] capability '$ref' config: has a platform: that is not Darwin or Linux"
-        done <<< "$(lint_read "$d/capabilities.yml" '.capabilities[]? | select([.config[]? | select(has("platform")) | select((.platform | type) != "!!str" or (.platform | test("^(Darwin|Linux)$") | not))] | length > 0) | .id')"
-
-        while IFS= read -r ref; do
-            [[ -z "$ref" ]] && continue
-            lint_err "[$name] capability '$ref' platforms: must be a non-empty list of Darwin or Linux"
-        done <<< "$(lint_read "$d/capabilities.yml" '.capabilities[]? | select(has("platforms")) | select((.platforms | type) != "!!seq" or (.platforms | length) == 0 or ([.platforms[] | select(. != "Darwin" and . != "Linux")] | length) > 0) | .id')"
-
-        # config[].src -> a file in files/ or templates/; an unresolved src is
-        # silently skipped at deploy time
-        while IFS= read -r ref; do
-            [[ -z "$ref" ]] && continue
-            lint_file_resolves "$ref" "${dirs[@]}" \
-                || lint_ref_problem "[$name] config src '$ref' matches no files/$ref or templates/$ref.j2"
-        done <<< "$(lint_read "$d/capabilities.yml" '.capabilities[]?.config[]?.src')"
-
-        # shell_config_files[].key -> a file in files/ or templates/; an
-        # unresolved key is silently skipped at deploy time
-        local vf rv
-        for vf in "$d/vars.yml" "$d"/vars/*.yml; do
-            while IFS= read -r ref; do
-                [[ -z "$ref" ]] && continue
-                lint_file_resolves "$ref" "${dirs[@]}" \
-                    || lint_ref_problem "[$name] shell_config_files key '$ref' matches no files/$ref or templates/$ref.j2"
-            done <<< "$(lint_read "$vf" '.shell_config_files[]?.key')"
-
-            while IFS= read -r rv; do
-                [[ -n "$rv" && " $LINT_REMOVED_VARS " == *" $rv "* ]] || continue
-                lint_err "[$name] ${vf#"$d/"} sets '$rv', which no role reads any more (see packages_baseline in the example layer)"
-            done <<< "$(lint_read "$vf" 'keys[]')"
-        done
-
-        # preset.capabilities -> a real capability
-        while IFS= read -r ref; do
-            [[ -z "$ref" ]] && continue
-            lint_has "$ref" "$all_caps" \
-                || lint_ref_problem "[$name] preset selects capability '$ref', which no layer declares"
-        done <<< "$(lint_read "$d/presets.yml" '.presets[]?.capabilities[]?')"
-
-        # preset.answers -> a real question
-        while IFS= read -r ref; do
-            [[ -z "$ref" ]] && continue
-            lint_has "$ref" "$all_questions" \
-                || lint_ref_problem "[$name] preset answers question '$ref', which no layer declares"
-        done <<< "$(lint_read "$d/presets.yml" '.presets[]?.answers? | select(. != null) | keys | .[]')"
-
-        # question option implies -> a real capability
-        while IFS= read -r ref; do
-            [[ -z "$ref" ]] && continue
-            lint_has "$ref" "$all_caps" \
-                || lint_ref_problem "[$name] question implies capability '$ref', which no layer declares"
-        done <<< "$(lint_read "$d/questions.yml" '.questions[]?.options[]?.implies[]?')"
-
-        # PyYAML and Ansible read YAML 1.1: an unquoted yes/no/on/off is a bool and 1.50 is 1.5.
-        # shellcheck disable=SC2016 # a yq program: $id is a yq variable
-        while IFS=$'\t' read -r ref problem; do
-            [[ -z "$ref" ]] && continue
-            lint_note "[$name] question '$ref' value $problem is unquoted; YAML 1.1 reads it as a bool or number, so quote it"
-        done <<< "$(lint_read "$d/questions.yml" '.questions[]? | .id as $id | (.default, .options[]?.value)
-            | select(. != null and style == "" and (tag == "!!float" or (tag == "!!str" and test("^(y|Y|yes|Yes|YES|n|N|no|No|NO|on|On|ON|off|Off|OFF)$"))))
-            | $id + "\t" + tostring')"
-    done
-
-    # A capability whose own platforms and its requires chain share none is
-    # offered nowhere, so a preset or a dependent naming it selects nothing.
-    # Layers that redeclare an id are merged permissively (union of platforms).
-    local rows="" dead="" bad_preset_cap cycle
-    for d in "${dirs[@]}"; do
-        [[ -f "$d/capabilities.yml" && "$lint_invalid" != *$'\n'"$d/capabilities.yml"$'\n'* ]] || continue
-        rows+="$(yq -o=json -I0 ".capabilities[]? | {\"id\": .id, \"requires\": .requires, \"platforms\": $PLATFORMS_EXPR}" \
-            "$d/capabilities.yml" 2>/dev/null || true)"$'\n'
-    done
-    if [[ -n "${rows//$'\n'/}" ]]; then
-        # shellcheck disable=SC2016 # a yq program
-        rows="$(printf '%s' "$rows" | yq ea -p json -o json -I0 '[.] | group_by(.id) | map({"id": .[0].id,
-            "requires": ([.[].requires | select(. != null)] | .[0]),
-            "platforms": ([.[].platforms[]] | unique)})' 2>/dev/null || true)"
-        if [[ -n "$rows" ]]; then
-            cycle="$("$RUNTIME_PY" "$MACHINE_MODULE" cycles "${dirs[@]}" 2>&1 >/dev/null)" || lint_err "$cycle"
-            dead="$(narrow_by_requires "$rows" | yq -p json -r '.[] | select(.platforms | length == 0) | .id')"
-            while IFS= read -r ref; do
-                [[ -z "$ref" ]] && continue
-                lint_err "capability '$ref' is offerable on no platform: its platforms and those of what it requires share none"
-            done <<< "$dead"
-            for d in "${dirs[@]}"; do
-                name="$(basename "$d")"
-                while IFS= read -r bad_preset_cap; do
-                    [[ -z "$bad_preset_cap" ]] && continue
-                    lint_has "$bad_preset_cap" "$dead" \
-                        && lint_err "[$name] preset selects capability '$bad_preset_cap', which is offerable on no platform"
-                done <<< "$(lint_read "$d/presets.yml" '.presets[]?.capabilities[]?')"
-            done
-        fi
-    fi
-
-    # Report, not an error: presets are curated, so a capability outside every
-    # preset is usually deliberate. Worth seeing when you add one.
-    local uncovered
-    uncovered="$(comm -23 <(printf '%s\n' "$all_caps" | sort -u | grep -v '^$') \
-                          <(printf '%s\n' "$all_preset_caps" | sort -u | grep -v '^$') || true)"
-    if [[ -n "$uncovered" ]]; then
-        printf '  note:  %s capability(ies) in no preset: %s\n' \
-            "$(lint_count "$uncovered")" "$(printf '%s' "$uncovered" | tr '\n' ' ')"
-    fi
-
-    if [[ -n "$machine" ]]; then
-        [[ -f "$machine" ]] || die "No such machine file: $machine"
-        local sel
-        while IFS= read -r sel; do
-            [[ -n "$sel" ]] || continue
-            lint_has "$sel" "$all_caps" \
-                || lint_err "[machine] selected_capabilities names '$sel', which no layer declares"
-        done <<< "$(yq -r '.selected_capabilities[]?' "$machine")"
-    fi
-
-    if [[ "$lint_fail_count" -gt 0 ]]; then
-        printf 'ERROR: %s cross-reference problem(s)\n' "$lint_fail_count" >&2
-        exit 1
-    fi
-    log "  ok  $(lint_count "$all_caps") capabilities, $(lint_count "$all_questions") questions: all references resolve"
-}
-
-# ─── capabilities ────────────────────────────────────────────────────────────
-# The registry is built by tenon_machine.py; `select`/`deselect` edit only machine.yml.
 capabilities() {
     local sub="${1:-}" manifest="" cache="" homebrew_prefix="" platform
     platform="$(uname -s)"
@@ -569,32 +189,14 @@ capabilities() {
     done
     [[ -n "$manifest" && -n "$cache" ]] || die "--manifest and --cache are required"
 
-    local registry
-    registry="$(machine_module registry --manifest "$manifest" --cache "$cache" --platform "$platform" --homebrew-prefix "$homebrew_prefix")" || exit 1
+    local -a source=(--manifest "$manifest" --cache "$cache" --platform "$platform" --homebrew-prefix "$homebrew_prefix")
     case "$sub" in
         list)
-            printf '%s\n' "$registry"
+            machine_module registry "${source[@]}"
             ;;
         select|deselect)
             [[ ${#ids[@]} -gt 0 ]] || { echo "Usage: tenon capabilities $sub <id>..." >&2; exit 64; }
-            local id known current offerable
-            known="$(printf '%s' "$registry" | yq -p json -r '.capabilities[].id')"
-            offerable="$(printf '%s' "$registry" | yq -p json -r '.capabilities[] | select(.offerable) | .id')"
-            current="$(yq -r '.selected_capabilities[]?' "$manifest")"
-            # Validated up front so a typo changes nothing. A stale id already in
-            # machine.yml may still be deselected.
-            for id in "${ids[@]}"; do
-                if [[ "$sub" == select ]] && lint_has "$id" "$known" && ! lint_has "$id" "$offerable"; then
-                    printf 'ERROR: capability %s is not offerable on %s: %s\n' "'$id'" "$platform" \
-                        "$(printf '%s' "$registry" | id="$id" yq -p json -r '.capabilities[] | select(.id == strenv(id)) | "it targets " + (.platforms | join(", "))')" >&2
-                    exit 64
-                fi
-                lint_has "$id" "$known" && continue
-                [[ "$sub" == deselect ]] && lint_has "$id" "$current" && continue
-                printf 'ERROR: no layer declares capability %s\n' "'$id'" >&2
-                exit 64
-            done
-            machine_module "$sub" --manifest "$manifest" "${ids[@]}"
+            machine_module "$sub" "${source[@]}" "${ids[@]+"${ids[@]}"}" || exit $?
             if [[ "$sub" == deselect ]]; then
                 echo "Deselected. Nothing is uninstalled: installed software and deployed files stay, and show as orphans in \`tenon manifest\`."
             else
@@ -610,7 +212,7 @@ main() {
     shift || true
     case "$command" in
         sync) sync_layers "$@" ;;
-        lint) lint_layers "$@" ;;
+        lint) machine_module lint --schema-version "$schema_version_max" "$@" ;;
         capabilities) capabilities "$@" ;;
         -h|--help|"") usage ;;
         *) die "Unknown command: $command" ;;
