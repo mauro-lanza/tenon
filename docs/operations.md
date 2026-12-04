@@ -589,8 +589,9 @@ is non-interactive: interactive logins are skipped, and the output goes only to
 the run log, whose path bootstrap prints (with its tail on failure).
 
 `bootstrap.sh --events FILE` is the same non-interactive run for a UI (macOS only): it appends one JSON
-event per line to FILE (steps, the GitHub device code, errors, `done`) and needs
-`--answers FILE` or an existing `machine.yml`. Cancel it with SIGTERM to its process group.
+event per line to FILE (steps, the GitHub device code, errors, `done`). It installs the
+prerequisites and the `tenon` command only, needs no `machine.yml`, and refuses `--answers`;
+the UI then runs `tenon layers add`, `tenon setup --json` and `tenon apply`. Cancel it with SIGTERM to its process group.
 Set `SUDO_ASKPASS` to `scripts/askpass`
 and `TENON_SUDO_PASSWORD` for the steps that need root. The contract is under
 "Bootstrap events" in `architecture.md`.
@@ -678,6 +679,6 @@ may be private, since the clone happens after the GitHub login), and the choice 
 passed to the play so the scheduled agents follow the same repo.
 `BOOTSTRAP_BRANCH=<branch|tag>` pins the engine to a ref the same way: bootstrap
 clones that ref, renders the command with it, and a re-bootstrap resets the clone
-to it. Bootstrap downloads nothing but Homebrew's installer, so a network that
+to it (the app build stamps both variables into its bundled copy). Bootstrap downloads nothing but Homebrew's installer, so a network that
 blocks `raw.githubusercontent.com` is fine. A re-bootstrap on a machine that is
 already set up refuses (exit 75) while another tenon run holds `run.lock`.

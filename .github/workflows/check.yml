@@ -38,4 +38,5 @@ jobs:
           git config --global user.email ci@example.invalid
 
       - name: Run the gate
+        timeout-minutes: 15
         run: ./scripts/check.sh -v

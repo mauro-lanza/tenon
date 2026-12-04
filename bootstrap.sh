@@ -654,13 +654,16 @@ clone_layers() {
 # Only the command is rendered here; every run, the first apply included, goes
 # through it so it takes the lock and writes progress, history and state.
 render_cli() {
+    local -a machine_args=()
+    # The play includes machine.yml when it exists; with none (events mode) the UI creates it later.
+    [[ ! -f "$MACHINE_FILE" ]] || machine_args=(-e "@${MACHINE_FILE}")
     echo
     info "Installing the tenon command..."
     "$RUNTIME_BIN/ansible-pull" \
         -U "$REPO_URL" \
         -C "$REPO_BRANCH" \
         -d "$PULL_DIR" \
-        -e "@${MACHINE_FILE}" \
+        "${machine_args[@]+"${machine_args[@]}"}" \
         -e "tenon_layer_cache=${LAYER_CACHE}" \
         -e "tenon_machine_file=${MACHINE_FILE}" \
         -e "tenon_repo_url=${REPO_URL}" \
@@ -686,9 +689,10 @@ Usage: bootstrap.sh [--answers <file>] [--events <file>] [--help]
   --answers <file>  Take every preference from <file> and skip all prompts.
                     Same shape as ~/.config/tenon/machine.yml, so a previous machine's
                     machine.yml can be used directly.
-  --events <file>   Never prompt: append one JSON event per line to <file> (created 0600;
-                    its directory must exist). macOS only. Needs --answers or an
-                    existing machine.yml. Cancel with SIGTERM to the process group.
+  --events <file>   Install the prerequisites and the tenon command only, never prompting:
+                    append one JSON event per line to <file> (created 0600; its directory
+                    must exist). macOS only; takes no --answers (give those to
+                    \`tenon setup\`). Cancel with SIGTERM to the process group.
 USAGE
 }
 
@@ -745,6 +749,11 @@ parse_args() {
     if [[ "$EVENTS" -eq 1 ]]; then
         if [[ "$TENON_OS" != Darwin ]]; then
             error "--events is only supported on macOS."
+            exit 64
+        fi
+        # Events mode ends at the command; the answers belong to `tenon setup --answers`, and ignoring them silently would hide a mistake.
+        if [[ -n "$ANSWERS_FILE" ]]; then
+            error "--events installs the command only and takes no --answers; pass them to \`tenon setup --answers\`."
             exit 64
         fi
         if [[ -z "$EVENTS_FILE" || "$EVENTS_FILE" == -* ]]; then
@@ -864,13 +873,6 @@ main() {
         fi
         trap on_exit EXIT
         trap 'CANCELLED=1; exit 130' INT TERM
-        if [[ -z "$ANSWERS_FILE" ]]; then
-            if [[ ! -f "$MACHINE_FILE" ]]; then
-                error "--events never prompts: pass --answers <file> or create ${MACHINE_FILE} first."
-                exit 64
-            fi
-            ANSWERS_FILE="$MACHINE_FILE"
-        fi
     else
         trap on_exit EXIT
         reattach_stdin
@@ -914,18 +916,24 @@ main() {
     release_run_lock
 
     # ── Phase 1 ──────────────────────────────────────────────────────────────
-    # Before the layer prompts: a restored declaration brings its own layers.
-    offer_restore
-    step layers "Layers"
-    choose_layers
-    step clone "Cloning layers"
-    take_run_lock
-    clone_layers
+    # Events mode skips the layers: the UI adds them through the CLI once it exists.
+    if [[ "$EVENTS" -eq 0 ]]; then
+        # Before the layer prompts: a restored declaration brings its own layers.
+        offer_restore
+        step layers "Layers"
+        choose_layers
+        step clone "Cloning layers"
+        take_run_lock
+        clone_layers
+    fi
 
     # ── Phase 2 ──────────────────────────────────────────────────────────────
     step cli "Installing the tenon command"
+    [[ "$EVENTS" -eq 0 ]] || take_run_lock
     render_cli
     release_run_lock
+    # Events mode ends here (`done`); the UI runs `tenon layers add`, `tenon setup --json` and `tenon apply`.
+    [[ "$EVENTS" -eq 0 ]] || return 0
     step setup "Recording answers and capabilities"
     run_setup
     offer_backup

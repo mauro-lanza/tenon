@@ -286,7 +286,7 @@
       {{ tenon_question_registry | dict2items
          | map(attribute='value') | selectattr('options', 'defined')
          | map(attribute='options') | flatten
-         | selectattr('value', 'in', tenon_answers.values() | list)
+         | selectattr('value', 'in', (tenon_answers | default({})).values() | list)
          | selectattr('implies', 'defined') | map(attribute='implies')
          | flatten | unique | list }}
 
@@ -387,14 +387,17 @@
   register: _capability_listing
   changed_when: false
   check_mode: false
+  # No declaration, no selection: there is nothing to ask the registry about.
+  when: machine_file.stat.exists
 
 - name: Find selected capabilities this platform cannot offer
   # Selecting one is still allowed here (machine.yml may be shared or hand-edited); it only warns.
   ansible.builtin.set_fact:
     tenon_unofferable_selections: >-
-      {{ (_capability_listing.stdout | from_json).capabilities
-         | rejectattr('offerable') | map(attribute='id')
-         | select('in', selected_capabilities | default([], true)) | list }}
+      {{ ((_capability_listing.stdout | from_json).capabilities
+          | rejectattr('offerable') | map(attribute='id')
+          | select('in', selected_capabilities | default([], true)) | list)
+         if machine_file.stat.exists else [] }}
 
 - name: Warn about them
   ansible.builtin.debug:

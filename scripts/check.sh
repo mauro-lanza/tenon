@@ -5,9 +5,14 @@ cd "$(dirname "$0")/.."
 
 shopt -s extglob
 
+# Nothing may wait on a terminal: a prompt would hang a CI run until its job limit.
+export GIT_TERMINAL_PROMPT=0 HOMEBREW_NO_AUTO_UPDATE=1
+export GIT_SSH_COMMAND="ssh -o BatchMode=yes"
+SECTION_TIMEOUT="${TENON_CHECK_SECTION_TIMEOUT:-600}"
+
 # Section names, in run order. Each is a function of the same name with `-`
 # turned into `_`, defined below.
-SECTIONS=(shellcheck bootstrap layer-merge templates syntax contract machine machine-cli setup run-state
+SECTIONS=(shellcheck bootstrap watchdog layer-merge templates syntax contract machine machine-cli cli-first-run setup run-state
           manifest progress roles runner negative layers agreement ansible-lint)
 
 verbose="${TENON_CHECK_VERBOSE:-0}"
@@ -40,20 +45,45 @@ TENON_TMP="$(mktemp -d)"
 preamble_log=""
 trap 'rc=$?; if (( rc != 0 )) && [[ -n "$preamble_log" ]]; then tail -n 40 "$preamble_log" >&2; echo "log: $LOG" >&2; fi; rm -rf -- "$TENON_TMP"' EXIT
 
+# Section runs in a subshell; TENON_CHECK_TRACE=1 traces it with timestamps.
+exec_section() {
+    set -e
+    if [[ "${TENON_CHECK_TRACE:-0}" == 1 ]]; then
+        PS4='+ $(date +%T) ${BASH_SOURCE##*/}:${LINENO}: '
+        set -x
+    fi
+    "section_${1//-/_}"
+}
+
 # Plain command, not under if/||: those disable set -e inside the section.
+# Each section runs as its own process group (job control) so the watchdog can kill the
+# section and everything it started; macOS has no `timeout`.
 run_section() {
-    local name="$1" sec_log rc
+    local name="$1" sec_log rc pid watchdog
     sec_log="$(mktemp "$TENON_TMP/section.XXXXXX")"
     set +e
+    set -m
     if [[ "$verbose" == 1 ]]; then
-        ( set -e; "section_${name//-/_}" ) 2>&1 | tee "$sec_log"
-        rc="${PIPESTATUS[0]}"
+        { ( exec_section "$name" ) 2>&1 | tee "$sec_log"; exit "${PIPESTATUS[0]}"; } &
     else
-        ( set -e; "section_${name//-/_}" ) >"$sec_log" 2>&1
-        rc=$?
+        ( exec_section "$name" ) >"$sec_log" 2>&1 &
     fi
+    pid=$!
+    ( sleep "$SECTION_TIMEOUT"; touch "$sec_log.timeout"; kill -TERM -- "-$pid" 2>/dev/null; sleep 2; kill -KILL -- "-$pid" 2>/dev/null ) >/dev/null 2>&1 &
+    watchdog=$!
+    wait "$pid"
+    rc=$?
+    kill -- "-$watchdog" 2>/dev/null
+    wait "$watchdog" 2>/dev/null
+    set +m
     set -e
     cat "$sec_log" >> "$LOG"
+    if [[ -e "$sec_log.timeout" ]]; then
+        echo "==> $name ... TIMEOUT after ${SECTION_TIMEOUT}s"
+        tail -n 30 "$sec_log"
+        echo "log: $LOG"
+        exit 1
+    fi
     if (( rc != 0 )); then
         echo "==> $name ... FAILED"
         if [[ "$verbose" != 1 ]]; then
@@ -461,9 +491,21 @@ echo "  ok  push, idempotent re-push, list, names, pull, and both refusals"
 
 # The one writer of machine.yml (tenon_machine.py) and the commands over it, through
 # the rendered runner; see the header of tests/machine-cli.sh.
+section_watchdog() {
+echo "==> section watchdog"
+./tests/check-watchdog.sh
+}
+
 section_machine_cli() {
 echo "==> machine.yml writer and commands"
 TENON_PY="$TENON_PY" ./tests/machine-cli.sh
+}
+
+# What bootstrap --events leaves behind is the command alone: the cli-tagged play is run for
+# real with no machine.yml and no layer cache, and the commands the UI uses first are run on it.
+section_cli_first_run() {
+echo "==> The command on a machine with no machine.yml"
+TENON_PY="$TENON_PY" ./tests/cli-first-run.sh
 }
 
 # The state file is a consumed interface (`tenon status`, and a UI later).

@@ -393,9 +393,14 @@ events_body() {
         [[ -z "${EV_SELFKILL_RUNTIME:-}" ]] || bash -c 'kill -TERM $$' || exit $?
     }
     install_galaxy_collections() { [[ -z "${EV_STALE:-}" ]] || error "stale warning"; }
-    offer_restore() { :; }; choose_layers() { :; }; clone_layers() { :; }
-    render_cli() { [[ -z "${EV_STALE:-}" ]] || exit 1; }; run_setup() { :; }; offer_backup() { :; }
-    run_playbook() { echo "${SUDO[*]}" > "$EV_LOG.sudo"; cat | wc -c | tr -d ' ' > "$EV_LOG.stdin"; }
+    # Events mode must stop at the command: none of these may run.
+    offer_restore() { echo offer_restore >> "$EV_LOG.called"; }; choose_layers() { echo choose_layers >> "$EV_LOG.called"; }
+    clone_layers() { echo clone_layers >> "$EV_LOG.called"; }; run_setup() { echo run_setup >> "$EV_LOG.called"; }
+    offer_backup() { echo offer_backup >> "$EV_LOG.called"; }; run_playbook() { echo run_playbook >> "$EV_LOG.called"; }
+    render_cli() {
+        [[ -z "${EV_STALE:-}" ]] || exit 1
+        echo "${SUDO[*]}" > "$EV_LOG.sudo"; cat | wc -c | tr -d ' ' > "$EV_LOG.stdin"
+    }
     MACHINE_FILE="${EV_MACHINE:-$WORK/no-such-machine.yml}"
     main "$@"
 }
@@ -406,7 +411,7 @@ events_run() {
 }
 events_bg() {
     rm -f "$WORK"/ev.log*; : > "$WORK/ev.log"
-    ( events_body --events "$WORK/ev.out" "$@" ) >"$WORK/ev.human" 2>"$WORK/ev.err" < /dev/null &
+    ( events_body --events "$WORK/ev.out" ) >"$WORK/ev.human" 2>"$WORK/ev.err" < /dev/null &
     ev_pid=$!
 }
 # "summary": one token per event; "error": the last error event's message. Fails on any non-JSON line or schema != 1.
@@ -432,49 +437,51 @@ steps="sudo clt homebrew prereqs"
 expected=""
 for s in $steps; do expected="$expected $s/start $s/ok"; done
 expected="${expected# } github/start needs-user/gh-device-code/463F-8C99/https://github.com/login/device github/ok"
-for s in engine runtime collections layers clone cli setup apply; do expected="$expected $s/start $s/ok"; done
-events_run --answers "$WORK/answers.yml"
-assert_eq "--events FILE: every line of the file is JSON with schema 1, steps in order, the real gh 2.106 device code parsed, then one done (a stub's forged done on stdout is not in it)" "0|$expected done" "$ev_rc|$(ev_read summary)"
+for s in engine runtime collections cli; do expected="$expected $s/start $s/ok"; done
+events_run
+assert_eq "--events FILE: every line of the file is JSON with schema 1, steps in order ending at cli, the real gh 2.106 device code parsed, then one done (a stub's forged done on stdout is not in it)" "0|$expected done" "$ev_rc|$(ev_read summary)"
+assert_eq "  it ran with no machine.yml and no answers, and never reached layers, setup, apply or the backup offer" "0|none" \
+    "$([[ -e "$WORK/no-such-machine.yml" ]] && echo 1 || echo 0)|$([[ -e "$WORK/ev.log.called" ]] && cat "$WORK/ev.log.called" || echo none)"
 assert_eq "  human output is on stdout, none of it in the events file; the file is private and ends on a complete line" "1|0|600|" \
     "$([[ "$(<"$WORK/ev.human")" == *"Workstation Setup"* ]] && echo 1)|$(grep -c 'Workstation Setup' "$WORK/ev.out")|$(file_mode "$WORK/ev.out")|$(tail -c 1 "$WORK/ev.out")"
 assert_eq "  a child's junk on stdout (and a forged event) stays out of the events file" "1|0" \
     "$([[ "$(<"$WORK/ev.human")" == *JUNK-from-brew* ]] && echo 1)|$(grep -c JUNK "$WORK/ev.out")"
 printf 'stale junk\n' > "$WORK/ev.out"; chmod 644 "$WORK/ev.out"
-events_run --answers "$WORK/answers.yml"
+events_run
 assert_eq "  an existing file is truncated and made 0600" "0|600" "$ev_rc|$(file_mode "$WORK/ev.out")"
 assert_eq "  no terminal input: stdin is /dev/null, and sudo is -n without an askpass" "0|sudo -n" "$(<"$WORK/ev.log.stdin")|$(<"$WORK/ev.log.sudo")"
 rm -rf "$WORK/evhome/.ssh"
-GH_NOKEY=1 events_run --answers "$WORK/answers.yml"
+GH_NOKEY=1 events_run
 assert_eq "  gh without a key (it uploads none without a terminal): bootstrap generates one and uploads it" "1|1" \
     "$([[ -f "$WORK/evhome/.ssh/id_ed25519.pub" ]] && echo 1)|$([[ -f "$WORK/ev.log.keyed" ]] && echo 1)"
 rm -rf "$WORK/evhome/.ssh"
 
 # Key selection: only the default identities, an existing private key is never replaced.
 mkdir -p "$WORK/evhome/.ssh"; printf 'PRIVATE' > "$WORK/evhome/.ssh/id_ed25519"
-GH_NOKEY=1 events_run --answers "$WORK/answers.yml"
+GH_NOKEY=1 events_run
 assert_eq "  an existing private key without .pub: the .pub is derived, the key untouched" "1|PRIVATE|$WORK/evhome/.ssh/id_ed25519.pub" \
     "$([[ "$(<"$WORK/evhome/.ssh/id_ed25519.pub")" == *derived* ]] && echo 1)|$(<"$WORK/evhome/.ssh/id_ed25519")|$(<"$WORK/ev.log.added")"
 rm -rf "$WORK/evhome/.ssh"; mkdir -p "$WORK/evhome/.ssh"
 printf 'PRIVATE' > "$WORK/evhome/.ssh/id_rsa"; printf 'ssh-rsa AAAA mine' > "$WORK/evhome/.ssh/id_rsa.pub"
-GH_NOKEY=1 events_run --answers "$WORK/answers.yml"
+GH_NOKEY=1 events_run
 assert_eq "  an existing default key is used as it is, nothing generated" "$WORK/evhome/.ssh/id_rsa.pub|ssh-rsa AAAA mine|no" \
     "$(<"$WORK/ev.log.added")|$(<"$WORK/evhome/.ssh/id_rsa.pub")|$([[ -e "$WORK/evhome/.ssh/id_ed25519" ]] && echo yes || echo no)"
 rm -rf "$WORK/evhome/.ssh"; mkdir -p "$WORK/evhome/.ssh"
 printf 'ssh-ed25519 AAAA cert' > "$WORK/evhome/.ssh/id_ed25519-cert.pub"; printf 'ssh-ed25519 AAAA work' > "$WORK/evhome/.ssh/work.pub"
-GH_NOKEY=1 events_run --answers "$WORK/answers.yml"
+GH_NOKEY=1 events_run
 assert_eq "  a non-default or certificate .pub is ignored: a default key is generated and uploaded" "$WORK/evhome/.ssh/id_ed25519.pub" "$(<"$WORK/ev.log.added")"
 rm -rf "$WORK/evhome/.ssh"
-GH_NOKEY=1 GH_NOADD=1 events_run --answers "$WORK/answers.yml"
+GH_NOKEY=1 GH_NOADD=1 events_run
 assert_eq "  SSH still refused after the upload: github fails, naming the key path" "1|1" \
     "$([[ "$(ev_read summary)" == *"github/fail error/1" ]] && echo 1)|$([[ "$(ev_read error)" == *"$WORK/evhome/.ssh/id_ed25519"* ]] && echo 1)"
 rm -rf "$WORK/evhome/.ssh"
-GH_OLD=1 events_run --answers "$WORK/answers.yml"
+GH_OLD=1 events_run
 assert_eq "  the older gh line (First copy your one-time code: X) still parses" "1" \
     "$([[ "$(ev_read summary)" == *"needs-user/gh-device-code/ABCD-1234/https://github.com/login/device"* ]] && echo 1)"
 assert_eq "  complete_lines drops a half-written last line" "x" "$(printf 'x\nOne-time code (AB' > "$WORK/partial"; complete_lines "$WORK/partial")"
 
 # SIGTERM while waiting for the device code: gh stopped, log removed, exactly one error event.
-GH_SLEEP=30 events_bg --answers "$WORK/answers.yml"
+GH_SLEEP=30 events_bg
 for _ in $(seq 1 100); do grep -q needs-user "$WORK/ev.out" 2>/dev/null && break; sleep 0.1; done
 ghpid="$(<"$WORK/ev.log.ghpid")"
 kill -TERM "$ev_pid"; ev_rc=0; wait "$ev_pid" || ev_rc=$?
@@ -483,41 +490,41 @@ assert_eq "  SIGTERM during the device-code wait exits 130 with one error event,
     "$ev_rc|$(grep -c '"type":"error"' "$WORK/ev.out")|$(kill -0 "$ghpid" 2>/dev/null && echo alive || echo gone)|$(find "$WORK/evtmp" -type f | wc -l | tr -d ' ')"
 
 # The wait is capped (15 minutes by default): gh is killed and the step fails.
-GH_SLEEP=30 EV_GH_TIMEOUT=1 events_run --answers "$WORK/answers.yml"
+GH_SLEEP=30 EV_GH_TIMEOUT=1 events_run
 ghpid="$(<"$WORK/ev.log.ghpid")"
 assert_eq "  an unentered code times out: github fails, error 1, gh killed" "1|1|gone" \
     "$ev_rc|$([[ "$(ev_read summary)" == *"github/fail error/1" ]] && echo 1)|$(kill -0 "$ghpid" 2>/dev/null && echo alive || echo gone)"
 
-SUDO_ASKPASS=/ui/askpass TENON_SUDO_PASSWORD=good events_run --answers "$WORK/answers.yml"
+SUDO_ASKPASS=/ui/askpass TENON_SUDO_PASSWORD=good events_run
 assert_eq "  SUDO_ASKPASS and NONINTERACTIVE=1 reach the installers" "1" \
     "$([[ "$(<"$WORK/ev.log")" == *"brew install yq askpass=/ui/askpass noninteractive=1"* ]] && echo 1)"
-SUDO_ASKPASS=/ui/askpass TENON_SUDO_PASSWORD=bad events_run --answers "$WORK/answers.yml"
+SUDO_ASKPASS=/ui/askpass TENON_SUDO_PASSWORD=bad events_run
 assert_eq "  a wrong sudo password exits 65 with an error event, before anything is installed" "65|sudo/start sudo/fail error/65|0" \
     "$ev_rc|$(ev_read summary)|$(wc -c < "$WORK/ev.log" | tr -d ' ')"
 
-events_run
-assert_eq "  no answers and no machine.yml: exit 64 with an error event, no step" "64|error/64" "$ev_rc|$(ev_read summary)"
+events_run --answers "$WORK/answers.yml"
+assert_eq "  --events with --answers is refused: exit 64, message on stderr, no step" "64|1" "$ev_rc|$([[ "$(<"$WORK/ev.err")" == *"takes no --answers"* ]] && echo 1)"
 
-EV_FAIL_RUNTIME=$'bad "quote" \\ back\nnew line\ttab' events_run --answers "$WORK/answers.yml"
+EV_FAIL_RUNTIME=$'bad "quote" \\ back\nnew line\ttab' events_run
 assert_eq "  a failing step reports fail, then error with the exit code, and exits non-zero" "1|1" \
     "$ev_rc|$([[ "$(ev_read summary)" == *"runtime/start runtime/fail error/1" ]] && echo 1)"
 assert_eq "  a message with quotes, backslashes, newlines and tabs stays valid JSON and round-trips" \
     $'bad "quote" \\ back\nnew line\ttab' "$(ev_read error)"
-EV_FAIL_RUNTIME=$'bad \xff byte' events_run --answers "$WORK/answers.yml"
+EV_FAIL_RUNTIME=$'bad \xff byte' events_run
 assert_eq "  invalid UTF-8 in a message is dropped, so the line stays valid JSON" "bad  byte" "$(ev_read error)"
-EV_STALE=1 events_run --answers "$WORK/answers.yml"
+EV_STALE=1 events_run
 assert_eq "  an error from an earlier step is not reported for a later failure" "Installing the tenon command failed" "$(ev_read error)"
 assert_eq "  the clt step emits skip only when the tools are missing" "1" \
-    "$(printf '#!/bin/bash\nexit 1\n' > "$EV/xcode-select"; events_run --answers "$WORK/answers.yml"; [[ "$(ev_read summary)" == *"sudo/ok clt/skip homebrew/start"* ]] && echo 1)"
+    "$(printf '#!/bin/bash\nexit 1\n' > "$EV/xcode-select"; events_run; [[ "$(ev_read summary)" == *"sudo/ok clt/skip homebrew/start"* ]] && echo 1)"
 printf '#!/bin/bash\nexit 0\n' > "$EV/xcode-select"
 
 # Refusals before any events file exists go to stderr with exit 64.
-( events_body --events "$WORK/no-such-dir/ev.out" --answers "$WORK/answers.yml" ) >"$WORK/ev.human" 2>"$WORK/ev.err" </dev/null; rc_dir=$?
+( events_body --events "$WORK/no-such-dir/ev.out" ) >"$WORK/ev.human" 2>"$WORK/ev.err" </dev/null; rc_dir=$?
 ( events_body --events ) >"$WORK/ev.human" 2>"$WORK/ev.err" </dev/null; rc_arg=$?
 assert_eq "--events with a missing directory or no file exits 64 on stderr, creating nothing" "64|64|1" \
     "$rc_dir|$rc_arg|$([[ ! -e "$WORK/no-such-dir" ]] && echo 1)"
 rm -f "$WORK/ev.out"
-EV_OS=Linux events_run --answers "$WORK/answers.yml"
+EV_OS=Linux events_run
 assert_eq "--events on Linux exits 64 with a clear message and writes no events file" "64|1|1" \
     "$ev_rc|$([[ "$(<"$WORK/ev.err")" == *"only supported on macOS"* ]] && echo 1)|$([[ ! -e "$WORK/ev.out" ]] && echo 1)"
 
@@ -530,7 +537,7 @@ export EV WORK
 cancel="$(EV_SLEEP_RUNTIME=1 "$TENON_PY" - "$WORK/launch.sh" "$WORK/ev.out" "$WORK/answers.yml" "$WORK/ev.log.sleeppid" "$WORK/ev.human" <<'PY'
 import json, os, signal, subprocess, sys, time
 launch, events, answers, sleepfile, human = sys.argv[1:]
-proc = subprocess.Popen(["bash", launch, "--events", events, "--answers", answers], start_new_session=True,
+proc = subprocess.Popen(["bash", launch, "--events", events], start_new_session=True,
                         stdin=subprocess.DEVNULL, stdout=open(human, "w"), stderr=subprocess.STDOUT)
 deadline = time.time() + 30
 child = None
@@ -565,18 +572,18 @@ PY
 assert_eq "cancel: SIGTERM to the process group exits 130, kills the foreground child, leaves one error event and no done" "130|gone|gone|1|0|error" "$cancel"
 
 # A child that dies of SIGTERM by itself (no cancel) is a real failure with its own status, not a cancel.
-EV_SELFKILL_RUNTIME=1 events_run --answers "$WORK/answers.yml"
+EV_SELFKILL_RUNTIME=1 events_run
 assert_eq "a child killed by SIGTERM without a cancel reports its real status (143), not 130" "143|1" \
     "$ev_rc|$([[ "$(ev_read summary)" == *"runtime/start runtime/fail error/143" ]] && echo 1)"
 
 # The events path itself: a symlink, a file someone else owns, or a place that cannot be written is exit 64 on stderr.
 ln -sf "$WORK/elsewhere" "$WORK/ev-link"
-( events_body --events "$WORK/ev-link" --answers "$WORK/answers.yml" ) >"$WORK/ev.human" 2>"$WORK/ev.err" </dev/null; rc_link=$?
+( events_body --events "$WORK/ev-link" ) >"$WORK/ev.human" 2>"$WORK/ev.err" </dev/null; rc_link=$?
 link_msg="$([[ "$(<"$WORK/ev.err")" == *"is a symlink"* ]] && echo 1)"
-( events_body --events /etc/hosts --answers "$WORK/answers.yml" ) >"$WORK/ev.human" 2>"$WORK/ev.err" </dev/null; rc_foreign=$?
+( events_body --events /etc/hosts ) >"$WORK/ev.human" 2>"$WORK/ev.err" </dev/null; rc_foreign=$?
 foreign_msg="$([[ "$(<"$WORK/ev.err")" == *"regular file you own"* ]] && echo 1)"
 mkdir -p "$WORK/ro-dir"; chmod 555 "$WORK/ro-dir"
-( events_body --events "$WORK/ro-dir/ev.out" --answers "$WORK/answers.yml" ) >"$WORK/ev.human" 2>"$WORK/ev.err" </dev/null; rc_ro=$?
+( events_body --events "$WORK/ro-dir/ev.out" ) >"$WORK/ev.human" 2>"$WORK/ev.err" </dev/null; rc_ro=$?
 ro_msg="$([[ "$(<"$WORK/ev.err")" == *"Cannot write the events file"* ]] && echo 1)"
 chmod 755 "$WORK/ro-dir"
 assert_eq "a symlinked, foreign-owned or unwritable events path exits 64 with a message, writing nothing" "64|1|64|1|64|1|1" \
@@ -681,7 +688,7 @@ print("held", flush=True)
 time.sleep(60)' "$FX_HOME/.local/state/tenon/run.lock" > "$WORK/holder.out" &
 holder=$!
 for _ in $(seq 1 50); do [[ -s "$WORK/holder.out" ]] && break; sleep 0.1; done
-fx_run --events "$WORK/ev.out" --answers "$WORK/answers.yml"
+fx_run --events "$WORK/ev.out"
 kill "$holder" 2>/dev/null; wait "$holder" 2>/dev/null
 assert_eq "a re-bootstrap while the lock is held exits 75 with an error event, before touching the checkout" "75|engine/fail error/75|$before" \
     "$fx_rc|$(ev_read summary | sed 's/.*\(engine\/fail error\/75\)$/\1/')|$(fx_head "$FX_HOME")"
@@ -734,7 +741,7 @@ assert_eq "a re-run prunes remote branches the fork deleted" "1|0" \
     "$had|$(git -C "$FX_HOME/.ansible/pull/tenon" branch -r | grep -c 'origin/side')"
 printf 'five\n' > "$FX/seed/f"; fx_commit four
 touch "$FX_HOME/.ansible/pull/tenon/.git/refs/remotes/origin/main.lock"
-fx_run --events "$WORK/ev.out" --answers "$WORK/answers.yml"
+fx_run --events "$WORK/ev.out"
 rm -f "$FX_HOME/.ansible/pull/tenon/.git/refs/remotes/origin/main.lock"
 assert_eq "a failing fetch exits 1 with an engine/fail and an error event naming the fetch" "1|1|1" \
     "$fx_rc|$([[ "$(ev_read summary)" == *"engine/fail error/1" ]] && echo 1)|$([[ "$(ev_read error)" == *"Cannot fetch"* ]] && echo 1)"

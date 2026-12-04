@@ -66,6 +66,7 @@ Extend the tests when you touch what they cover:
   layer merge module (`scripts/tenon_machine.py`, as `bootstrap.sh` calls it) and the core role
   over one fixture and compares them field by field; intended differences are listed in the
   script with their reason. It also pins the menu order and the winner of each overlapping id.
+- **`tests/cli-first-run.sh`** — the `cli`-tagged play run for real with no `machine.yml` and no layer cache (what `bootstrap.sh --events` leaves), then `status`, `questions`, `presets`, `layers list|add` and `setup --json --answers` through the command it deployed.
 - **`tests/machine-cli.sh`** (with `tests/fixtures/machine-{canonical,legacy}.yml`) — the one `machine.yml` writer and the commands over it, through the rendered runner against a scratch HOME and local git repos: canonical byte-for-byte round-trip, `layers list|add|pin|remove` (rollback, pruning, cache deletion), `questions`, `answer`, `presets`, `capabilities select|deselect`, the `run.lock` refusal (75), and that `tenon-layers` and the module reject the same bad layer entries.
 - **`tests/contract.yml`** — the merge logic. Confirm list vars append, scalar
   vars take the highest-priority value, capability ids collide correctly, and
