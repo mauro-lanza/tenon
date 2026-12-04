@@ -198,20 +198,23 @@ plus the selected capabilities' `packages:`, for detected managers only. The
 plus two task files. Homebrew taps are derived from
 `owner/tap/name`, so a tapped package cannot forget its tap.
 
-**Capability platforms.** Where a capability applies is derived once, in
-`scripts/tenon-layers`: its optional `platforms: [Darwin|Linux]` if set, else
-the platforms whose managers (`MANAGERS_<platform>`, kept equal to the profiles'
-`package_managers` by `check.sh`) appear in its `packages:`, plus any
+**Capability platforms.** `scripts/tenon_machine.py` owns the capability registry
+(`registry`, printed by `tenon capabilities --json`; `merged` and `tenon-layers
+capabilities` read it). Where a capability applies is derived there from the
+winning layer's declaration: its optional `platforms: [Darwin|Linux]` if set, else
+the platforms whose managers (the `package_managers` of each
+`roles/core/vars/platform/*.yml`, read at run time from `TENON_PLATFORM_DIR`, the
+copies the CLI deploys to `~/.local/share/tenon/platform/`; a checkout uses the repo's) appear in its `packages:`, plus any
 `extensions:` (every platform) and the `platform:` of its config entries; nothing
 platform-specific means both. Each list is then narrowed by the capability's
-`requires` chain. `capabilities list` reports it as `platforms` and `offerable`.
+`requires` chain, reported as `platforms` and `offerable`.
 Bootstrap's layer prompts and `tenon setup` (menu, preset entries, question options via `implies:`, through the
 merge module), `capabilities
 select` (exit 64) and `lint` (a capability offerable nowhere, or a preset naming
 one) all use it; apply only warns about a selected capability that is not
 offerable (`tenon_unofferable_selections`), the backstop for a hand-edited
-`machine.yml` or an `--answers` file. The derivation reads
-no profile at runtime: bootstrap runs before any checkout may exist.
+`machine.yml` or an `--answers` file. Lint still derives it in bash
+(`PLATFORMS_EXPR`, `MANAGERS_<platform>`, kept equal to the profiles by `check.sh`) until it moves to the module.
 
 Derivation was chosen over a layer-declared platform list because a declared list
 is one more string that can be wrong, and the failure is the same silent "found
@@ -392,8 +395,7 @@ deployed next to the other helpers with the `cli` tag.
 It filters for display only: capabilities the platform cannot offer are dropped,
 options implying one are hidden and a default on one moves to the first shown
 option, and presets lose such capabilities. Which capabilities those are comes
-from `tenon-layers capabilities list`, the single implementation of
-"Capability platforms". Capabilities are ordered so one follows the capability it
+from the registry ("Capability platforms"). Capabilities are ordered so one follows the capability it
 `requires`, because the prompt gate is a single forward pass; a requirement no
 layer declares leaves the entry in place. Each capability carries `present`: its
 `adopt_if_present` with `{{ home_dir }}` and `{{ homebrew_prefix }}` expanded,

@@ -22,6 +22,8 @@
     tenon_data_dir: "{{ home_dir }}/.local/share/tenon"
     # Outside this checkout so the drift re-clone cannot wipe it.
     tenon_layer_cache: "{{ tenon_data_dir }}/layers"
+    # Read by the helpers (tenon_machine.py) for each platform's package managers.
+    tenon_platform_dir: "{{ tenon_data_dir }}/platform"
     # Not a layer and not a cache: it can hold unpushed commits, which a layer sync hard-reset would destroy.
     tenon_backup_repo_dir: "{{ tenon_data_dir }}/backups"
     # Pinned: the ansible-pull default is hostname-keyed, and a changing mDNS suffix starts a second checkout.

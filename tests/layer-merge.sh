@@ -20,7 +20,7 @@ touch "$WORK/home/present" "$WORK/brew/present"
 # The module as the CLI will run it, with HOME as the engine's home_dir.
 merged_module() {
     HOME="$WORK/home" "$PY" scripts/tenon_machine.py merged --manifest "$1" --cache "$FIXTURE/cache" \
-        --platform "$(uname -s)" --homebrew-prefix "$WORK/brew" --layers-script scripts/tenon-layers
+        --platform "$(uname -s)" --homebrew-prefix "$WORK/brew"
 }
 
 engine_merge() {
@@ -206,6 +206,23 @@ if cycle_out="$(merged_module "$FIXTURE/machine-cycle.yml" 2>&1)"; then
 fi
 [[ "$cycle_out" == *"requires cycle: cyc-a -> cyc-b -> cyc-a"* ]] || { echo "ERROR: cycle reported wrongly: $cycle_out" >&2; exit 1; }
 echo "  ok  a requires cycle fails the module, naming the cycle"
+
+# A `requires` that is not one id, or a `platforms` that is not a list, is a clear error naming layer, id and field.
+mkdir -p "$WORK/shape/cache/listreq" "$WORK/shape/cache/scalarplat"
+printf 'capabilities:\n  - {id: multi, requires: [a, b]}\n' > "$WORK/shape/cache/listreq/capabilities.yml"
+printf 'capabilities:\n  - {id: bare, platforms: Darwin}\n' > "$WORK/shape/cache/scalarplat/capabilities.yml"
+for shape in "listreq|multi|requires" "scalarplat|bare|platforms"; do
+    IFS='|' read -r layer id field <<< "$shape"
+    printf 'layers:\n  - {name: %s, priority: 10, repo: r}\n' "$layer" > "$WORK/shape/$layer.yml"
+    if shape_out="$(HOME="$WORK/home" "$PY" scripts/tenon_machine.py merged --manifest "$WORK/shape/$layer.yml" --cache "$WORK/shape/cache" \
+        --platform "$(uname -s)" --homebrew-prefix "$WORK/brew" 2>&1)"; then
+        echo "ERROR: the module accepted a malformed $field" >&2
+        exit 1
+    fi
+    [[ "$shape_out" == *"Layer '$layer' capability '$id': $field must be"* && "$shape_out" != *Traceback* ]] \
+        || { echo "ERROR: a malformed $field was reported wrongly: $shape_out" >&2; exit 1; }
+done
+echo "  ok  a malformed requires or platforms fails with the layer, id and field, not a traceback"
 "$PY" scripts/tenon_machine.py cycles "$FIXTURE/cache/low" "$FIXTURE/cache/mid" "$FIXTURE/cache/high" \
     || { echo "ERROR: the winning layers' requires have no cycle, but cycles reported one" >&2; exit 1; }
 echo "  ok  cycles reads the winning layer's requires"

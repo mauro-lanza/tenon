@@ -387,6 +387,9 @@
   register: _capability_listing
   changed_when: false
   check_mode: false
+  environment:
+    TENON_RUNTIME_PY: "{{ ansible_playbook_python }}"
+    TENON_PLATFORM_DIR: "{{ role_path }}/vars/platform"
   # No declaration, no selection: there is nothing to ask the registry about.
   when: machine_file.stat.exists
 

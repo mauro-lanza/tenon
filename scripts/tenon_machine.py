@@ -23,6 +23,7 @@ import yaml
 SCHEMA = 1
 EXIT_USAGE = 64
 EXIT_BUSY = 75
+PLATFORM_DIR = Path(os.environ.get("TENON_PLATFORM_DIR") or Path(__file__).resolve().parent.parent / "roles/core/vars/platform")
 HOME_DIR = re.compile(r"\{\{\s*home_dir\s*\}\}")
 HOMEBREW_PREFIX = re.compile(r"\{\{\s*homebrew_prefix\s*\}\}")
 TEMPLATED = re.compile(r"\{\{.*\}\}")
@@ -240,16 +241,89 @@ def layers_script_env() -> dict[str, str]:
     return {**os.environ, "TENON_RUNTIME_PY": sys.executable, "TENON_MACHINE_MODULE": str(Path(__file__).resolve())}
 
 
-def unofferable_ids(layers_script: Path, manifest: Path, cache: Path, platform: str) -> set[str]:
-    """Capabilities `tenon-layers capabilities list` marks as not offerable on the platform."""
-    listing = subprocess.run(
-        ["/bin/bash", str(layers_script), "capabilities", "list",
-         "--manifest", str(manifest), "--cache", str(cache), "--platform", platform],
-        capture_output=True, text=True, check=False, env=layers_script_env(),
+def platform_managers() -> dict[str, set[str]]:
+    """Each platform's package managers, from its profile."""
+    if not PLATFORM_DIR.is_dir():
+        raise MachineError(f"the platform profiles are missing at {PLATFORM_DIR}; run `tenon apply --tags cli`")
+    return {
+        profile.stem: set(yaml.safe_load(profile.read_text(encoding="utf-8"))["tenon_platform"]["package_managers"])
+        for profile in sorted(PLATFORM_DIR.glob("*.yml"))
+    }
+
+
+def check_capability_shape(capability: dict[str, Any]) -> None:
+    """`requires` is one id and `platforms` a list; anything else would be matched or derived wrongly, so it is refused where it enters."""
+    for field, kind, wanted in (("requires", str, "an id"), ("platforms", list, "a list")):
+        value = capability.get(field)
+        if value is not None and not isinstance(value, kind):
+            raise MachineError(f"Layer '{capability['layer']}' capability '{capability['id']}': {field} must be {wanted}, got {value!r}")
+
+
+def capability_platforms(capability: dict[str, Any], managers: dict[str, set[str]]) -> list[str]:
+    """A declared `platforms:`, else those whose managers its packages use, plus every platform for extensions and each config entry's platform; none of these means all."""
+    declared = capability.get("platforms")
+    if isinstance(declared, list):
+        return declared
+    packages = capability.get("packages")
+    used = set(packages) if isinstance(packages, dict) else set()
+    found = {platform for platform, owned in managers.items() if used & owned}
+    if capability.get("extensions"):
+        found |= set(managers)
+    config = capability.get("config")
+    if isinstance(config, list):
+        found |= {entry["platform"] for entry in config if isinstance(entry, dict) and isinstance(entry.get("platform"), str)}
+    return sorted(found) or sorted(managers)
+
+
+def narrow_by_requires(platforms: dict[str, list[str]], requires: dict[str, Any]) -> dict[str, list[str]]:
+    """Drop a platform from a capability when what it requires is declared and lacks it, until nothing changes."""
+    while True:
+        narrowed = {
+            id_: [p for p in listed if requires[id_] is None or requires[id_] not in platforms or p in platforms[requires[id_]]]
+            for id_, listed in platforms.items()
+        }
+        if narrowed == platforms:
+            return narrowed
+        platforms = narrowed
+
+
+def capability_registry(manifest: Path, cache: Path, platform: str, homebrew_prefix: str) -> list[dict[str, Any]]:
+    """The merged capabilities, highest-priority layer winning each id, sorted by id, with where each is offerable and whether it is selected or adopted."""
+    managers = platform_managers()
+    if platform not in managers:
+        raise MachineError(f"Unknown platform: {platform} (expected one of: {' '.join(managers)})")
+    machine = load_machine(manifest)
+    declared = merge_layer_file(layer_dirs_by_priority(manifest, cache), "capabilities.yml", "capabilities")
+    for c in declared:
+        check_capability_shape(c)
+    platforms = narrow_by_requires(
+        {c["id"]: capability_platforms(c, managers) for c in declared},
+        {c["id"]: c.get("requires") for c in declared},
     )
-    if listing.returncode != 0:
-        sys.exit(f"Cannot read the capability registry:\n{listing.stderr}")
-    return {c["id"] for c in json.loads(listing.stdout)["capabilities"] if not c["offerable"]}
+    rows = []
+    for c in sorted(declared, key=lambda c: c["id"]):
+        selected = c["id"] in machine.selected_capabilities
+        row: dict[str, Any] = {"id": c["id"], "desc": c.get("desc"), "layer": c["layer"]}
+        if c.get("requires") is not None:
+            row["requires"] = c["requires"]
+        if c.get("packages") is not None:
+            row["packages"] = c["packages"]
+        rows.append({
+            **row,
+            "platforms": platforms[c["id"]],
+            "selected": selected,
+            "active": selected or is_present(text(c.get("adopt_if_present")), Path.home(), homebrew_prefix),
+            "offerable": platform in platforms[c["id"]],
+        })
+    return rows
+
+
+def registry(args: argparse.Namespace) -> None:
+    if not args.manifest.is_file():
+        raise MachineError(f"Layer manifest does not exist: {args.manifest}")
+    if not args.cache.is_dir():
+        raise MachineError(f"No layer cache at: {args.cache}; run `tenon layers sync`")
+    print(json.dumps({"schema": SCHEMA, "capabilities": capability_registry(args.manifest, args.cache, args.platform, args.homebrew_prefix)}))
 
 
 def is_present(adopt_if_present: str, home: Path, homebrew_prefix: str) -> bool:
@@ -366,7 +440,7 @@ def merged(args: argparse.Namespace) -> dict[str, Any]:
     layers = layer_dirs_by_priority(args.manifest, args.cache)
     if not layers:
         return {"schema": SCHEMA, "capabilities": [], "questions": [], "presets": [], "presets_dropped": []}
-    hidden = unofferable_ids(args.layers_script, args.manifest, args.cache, args.platform)
+    hidden = {c["id"] for c in capability_registry(args.manifest, args.cache, args.platform, args.homebrew_prefix) if not c["offerable"]}
     presets, presets_dropped = merged_presets(layers, hidden)
     return {
         "schema": SCHEMA,
@@ -894,8 +968,13 @@ def main() -> None:
     merge.add_argument("--cache", type=Path, required=True)
     merge.add_argument("--platform", required=True)
     merge.add_argument("--homebrew-prefix", required=True)
-    merge.add_argument("--layers-script", type=Path, required=True)
     merge.set_defaults(run=lambda args: print(json.dumps(merged(args))))
+    listing = commands.add_parser("registry", help="the merged capability registry with where each is offerable, as `tenon capabilities --json` prints it")
+    listing.add_argument("--manifest", type=Path, required=True)
+    listing.add_argument("--cache", type=Path, required=True)
+    listing.add_argument("--platform", required=True)
+    listing.add_argument("--homebrew-prefix", required=True)
+    listing.set_defaults(run=registry)
     check = commands.add_parser("cycles", help="fail on a requires cycle; layer directories in ascending priority, the last winning")
     check.add_argument("layers", type=Path, nargs="+")
     check.set_defaults(run=cycles)

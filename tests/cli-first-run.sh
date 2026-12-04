@@ -37,7 +37,15 @@ HOME="$H" ANSIBLE_COLLECTIONS_PATH="$REAL_HOME/.ansible/collections:$PWD/.ansibl
     || { cat "$T/play.log" >&2; fail "the cli-tagged play failed without a machine.yml"; }
 [[ -x "$H/.local/bin/tenon" ]] || fail "the play rendered no tenon command"
 [[ ! -e "$MACHINE" && ! -e "$CACHE" ]] || fail "the cli-tagged play created machine.yml or the layer cache"
-echo "  ok  the play deploys the command and creates neither machine.yml nor a layer cache"
+PLATFORM_DIR="$H/.local/share/tenon/platform"
+[[ "$(stat -f %Lp "$PLATFORM_DIR" 2>/dev/null || stat -c %a "$PLATFORM_DIR")" == 755 ]] || fail "$PLATFORM_DIR is not mode 0755"
+for profile in roles/core/vars/platform/*.yml; do
+    deployed="$PLATFORM_DIR/$(basename "$profile")"
+    [[ "$(stat -f %Lp "$deployed" 2>/dev/null || stat -c %a "$deployed")" == 644 ]] || fail "$deployed is missing or not mode 0644"
+    cmp -s "$profile" "$deployed" || fail "$deployed differs from $profile"
+done
+[[ ! -e "$H/.local/bin/tenon-platform" ]] || fail "profiles were deployed onto PATH"
+echo "  ok  the play deploys the command and the platform profiles (0755/0644) and creates neither machine.yml nor a layer cache"
 
 tn() { HOME="$H" "$H/.local/bin/tenon" "$@"; }
 # expect_rc WANT CMD...: the exit code, with the combined output left in $out.
@@ -70,6 +78,8 @@ expect_rc 0 presets --json
 [[ "$(field '[.presets[].id] | join(",")')" == starter ]] || fail "presets --json after add: $out"
 expect_rc 0 capabilities --json
 [[ "$(field '[.capabilities[].id] | join(",")')" == cap-a ]] || fail "capabilities --json after add: $out"
+[[ "$(HOME="$H" TENON_RUNTIME_PY="$PY" "$H/.local/bin/tenon-layers" capabilities list --manifest "$MACHINE" --cache "$CACHE" | yq -p json -r '.capabilities[0].id')" == cap-a ]] \
+    || fail "tenon-layers called directly cannot read the deployed profiles"
 echo "  ok  layers add syncs and creates machine.yml; questions, presets and capabilities then see the layer"
 
 printf 'answers:\n  editor: zed\nselected_capabilities: [cap-a]\n' > "$T/answers.yml"

@@ -9,6 +9,7 @@ Run with Ansible's interpreter, which has jinja2 and PyYAML.
 """
 import os
 import shlex
+import shutil
 import sys
 
 import jinja2
@@ -20,6 +21,7 @@ root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 with open(os.path.join(root, "roles/core/vars/platform", platform + ".yml")) as f:
     profile = yaml.safe_load(f)["tenon_platform"]
+shutil.copytree(os.path.join(root, "roles/core/vars/platform"), os.path.join(t, "platform"), dirs_exist_ok=True)
 
 # Ansible renders templates with trim_blocks, and provides `quote`.
 env = jinja2.Environment(undefined=jinja2.StrictUndefined, keep_trailing_newline=True, trim_blocks=True)
@@ -33,7 +35,7 @@ v = dict(
     tenon_config_dir=t + "/config", tenon_backup_repo_dir=t + "/backups",
     tenon_runtime_bin=t + "/bin", tenon_runtime_tools=t + "/tools",
     tenon_python_version="3.14", tenon_pull_dir=t + "/pull",
-    tenon_bin_dir=t + "/bin", tenon_schema_version=2,
+    tenon_bin_dir=t + "/bin", tenon_schema_version=2, tenon_platform_dir=t + "/platform",
     drift_correction_log_retention_days=30, drift_correction_stale_after_days=14,
     drift_correction_connectivity_timeout=1, tenon_repositories_override_file=t + "/repositories.yml",
     drift_correction_enabled=True, drift_correction_schedule_hour=10, drift_correction_schedule_minute=0,

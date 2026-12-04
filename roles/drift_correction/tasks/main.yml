@@ -21,6 +21,15 @@
     mode: "0700"
   tags: [cli]
 
+# The helpers read each platform's package managers from these copies (TENON_PLATFORM_DIR, set by the runner).
+- name: Deploy the platform profiles the helpers read
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/roles/core/vars/platform/"
+    dest: "{{ tenon_platform_dir }}/"
+    mode: "0644"
+    directory_mode: "0755"
+  tags: [cli]
+
 # Standalone helpers, deployed side by side: bootstrap.sh needs tenon-layers and
 # tenon-machine before the runner exists, and tenon-layers lint runs
 # tenon_machine.py (the layer merge) next to itself.

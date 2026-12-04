@@ -152,7 +152,8 @@ def registry_candidates(manifest, desired, registry):
         return []
     try:
         done = subprocess.run([layers_bin, "capabilities", "list", "--manifest", machine_file, "--cache", layer_cache,
-                               "--homebrew-prefix", brew_prefix], capture_output=True, text=True, timeout=60)
+                               "--homebrew-prefix", brew_prefix], capture_output=True, text=True, timeout=60,
+                              env={**os.environ, "TENON_RUNTIME_PY": sys.executable})
         capabilities = json.loads(done.stdout)["capabilities"] if done.returncode == 0 else []
     except (OSError, subprocess.SubprocessError, ValueError, KeyError):
         return []

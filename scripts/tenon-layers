@@ -7,6 +7,8 @@ PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:${PATH:-}"
 RUNTIME_PY="${TENON_RUNTIME_PY:-$HOME/.local/share/tenon/runtime/tools/ansible-core/bin/python}"
 # bootstrap.sh runs this script from a download and points the override at its own copy of the module.
 MACHINE_MODULE="${TENON_MACHINE_MODULE:-$(dirname "${BASH_SOURCE[0]}")/tenon_machine.py}"
+# Where the module reads each platform's package managers; the CLI deploys them here.
+export TENON_PLATFORM_DIR="${TENON_PLATFORM_DIR:-$HOME/.local/share/tenon/platform}"
 
 usage() {
     cat <<'EOF'
@@ -205,9 +207,8 @@ lint_note_count=0
 # manager any of them declares; check.sh asserts both match the profiles.
 LINT_PLATFORMS="Darwin Linux"
 LINT_MANAGERS="brew cask pacman aur flatpak uv"
-# Each platform profile's package_managers; check.sh asserts both match. The one
-# source of where a capability can be offered (see "Capability platforms" in
-# docs/architecture.md); bootstrap.sh reads it through `capabilities list`.
+# Each platform profile's package_managers; check.sh asserts both match. Lint
+# alone still derives platforms in bash; tenon_machine.py reads the profiles itself.
 MANAGERS_Darwin="brew cask uv"
 MANAGERS_Linux="pacman aur flatpak uv"
 export MANAGERS_Darwin MANAGERS_Linux
@@ -550,42 +551,7 @@ lint_layers() {
 }
 
 # ─── capabilities ────────────────────────────────────────────────────────────
-# Merged registry (highest-priority layer wins per id), as the engine builds it,
-# read from the synced cache. `select`/`deselect` edit only machine.yml.
-caps_registry() {
-    local manifest="$1" cache="$2" homebrew_prefix="$3" platform="$4"
-    local name ord=0 ndjson="" selected adopted="" id adopt
-    while IFS= read -r name; do
-        ord=$((ord + 1))
-        [[ -f "$cache/$name/capabilities.yml" ]] || continue
-        # shellcheck disable=SC2016 # `strenv` is yq's, not a shell expansion
-        ndjson+="$(layer="$name" ord="$ord" yq -o=json -I0 ".capabilities[]? | {
-            \"id\": .id, \"desc\": .desc, \"layer\": strenv(layer), \"ord\": (strenv(ord) | to_number),
-            \"requires\": .requires, \"adopt\": .adopt_if_present, \"packages\": .packages,
-            \"platforms\": $PLATFORMS_EXPR}" \
-            "$cache/$name/capabilities.yml")"$'\n'
-    done < <(yq -r '.layers | sort_by(.priority) | .[].name' "$manifest")
-    [[ -n "$ndjson" ]] || { echo '[]'; return 0; }
-
-    local merged
-    merged="$(printf '%s' "$ndjson" | yq ea -p json -o json -I0 '[.] | map(select(.id != null)) | group_by(.id) | map(sort_by(.ord) | .[-1])')"
-    merged="$(narrow_by_requires "$merged")"
-    selected=" $(yq -r '.selected_capabilities[]?' "$manifest" | tr '\n' ' ')"
-    while IFS=$'\t' read -r id adopt; do
-        [[ -n "$adopt" ]] || continue
-        adopt="${adopt//\{\{ home_dir \}\}/$HOME}"
-        adopt="${adopt//\{\{ homebrew_prefix \}\}/$homebrew_prefix}"
-        [[ -e "$adopt" ]] && adopted+=" $id "
-    done < <(printf '%s' "$merged" | yq -p json -r '.[] | select(.adopt != null) | .id + "\t" + .adopt')
-    # shellcheck disable=SC2016 # `$c` and `strenv` are yq's
-    printf '%s' "$merged" | selected="$selected" adopted="$adopted" platform="$platform" yq -p json -o json -I0 \
-        'sort_by(.id) | map(. as $c
-            | .selected = (strenv(selected) | contains(" " + $c.id + " "))
-            | .active = (.selected or (strenv(adopted) | contains(" " + $c.id + " ")))
-            | .offerable = (.platforms | any_c(. == strenv(platform)))
-            | del(.ord) | del(.adopt) | del(.requires | select(. == null)) | del(.packages | select(. == null)))'
-}
-
+# The registry is built by tenon_machine.py; `select`/`deselect` edit only machine.yml.
 capabilities() {
     local sub="${1:-}" manifest="" cache="" homebrew_prefix="" platform
     platform="$(uname -s)"
@@ -601,28 +567,26 @@ capabilities() {
             *) ids+=("$1"); shift ;;
         esac
     done
-    [[ " $LINT_PLATFORMS " == *" $platform "* ]] || die "Unknown platform: $platform (expected one of: $LINT_PLATFORMS)"
-    [[ -f "$manifest" ]] || die "Layer manifest does not exist: ${manifest:-(--manifest not given)}"
-    [[ -d "$cache" ]] || die "No layer cache at: ${cache:-(--cache not given)}; run \`tenon layers sync\`"
+    [[ -n "$manifest" && -n "$cache" ]] || die "--manifest and --cache are required"
 
     local registry
-    registry="$(caps_registry "$manifest" "$cache" "$homebrew_prefix" "$platform")"
+    registry="$(machine_module registry --manifest "$manifest" --cache "$cache" --platform "$platform" --homebrew-prefix "$homebrew_prefix")" || exit 1
     case "$sub" in
         list)
-            printf '{"schema": 1, "capabilities": %s}\n' "$registry"
+            printf '%s\n' "$registry"
             ;;
         select|deselect)
             [[ ${#ids[@]} -gt 0 ]] || { echo "Usage: tenon capabilities $sub <id>..." >&2; exit 64; }
             local id known current offerable
-            known="$(printf '%s' "$registry" | yq -p json -r '.[].id')"
-            offerable="$(printf '%s' "$registry" | yq -p json -r '.[] | select(.offerable) | .id')"
+            known="$(printf '%s' "$registry" | yq -p json -r '.capabilities[].id')"
+            offerable="$(printf '%s' "$registry" | yq -p json -r '.capabilities[] | select(.offerable) | .id')"
             current="$(yq -r '.selected_capabilities[]?' "$manifest")"
             # Validated up front so a typo changes nothing. A stale id already in
             # machine.yml may still be deselected.
             for id in "${ids[@]}"; do
                 if [[ "$sub" == select ]] && lint_has "$id" "$known" && ! lint_has "$id" "$offerable"; then
                     printf 'ERROR: capability %s is not offerable on %s: %s\n' "'$id'" "$platform" \
-                        "$(printf '%s' "$registry" | id="$id" yq -p json -r '.[] | select(.id == strenv(id)) | "it targets " + (.platforms | join(", "))')" >&2
+                        "$(printf '%s' "$registry" | id="$id" yq -p json -r '.capabilities[] | select(.id == strenv(id)) | "it targets " + (.platforms | join(", "))')" >&2
                     exit 64
                 fi
                 lint_has "$id" "$known" && continue
