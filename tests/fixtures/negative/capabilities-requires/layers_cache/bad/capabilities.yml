@@ -1,0 +1,2 @@
+capabilities:
+  - {id: multi, desc: "requires a list", requires: [a, b]}

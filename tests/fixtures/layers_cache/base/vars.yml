@@ -2,6 +2,13 @@
 contract_list:
   - base
 contract_scalar: base
+# A capability's config `dest` and `adopt_if_present` templated with a layer var: the registry reaches Ansible
+# as loaded data, so its Jinja must still render there.
+contract_cfg_dir: /tmp/cs-contract
+# Null in a higher layer drops the key, so this survives; maps merge key by key.
+contract_nullkey: kept
+contract_dedup: [low, both]
+contract_nested: {a: base, b: base}
 # Templated as include_vars READS this file, so it proves the answers were
 # applied BEFORE the layer var merge. Applied only after, this would silently
 # bake in the old default and answering the question would do nothing.

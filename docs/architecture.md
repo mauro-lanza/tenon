@@ -123,7 +123,7 @@ merging, so the consuming role's own default applies.
 
 Selecting a tool records its capability `id` in `selected_capabilities` — the
 only selection state in `~/.config/tenon/machine.yml`. The engine merges every layer's
-`capabilities.yml` into a registry and derives the whole role interface from it,
+`capabilities.yml` into a registry (in `tenon_machine.py`, see "Layer merge") and derives the whole role interface from it,
 so the engine hardcodes no package names or paths:
 
 - **active capabilities** = `selected_capabilities` ∪ any capability whose
@@ -383,11 +383,21 @@ Presets are read by one place, the merge module (`scripts/tenon_machine.py`), an
 only by `tenon setup` and `tenon presets --json`; they are never persisted, and
 no engine role reads them.
 
-**Layer merge.** `scripts/tenon_machine.py merged` is the one implementation of the menu-side
-merge; `tenon setup|questions|presets|answer` read the same output. It walks the manifest in descending priority (on a tie the later manifest
-entry first, as the engine lets it win), takes the first declaration of each id
-wholesale, and prints one JSON document: `capabilities`, `questions`, `presets`
-(each item carrying its winning `layer`) and `presets_dropped`. The module runs with
+**Layer merge.** The capability merge has one owner, `scripts/tenon_machine.py`: it
+walks the manifest in descending priority (on a tie the later manifest
+entry first, as the engine lets it win) and takes the first declaration of each id
+wholesale. Its callers read that one result. `merged` prints the menus (`capabilities`,
+`questions`, `presets`, each item carrying its winning `layer`, and `presets_dropped`)
+that `tenon setup|questions|presets|answer` read; `registry` prints the
+`tenon capabilities --json` shape; `engine-registry` writes the winning entries as
+written (Jinja untouched) and the ids the platform cannot offer to a temporary vars file,
+which the core role loads with `include_vars` (trusted, so a `{{ home_dir }}` in a
+config `dest` still renders; `-e` would outrank the `selected_capabilities` fold, and
+command output is untrusted). Ansible renders `adopt_if_present`, package strings and
+config paths itself. What stays in Ansible is what needs its templating: the vars merge
+(`vars/<platform>.yml`, lazy Jinja), answers and their `set`/`set_var` payloads,
+`files/` against `templates/` lookup, and the questions merge with its reserved-key
+guards, which need the engine's reserved lists. The module runs with
 the runtime's Python, which has PyYAML because ansible-core depends on it. Bootstrap
 runs the script from its engine clone and the CLI from `~/.local/bin`, where it is
 deployed next to the other helpers with the `cli` tag.
@@ -401,10 +411,9 @@ layer declares leaves the entry in place. Each capability carries `present`: its
 `adopt_if_present` with `{{ home_dir }}` and `{{ homebrew_prefix }}` expanded,
 probed for existence.
 
-The engine's `merge_layer_*.yml` reach the same union-by-id result ascending,
-with the last write winning, and keep the registry complete.
-`tests/layer-merge.sh` runs both over one fixture and compares them, listing
-every intended difference.
+`tests/contract.yml` runs the engine over `tests/fixtures/layers_cache` (the winner of an
+overlapping id, templated paths and packages, the vars merge) and `tests/setup.py` the menus
+over `tests/fixtures/merge` (order, winners, presence, malformed input).
 
 The module reads YAML with PyYAML, as Ansible does, so it follows YAML 1.1: an
 unquoted `yes`/`no`/`on`/`off` is a bool and `1.50` is `1.5`. A `requires` cycle is
@@ -551,7 +560,7 @@ Step ids, in order: `sudo`, `clt` (macOS), `homebrew` (macOS), `prereqs`, `githu
 
 Events are appended with one `printf` per line, so **the reader contract** is: keep an unterminated tail and parse only `\n`-terminated lines (a long line may land in several writes); the end of a run is the `done` or `error` event, or the process exiting; and the file is private (0600). The file must be a regular file you own and not a symlink, else exit 64 on stderr. **Cancel** is SIGTERM to the process group: the reader starts bootstrap as a session leader, the children die with the group, bootstrap's trap sets a cancel flag and exits 130 with exactly one `error` event (a child that dies of SIGTERM by itself, with no cancel, keeps its own status, 143), stops the background gh login and removes its temporary files. A terminal Ctrl-C already reaches the whole foreground group, so that path is unchanged. Standard input is `/dev/null`, so nothing waits for a terminal; without `SUDO_ASKPASS`, bootstrap's own `sudo` is `sudo -n` and fails fast.
 
-With `SUDO_ASKPASS` set (the UI passes `scripts/askpass` and `TENON_SUDO_PASSWORD`), the password is checked once with `sudo -A` and Homebrew's installer, which sets `NONINTERACTIVE=1`, uses `sudo -A` and installs the Command Line Tools itself. `gh auth login --web` runs without a terminal and asks nothing; it prints a one-time code (`One-time code (XXXX-XXXX) copied to clipboard`, or `First copy your one-time code: XXXX-XXXX` in older gh) and `Open this URL to continue in your web browser: URL`. Complete lines only are parsed into the `needs-user` event, and bootstrap waits for gh to finish, at most 15 minutes (`TENON_GH_TIMEOUT` seconds), then kills it and fails the step. Without a terminal gh uploads no SSH key, so bootstrap generates an ed25519 key without a passphrase if none exists and uploads it with `gh ssh-key add`. Bootstrap never opens the browser: the UI does.
+With `SUDO_ASKPASS` set (the UI passes `scripts/askpass` and `TENON_SUDO_PASSWORD`), the password is checked once with `sudo -A` and Homebrew's installer, which sets `NONINTERACTIVE=1` (that alone forces `sudo -n`, but `install.sh` prefers `sudo -A` when `SUDO_ASKPASS` is set), uses `sudo -A` and installs the Command Line Tools itself. `gh auth login --web` runs without a terminal, does not wait for Enter and asks nothing; it prints a one-time code (`One-time code (XXXX-XXXX) copied to clipboard`, or `First copy your one-time code: XXXX-XXXX` in older gh) and `Open this URL to continue in your web browser: URL`. Complete lines only are parsed into the `needs-user` event, and bootstrap waits for gh to finish, at most 15 minutes (`TENON_GH_TIMEOUT` seconds), then kills it and fails the step. Without a terminal gh uploads no SSH key, so bootstrap generates an ed25519 key without a passphrase if none exists and uploads it with `gh ssh-key add`. Bootstrap never opens the browser: the UI does.
 
 ### Bootstrap internals
 
@@ -934,7 +943,6 @@ plus a library of primitives the real roles call via `tasks_from`.
 |---|---|
 | `tasks/main.yml` | Platform check, machine-declaration loading, layer var merge, capability registry + adoption probe, and the derived interface (packages, config deploys, reminders). |
 | `tasks/merge_layer_vars.yml` | Merge one layer's `vars.yml` into play scope: enforces `schema_version`, rejects reserved keys, appends lists, overrides scalars. |
-| `tasks/merge_layer_capabilities.yml` | Merge one layer's `capabilities.yml` into the capability registry. |
 | `tasks/merge_layer_questions.yml` | Merge one layer's `questions.yml` into the question registry, rejecting any `set:` payload that names a reserved key. |
 | `tasks/deploy_layer_file.yml` | Resolve **and** deploy one layer file/template: creates the parent dir, copies or templates, no-ops when no layer provides the key. Leaves the destination's mode alone unless `tenon_deploy_executable` is set. The primitive behind every "a layer supplies this file" case — capability `config:` bundles, the prompt, editor settings, `~/.zshrc`. |
 | `scripts/tenon-layers` | Sync layer repos into the cache. Validates layer names and `schema_version`, and force-syncs to `origin` (fetch + hard reset), so a diverged or hand-edited cache can never silently persist. Repo URLs are used as written — an explicit `https://` is not rewritten to SSH, since that is a deliberate choice where port 22 is blocked. |

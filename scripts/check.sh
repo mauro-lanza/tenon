@@ -12,7 +12,7 @@ SECTION_TIMEOUT="${TENON_CHECK_SECTION_TIMEOUT:-600}"
 
 # Section names, in run order. Each is a function of the same name with `-`
 # turned into `_`, defined below.
-SECTIONS=(shellcheck bootstrap watchdog layer-merge templates syntax contract machine machine-cli cli-first-run setup run-state runstate
+SECTIONS=(shellcheck bootstrap watchdog templates syntax contract machine machine-cli cli-first-run setup run-state runstate
           manifest progress roles runner negative layers agreement ansible-lint)
 
 verbose="${TENON_CHECK_VERBOSE:-0}"
@@ -227,14 +227,6 @@ TENON_PY="$TENON_PY" ./tests/bootstrap-prompts.sh
 section_setup() {
 echo "==> tenon setup: prompts, precedence, headless"
 "$TENON_PY" tests/setup.py
-}
-
-# The layer merge exists twice: scripts/tenon_machine.py (the menus `tenon setup`
-# offers) and the core role (the registries a run uses). Both run over one fixture
-# and must agree; see the header of tests/layer-merge.sh.
-section_layer_merge() {
-echo "==> Layer merge: bootstrap.sh vs engine"
-TENON_PY="$TENON_PY" ./tests/layer-merge.sh
 }
 
 # Templated shell only becomes shell after rendering, so a broken runner would
@@ -1087,6 +1079,8 @@ expect_layer_failure() {
 expect_layer_failure reserved "defines reserved key"
 expect_layer_failure schema "requires schema_version 99"
 expect_layer_failure schema-old "requires schema_version 1"
+# An explicit null is no schema_version, not a default of 1.
+expect_layer_failure schema-null "requires schema_version"
 # Reserved by PREFIX, not by name: the engine's scheduled jobs read these keys.
 expect_layer_failure drift-prefix "defines reserved key"
 # Ansible's execution controls are reserved as a NAMESPACE. Enumerating five of
@@ -1096,6 +1090,10 @@ expect_layer_failure cs-prefix "defines reserved key"
 # Must fail ATTRIBUTED to the layer: a mis-shaped `capabilities:` key aborts
 # pre_tasks, which every entry point runs.
 expect_layer_failure capabilities "malformed capabilities.yml"
+# The registry is built by tenon_machine.py, whose errors must still stop the play and name layer, file or id.
+expect_layer_failure capabilities-yaml "Layer 'bad' has an invalid capabilities.yml"
+expect_layer_failure capabilities-requires "capability ''multi'': requires must be an id"
+expect_layer_failure capabilities-platforms "capability ''scalar'': platforms must be a list"
 
 # A question's `set:` payload lands in play scope exactly as a layer var does,
 # so it is an escalation path AROUND the reserved-key guard unless it clears the

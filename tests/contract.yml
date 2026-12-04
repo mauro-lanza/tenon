@@ -123,6 +123,10 @@
           - tenon_active_layers | map(attribute='name') | list == ['base', 'override']
           - contract_list == ['base', 'override']
           - contract_scalar == 'override'
+          - contract_nullkey == 'kept'
+          # Lists append across layers and an element both have appears once.
+          - contract_dedup == ['low', 'high', 'both']
+          - "contract_nested == {'a': 'base', 'b': 'override', 'c': 'override'}"
           # vars/<platform>.yml merges after vars.yml, and only this platform's.
           - contract_platform == ansible_facts['system']
           # Union-by-id: `nvm` exists in both layers; the higher-priority one

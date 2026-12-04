@@ -50,7 +50,6 @@
   ansible.builtin.set_fact:
     tenon_merged_vars: {}
     tenon_active_layers: []
-    tenon_capability_registry: {}
     tenon_question_registry: {}
     # Namespaces a layer's vars.yml may never touch; by prefix so new engine vars are covered.
     tenon_reserved_layer_prefixes:
@@ -251,12 +250,50 @@
   vars:
     _names: "{{ tenon_active_layers | reverse | map(attribute='name') | list }}"
 
-- name: Merge each layer's capabilities.yml into the capability registry
-  ansible.builtin.include_tasks: merge_layer_capabilities.yml
-  loop: "{{ tenon_active_layers }}"
-  loop_control:
-    loop_var: _layer
-    label: "{{ _layer.name }}"
+- name: Load the capability registry
+  # tenon_machine.py owns the capability merge (docs/architecture.md, "Layer merge"). It is loaded with
+  # include_vars, not -e (extra vars would outrank the `selected_capabilities` fold) and not from command
+  # output (untrusted, so a `{{ home_dir }}` in a config `dest` would not render).
+  when: machine_file.stat.exists
+  block:
+    - name: Make a scratch file for the registry
+      ansible.builtin.tempfile:
+        state: file
+        suffix: .json
+      register: _cs_registry_file
+      changed_when: false
+      check_mode: false
+
+    - name: Merge each layer's capabilities.yml, the highest-priority layer winning each id
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_playbook_python }}"
+          - "{{ role_path }}/../../scripts/tenon_machine.py"
+          - engine-registry
+          - --manifest
+          - "{{ tenon_machine_file }}"
+          - --cache
+          - "{{ tenon_layer_cache }}"
+          - --platform
+          - "{{ tenon_platform.name }}"
+          - --out
+          - "{{ _cs_registry_file.path }}"
+      changed_when: false
+      check_mode: false
+      environment:
+        TENON_PLATFORM_DIR: "{{ role_path }}/vars/platform"
+
+    - name: Read the registry as vars
+      ansible.builtin.include_vars:
+        file: "{{ _cs_registry_file.path }}"
+  always:
+    - name: Remove the scratch file
+      ansible.builtin.file:
+        path: "{{ _cs_registry_file.path }}"
+        state: absent
+      changed_when: false
+      check_mode: false
+      when: _cs_registry_file.path is defined
 
 - name: Find selected capabilities no layer declares
   # Dropped by the registry lookups below, so a removed or renamed capability would silently stop installing. A fact so a test can read it.
@@ -371,36 +408,13 @@
   vars:
     _baseline: "{{ packages_baseline | default({}, true) }}"
 
-- name: Ask which capabilities this platform can offer
-  # The registry's `offerable` is the one derivation of where a capability applies (docs/architecture.md, "Capability platforms").
-  ansible.builtin.command:
-    argv:
-      - "{{ role_path }}/../../scripts/tenon-layers"
-      - capabilities
-      - list
-      - --manifest
-      - "{{ tenon_machine_file }}"
-      - --cache
-      - "{{ tenon_layer_cache }}"
-      - --platform
-      - "{{ tenon_platform.name }}"
-  register: _capability_listing
-  changed_when: false
-  check_mode: false
-  environment:
-    TENON_RUNTIME_PY: "{{ ansible_playbook_python }}"
-    TENON_PLATFORM_DIR: "{{ role_path }}/vars/platform"
-  # No declaration, no selection: there is nothing to ask the registry about.
-  when: machine_file.stat.exists
-
 - name: Find selected capabilities this platform cannot offer
   # Selecting one is still allowed here (machine.yml may be shared or hand-edited); it only warns.
+  # `offerable` is derived once, in tenon_machine.py (docs/architecture.md, "Capability platforms").
   ansible.builtin.set_fact:
     tenon_unofferable_selections: >-
-      {{ ((_capability_listing.stdout | from_json).capabilities
-          | rejectattr('offerable') | map(attribute='id')
-          | select('in', selected_capabilities | default([], true)) | list)
-         if machine_file.stat.exists else [] }}
+      {{ tenon_unofferable_capabilities
+         | select('in', selected_capabilities | default([], true)) | list }}
 
 - name: Warn about them
   ansible.builtin.debug:

@@ -239,8 +239,11 @@ def merge_entries(layers: list[tuple[str, list[Any]]]) -> list[dict[str, Any]]:
     return list(merged.values())
 
 
-def merge_layer_file(layers: list[Path], filename: str, key: str) -> list[dict[str, Any]]:
-    """Entries of `key` from each layer's `filename` (highest priority first), the first to declare an id winning wholesale."""
+def merge_layer_file(layers: list[Path], filename: str, key: str, strict: bool = False) -> list[dict[str, Any]]:
+    """Entries of `key` from each layer's `filename` (highest priority first), the first to declare an id winning wholesale.
+
+    A file with a YAML error is skipped with a warning, or with `strict` is an error naming it.
+    """
     documents: list[tuple[str, list[Any]]] = []
     for layer in layers:
         path = layer / filename
@@ -248,10 +251,15 @@ def merge_layer_file(layers: list[Path], filename: str, key: str) -> list[dict[s
             continue
         try:
             document = yaml.safe_load(path.read_text(encoding="utf-8"))
-        except yaml.YAMLError:
+        except yaml.YAMLError as error:
+            if strict:
+                raise MachineError(f"Layer '{layer.name}' has an invalid {filename} ({path}): {error}") from error
             print(f"Layer '{layer.name}' has an invalid {filename} - skipping it.", file=sys.stderr)
             continue
-        documents.append((layer.name, (document.get(key) if isinstance(document, dict) else None) or []))
+        entries = (document.get(key) if isinstance(document, dict) else None) or []
+        if not isinstance(entries, list):
+            raise MachineError(f"Layer '{layer.name}' has a malformed {filename}: the top-level `{key}` key must be a list of entries (or the file must omit the key entirely)")
+        documents.append((layer.name, entries))
     return merge_entries(documents)
 
 
@@ -314,19 +322,25 @@ def narrow_by_requires(platforms: dict[str, list[str]], requires: dict[str, Any]
         platforms = narrowed
 
 
-def capability_registry(manifest: Path, cache: Path, platform: str, homebrew_prefix: str) -> list[dict[str, Any]]:
-    """The merged capabilities, highest-priority layer winning each id, sorted by id, with where each is offerable and whether it is selected or adopted."""
+def declared_capabilities(manifest: Path, cache: Path, platform: str, strict: bool = False) -> tuple[list[dict[str, Any]], dict[str, list[str]]]:
+    """The winning declaration of each capability id (highest-priority layer, wholesale) and the platforms each is offerable on."""
     managers = platform_managers()
     if platform not in managers:
         raise MachineError(f"Unknown platform: {platform} (expected one of: {' '.join(managers)})")
-    machine = load_machine(manifest)
-    declared = merge_layer_file(layer_dirs_by_priority(manifest, cache), "capabilities.yml", "capabilities")
+    declared = merge_layer_file(layer_dirs_by_priority(manifest, cache), "capabilities.yml", "capabilities", strict)
     for c in declared:
         check_capability_shape(c)
     platforms = narrow_by_requires(
         {c["id"]: capability_platforms(c, managers) for c in declared},
         {c["id"]: c.get("requires") for c in declared},
     )
+    return declared, platforms
+
+
+def capability_registry(manifest: Path, cache: Path, platform: str, homebrew_prefix: str) -> list[dict[str, Any]]:
+    """The merged capabilities sorted by id, with where each is offerable and whether it is selected or adopted."""
+    machine = load_machine(manifest)
+    declared, platforms = declared_capabilities(manifest, cache, platform)
     rows = []
     for c in sorted(declared, key=lambda c: c["id"]):
         selected = c["id"] in machine.selected_capabilities
@@ -355,6 +369,16 @@ def read_registry(args: argparse.Namespace) -> list[dict[str, Any]]:
 
 def registry(args: argparse.Namespace) -> None:
     print(json.dumps({"schema": SCHEMA, "capabilities": read_registry(args)}))
+
+
+def engine_registry(args: argparse.Namespace) -> None:
+    """Write the vars file the engine's core role loads: each winning declaration as written (Jinja untouched, for Ansible to render) and the ids this platform cannot offer."""
+    declared, platforms = declared_capabilities(args.manifest, args.cache, args.platform, strict=True)
+    document = {
+        "tenon_capability_registry": {c["id"]: c for c in declared},
+        "tenon_unofferable_capabilities": sorted(id_ for id_, offered in platforms.items() if args.platform not in offered),
+    }
+    args.out.write_text(json.dumps(document, default=str), encoding="utf-8")
 
 
 def is_present(adopt_if_present: str, home: Path, homebrew_prefix: str) -> bool:
@@ -1324,6 +1348,12 @@ def main() -> None:
     commands.add_parser("merged", parents=[registry_source], help="the merged capabilities, questions and presets, as bootstrap.sh offers them").set_defaults(
         run=lambda args: print(json.dumps(merged(args))))
     commands.add_parser("registry", parents=[registry_source], help="the merged capability registry with where each is offerable, as `tenon capabilities --json` prints it").set_defaults(run=registry)
+    engine = commands.add_parser("engine-registry", help="write the capability registry the engine's core role loads as vars")
+    engine.add_argument("--manifest", type=Path, required=True)
+    engine.add_argument("--cache", type=Path, required=True)
+    engine.add_argument("--platform", required=True)
+    engine.add_argument("--out", type=Path, required=True)
+    engine.set_defaults(run=engine_registry)
     check = commands.add_parser("lint", help="check that capabilities, questions and presets resolve against each other")
     check.add_argument("--layer", type=Path)
     check.add_argument("--cache", type=Path)

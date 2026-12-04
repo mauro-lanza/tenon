@@ -2,6 +2,9 @@
 contract_list:
   - override
 contract_scalar: override
+contract_nullkey:
+contract_dedup: [high, both]
+contract_nested: {b: override, c: override}
 # A layer var colliding with an answer's payload. The answer must win (the
 # second, post-merge application), because the machine is more specific than
 # the layer that proposed the question.

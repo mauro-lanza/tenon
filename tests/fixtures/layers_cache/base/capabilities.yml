@@ -13,7 +13,7 @@ capabilities:
     packages:
       cask: zed
     config:
-      - {src: zed/settings.json, dest: "/tmp/cs-contract/zed-settings.json"}
+      - {src: zed/settings.json, dest: "{{ contract_cfg_dir }}/zed-settings.json"}
   # Not selected, but adopted because its probe path exists. Contributes to the
   # active-derived interface (reminders) but not the selected-derived one
   # (packages) — that asymmetry is the point of adopt_if_present.

@@ -435,6 +435,53 @@ with tempfile.TemporaryDirectory() as scratch:
           ["gui", "zed", "none"], next(q["options"] for q in menu["questions"]))
     check("  presets lose the capabilities the platform cannot offer", ["cfg", "paru-app"], m.merged(argparse.Namespace(**{**vars(fixtures), "platform": "Linux"}))["presets"][0]["capabilities"])
 
+    print("==> setup: the merge fixture (winners, order, presence, malformed input)")
+    merge_dir = ROOT / "tests/fixtures/merge"
+    merge_home, merge_brew = base / "merge-home", base / "merge-brew"
+    for directory in (merge_home, merge_brew):
+        directory.mkdir()
+        (directory / "present").touch()
+    os.environ["HOME"] = str(merge_home)
+    merge_args = argparse.Namespace(manifest=merge_dir / "machine.yml", cache=merge_dir / "cache", platform=HOST, homebrew_prefix=str(merge_brew))
+
+    def merge_with(machine_file: str) -> dict:
+        return m.merged(argparse.Namespace(**{**vars(merge_args), "manifest": merge_dir / machine_file}))
+
+    menu = merge_with("machine.yml")
+    check("highest layer first, the first declaration of an id, a capability after its requirement",
+          ("shared present-tight mid-only alpha beta gamma uni quoted tab present-spaced absent orphan brew-present", "pick editor name quoted nodesc", "base mid-preset plain"),
+          tuple(" ".join(i["id"] for i in menu[kind]) for kind in ("capabilities", "questions", "presets")))
+    caps = {c["id"]: c for c in menu["capabilities"]}
+    check("  the winning layer replaces an id wholesale, whatever the characters in its text",
+          {"shared": ("from high", "", "high"), "alpha": ("low alpha", "", "low"), "gamma": ("high gamma", "beta", "high"), "uni": ("Ünï: it's # not a comment, a=b", "", "low"),
+           "quoted": ('say "hi"', "", "low"), "tab": ("back\\slash", "", "low")},
+          {i: (caps[i]["desc"], caps[i]["requires"], caps[i]["layer"]) for i in ("shared", "alpha", "gamma", "uni", "quoted", "tab")})
+    check("  adopt_if_present is probed with {{ home_dir }} and {{ homebrew_prefix }} in any spacing",
+          {"present-tight", "present-spaced", "brew-present"}, {c["id"] for c in menu["capabilities"] if c["present"]})
+    questions_by_id = {q["id"]: q for q in menu["questions"]}
+    check("  questions keep unicode and quotes, a missing desc is the id, and a default on a hidden option moves",
+          ("Editor (mid)", "b", "nodesc", "", "Ünï: name", "Ünï: x", 'say "hi"', "y", ["y"]),
+          (questions_by_id["editor"]["desc"], questions_by_id["editor"]["default"], questions_by_id["nodesc"]["desc"], questions_by_id["nodesc"]["default"],
+           questions_by_id["name"]["desc"], questions_by_id["name"]["default"], questions_by_id["quoted"]["desc"], questions_by_id["pick"]["default"], questions_by_id["pick"]["options"]))
+    check("  presets lose what the platform cannot offer, and say so",
+          ({"base": (["gamma"], {"editor": "b"}), "plain": (["beta"], {}), "mid-preset": ([], {"port": "8080", "flag": "true"})}, ["nowhere"]),
+          ({p["id"]: (p["capabilities"], p["answers"]) for p in menu["presets"]}, menu["presets_dropped"]))
+    empty = merge_with("machine-empty.yml")
+    check("empty layer files declare nothing", [[], [], []], [empty[kind] for kind in ("capabilities", "questions", "presets")])
+    check("a manifest without layers is an empty menu", [0, 0, 0], [len(merge_with("machine-nolayers.yml")[kind]) for kind in ("capabilities", "questions", "presets")])
+    try:
+        merge_with("machine-cycle.yml")
+        cycle = ""
+    except SystemExit as error:
+        cycle = str(error.code)
+    check("a requires cycle stops the menu, naming the cycle", "requires cycle: cyc-a -> cyc-b -> cyc-a", cycle)
+    try:
+        merge_with("machine-nopriority.yml")
+        missing = ""
+    except m.MachineError as error:
+        missing = str(error)
+    check("a layer without a priority is a clear error", True, "priority must be a whole number" in missing)
+
 if failures:
     print(f"setup tests: {len(failures)} failure(s)", file=sys.stderr)
     sys.exit(1)
