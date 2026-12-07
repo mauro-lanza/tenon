@@ -88,6 +88,9 @@ SETUP_PLAN=""
 GH_TIMEOUT="${TENON_GH_TIMEOUT:-900}"
 # Prefix for the one sudo call bootstrap makes itself: `-A` when the UI supplied an askpass helper, `-n` in events mode without one.
 SUDO=(sudo)
+# The admin password, never exported: main() moves it out of the environment, and only
+# sudo_env hands it to the commands that need it ("Bootstrap events" in docs/architecture.md).
+SUDO_PW=""
 # Set by --answers, or by offer_restore: skips every prompt (`tenon setup --answers`).
 ANSWERS_FILE=""
 
@@ -217,6 +220,10 @@ ask_yn() {
 # PHASE 0 — Prerequisites + GitHub auth
 # ═════════════════════════════════════════════════════════════════════════════
 
+# Runs one command with the password in its environment and nowhere else (a variable
+# assignment, not `env VAR=…`, so it never shows in a process list).
+sudo_env() { TENON_SUDO_PASSWORD="$SUDO_PW" "$@"; }
+
 install_xcode_clt() {
     if xcode-select -p &>/dev/null; then
         step clt "Xcode Command Line Tools"
@@ -241,7 +248,7 @@ install_xcode_clt() {
 check_askpass() {
     [[ -n "${SUDO_ASKPASS:-}" ]] || return 0
     SUDO=(sudo -A)
-    sudo -A -k true 2>/dev/null && return 0
+    sudo_env sudo -A -k true 2>/dev/null && return 0
     error "The sudo password was not accepted; nothing was run."
     exit 65
 }
@@ -252,7 +259,7 @@ install_homebrew() {
         return
     fi
     info "Installing Homebrew..."
-    if ! /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"; then
+    if ! sudo_env /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"; then
         error "Homebrew installation failed"
         exit 1
     fi
@@ -295,7 +302,7 @@ ensure_prereqs_pacman() {
     if [[ ${#missing[@]} -gt 0 ]]; then
         info "Installing ${missing[*]} with pacman (sudo will ask for your password)..."
         # No -y: refreshing the database without upgrading is a partial upgrade.
-        "${SUDO[@]}" pacman -S --needed "${missing[@]}"
+        sudo_env "${SUDO[@]}" pacman -S --needed "${missing[@]}"
     fi
     if [[ "$(yq --version 2>/dev/null || true)" != *mikefarah* ]]; then
         error "yq on PATH is not mikefarah's yq. Remove the other one: sudo pacman -R yq"
@@ -804,8 +811,9 @@ run_playbook() {
 
     info "Applying changes..."
     local apply_rc=0 run_log
-    "$tenon" apply || apply_rc=$?
+    TENON_SUDO_PASSWORD="$SUDO_PW" "$tenon" apply || apply_rc=$?
     unset TENON_SUDO_PASSWORD
+    SUDO_PW=""
     refuse_if_busy "$apply_rc"
 
     # Without a terminal the wrapper writes only to the run log.
@@ -845,7 +853,7 @@ collect_sudo_password() {
     read -rs pw
     echo
     if [[ -n "$pw" ]]; then
-        export TENON_SUDO_PASSWORD="$pw"
+        SUDO_PW="$pw"
         ok "Password captured for this run only"
     else
         info "Skipping — casks needing root will be reported at the end."
@@ -858,6 +866,8 @@ collect_sudo_password() {
 # ═════════════════════════════════════════════════════════════════════════════
 
 main() {
+    SUDO_PW="${TENON_SUDO_PASSWORD:-}"
+    unset TENON_SUDO_PASSWORD
     parse_args "$@"
 
     if [[ "$EVENTS" -eq 1 ]]; then

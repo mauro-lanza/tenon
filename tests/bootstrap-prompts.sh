@@ -588,6 +588,46 @@ ro_msg="$([[ "$(<"$WORK/ev.err")" == *"Cannot write the events file"* ]] && echo
 chmod 755 "$WORK/ro-dir"
 assert_eq "a symlinked, foreign-owned or unwritable events path exits 64 with a message, writing nothing" "64|1|64|1|64|1|1" \
     "$rc_link|$link_msg|$rc_foreign|$foreign_msg|$rc_ro|$ro_msg|$([[ ! -e "$WORK/elsewhere" ]] && echo 1)"
+# ── The admin password reaches only the commands that need it ──
+echo "==> bootstrap sudo password scope"
+PWB="$WORK/pw-bin"; mkdir -p "$PWB" "$WORK/hb/bin" "$WORK/pwhome"
+export PW_LOG="$WORK/pw.log"
+# shellcheck disable=SC2016 # the stubs expand their own variables when they run
+{
+rec='echo "$(basename "$0")=${TENON_SUDO_PASSWORD-UNSET}" >> "$PW_LOG"'
+for n in git gh uv sudo ansible-pull yq; do printf '#!/bin/bash\n%s\nexit 0\n' "$rec" > "$PWB/$n"; done
+printf '#!/bin/bash\necho "tenon-$1=${TENON_SUDO_PASSWORD-UNSET}" >> "$PW_LOG"\nexit 0\n' > "$PWB/tenon"
+printf '#!/bin/bash\n%s\necho '"'"'echo "installer=${TENON_SUDO_PASSWORD-UNSET}" >> "$PW_LOG"; sudo -A true'"'"'\n' "$rec" > "$PWB/curl"
+printf '#!/bin/bash\nexit 0\n' > "$WORK/hb/bin/brew"
+}
+chmod +x "$PWB"/* "$WORK/hb/bin/brew"
+# The real install_homebrew, check_askpass, render_cli and run_playbook against recording stubs, with the
+# password in bootstrap's environment as the UI (events) or a caller (terminal) would pass it.
+pw_main() {
+    (
+        export TENON_SUDO_PASSWORD=envpw SUDO_ASKPASS=/ui/askpass
+        PATH="$PWB:/usr/bin:/bin"; HOME="$WORK/pwhome"; export HOME
+        TENON_OS=Darwin; HOMEBREW_PREFIX="$WORK/hb"; TENON_BIN_DIR="$PWB"; RUNTIME_BIN="$PWB"
+        MACHINE_FILE="$WORK/no-such-pw.yml"
+        uname() { if [[ "${1:-}" == -m ]]; then echo arm64; else command uname "$@"; fi; }
+        reattach_stdin() { INTERACTIVE=1; }; install_xcode_clt() { :; }
+        ensure_prereqs() { git --version; gh --version; uv --version; }
+        sync_engine() { git clone x; }; install_runtime() { uv tool install x; }; install_galaxy_collections() { :; }
+        take_run_lock() { :; }; release_run_lock() { :; }
+        offer_restore() { :; }; choose_layers() { :; }; clone_layers() { :; }; offer_backup() { :; }
+        main "$@"
+    ) >"$WORK/pw.human" 2>&1
+}
+pw_report() { printf '%s|%s' "$(grep -v '=UNSET$' "$PW_LOG" | sort -u | paste -sd, -)" "$(grep '=UNSET$' "$PW_LOG" | sed 's/=UNSET//' | sort -u | paste -sd, -)"; }
+: > "$PW_LOG"; rm -f "$WORK/pw.ev"
+pw_main --events "$WORK/pw.ev" </dev/null || fail "events run with a password in the environment failed: $(<"$WORK/pw.human")"
+assert_eq "events: only sudo and Homebrew's installer receive the password; curl, git, gh, uv and ansible-pull do not" \
+    "installer=envpw,sudo=envpw|ansible-pull,curl,gh,git,uv" "$(pw_report)"
+: > "$PW_LOG"
+printf 'n\ntyped\n' | pw_main || fail "terminal run with a password in the environment failed: $(<"$WORK/pw.human")"
+assert_eq "terminal: the installer and sudo get the inherited password, apply the typed one, nothing else gets any" \
+    "installer=envpw,sudo=envpw,tenon-apply=typed|ansible-pull,curl,gh,git,tenon-log,tenon-setup,uv" "$(pw_report)"
+
 # ── The engine from one SSH clone, against a fork, with raw.githubusercontent unreachable ──
 echo "==> bootstrap engine clone and run lock"
 FX="$WORK/fx"; mkdir -p "$FX/bin" "$FX/seed"
