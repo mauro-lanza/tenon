@@ -1,0 +1,7 @@
+---
+questions:
+  - id: git-name
+    type: text
+    desc: Git name
+    default: "{{ github_name }}"
+    validate: "^.+$"

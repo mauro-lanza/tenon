@@ -1,7 +1,8 @@
 {
   "answers": {
     "editor": "zed",
-    "email": "set@x.org"
+    "email": "set@x.org",
+    "flag": "false"
   },
   "dropped": [],
   "schema": 1,

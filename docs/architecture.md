@@ -274,6 +274,11 @@ A layer declares questions in `questions.yml`; they merge union-by-id in
 descending priority exactly like capabilities. The **answer** is machine-local
 and lives under `answers:` in `~/.config/tenon/machine.yml`.
 
+A default may contain `{{ github_name }}` and `{{ github_noreply_email }}`; setup
+fills them from `gh api user` (name falls back to the login; empty when `gh` is
+missing, logged out or times out), and `--answers` records the filled default of
+every question the file leaves out.
+
 | Field | Meaning |
 |---|---|
 | `id` | Stable token; keys the stored answer. Never rename. |

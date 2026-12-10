@@ -16,6 +16,7 @@ import sys
 import tempfile
 from collections import Counter
 from dataclasses import dataclass, replace
+from functools import cache
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -27,6 +28,7 @@ EXIT_BUSY = 75
 PLATFORM_DIR = Path(os.environ.get("TENON_PLATFORM_DIR") or Path(__file__).resolve().parent.parent / "roles/core/vars/platform")
 HOME_DIR = re.compile(r"\{\{\s*home_dir\s*\}\}")
 HOMEBREW_PREFIX = re.compile(r"\{\{\s*homebrew_prefix\s*\}\}")
+GITHUB_MARKER = re.compile(r"\{\{\s*(github_name|github_noreply_email)\s*\}\}")
 TEMPLATED = re.compile(r"\{\{.*\}\}")
 LAYER_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 LAYER_REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]*")
@@ -453,6 +455,22 @@ def merged_capabilities(layers: list[Path], hidden: set[str], home: Path, homebr
     return order_by_requires(rows)
 
 
+@cache
+def github_profile_values() -> dict[str, str]:
+    """The GitHub marker values from `gh api user`; empty strings on any failure."""
+    values = {"github_name": "", "github_noreply_email": ""}
+    try:
+        result = subprocess.run(["gh", "api", "user"], capture_output=True, text=True, timeout=10, stdin=subprocess.DEVNULL,
+                                env={**os.environ, "GH_PROMPT_DISABLED": "1"}, check=True)
+        user = json.loads(result.stdout)
+        login = user["login"]
+        values["github_name"] = str(user.get("name") or login)
+        values["github_noreply_email"] = f"{user['id']}+{login}@users.noreply.github.com"
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+        return {"github_name": "", "github_noreply_email": ""}
+    return values
+
+
 def merged_questions(layers: list[Path], hidden: set[str]) -> list[dict[str, Any]]:
     """An option implying a hidden capability is not offered, and a default on one moves to the first shown."""
     rows = []
@@ -462,6 +480,8 @@ def merged_questions(layers: list[Path], hidden: set[str]) -> list[dict[str, Any
         default = text(q.get("default"))
         if default in {text(o.get("value")) for o in options} and default not in shown and shown:
             default = shown[0]
+        if GITHUB_MARKER.search(default):  # markers: "The question model" in docs/architecture.md
+            default = GITHUB_MARKER.sub(lambda m: github_profile_values()[m.group(1)], default)
         rows.append({
             "id": q["id"],
             "type": text(q.get("type")),
@@ -1230,8 +1250,8 @@ def gather_capabilities(capabilities: list[dict[str, Any]], prior: tuple[str, ..
     return tuple(selected)
 
 
-def plan_from_file(path: Path, declared: set[str], talk: bool) -> SetupPlan:
-    """A partial file is valid: unanswered questions keep their layer default at apply and an empty file selects nothing."""
+def plan_from_file(path: Path, questions: list[dict[str, Any]], talk: bool) -> SetupPlan:
+    """A partial file is valid: unanswered questions take their layer default (recorded, so no marker reaches Ansible) and an empty file selects nothing."""
     try:
         document = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
     except (OSError, yaml.YAMLError) as error:
@@ -1243,7 +1263,9 @@ def plan_from_file(path: Path, declared: set[str], talk: bool) -> SetupPlan:
     selected = tuple(str(capability) for capability in document.get("selected_capabilities") or [])
     if talk:
         notify("ok", f"Answers loaded from {path} ({len(answers)} answer(s), {len(selected)} capability selection(s))")
-    return SetupPlan({k: v for k, v in answers.items() if k in declared}, selected, tuple(k for k in answers if k not in declared))
+    declared = {q["id"] for q in questions}
+    defaults = {q["id"]: q["default"] for q in questions if q["default"] and q["id"] not in answers}
+    return SetupPlan({**defaults, **{k: v for k, v in answers.items() if k in declared}}, selected, tuple(k for k in answers if k not in declared))
 
 
 def plan_setup(args: argparse.Namespace) -> SetupPlan:
@@ -1253,7 +1275,7 @@ def plan_setup(args: argparse.Namespace) -> SetupPlan:
     if talk:
         describe_menus(args, menus)
     if args.answers is not None:
-        return plan_from_file(args.answers, {q["id"] for q in menus["questions"]}, talk)
+        return plan_from_file(args.answers, menus["questions"], talk)
     has_prior = bool(machine.answers or machine.selected_capabilities)
     interactive = talk
     preset, review = None, interactive

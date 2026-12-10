@@ -1,3 +1,5 @@
 ---
 tenon_capability_registry: {}
 tenon_unofferable_capabilities: []
+github_name: ""
+github_noreply_email: ""

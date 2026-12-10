@@ -421,3 +421,21 @@ printf -- '---\nlayers:\n  - {name: a, repo: r, priority: 1, private: true}\n' >
 expect_rc 1 tn layers list
 [[ "$out" == *"unknown key 'private'"* && "$out" == *"Remove it from $MACHINE"* ]] || fail "unknown key through the CLI: $out"
 echo "  ok  unknown layer key rejected with its name and the file to fix"
+
+# Marker defaults are filled from `gh api user`; --answers records them for questions it leaves out.
+mkdir -p "$T/cache/ghl" "$T/ghbin"
+printf 'name: ghl\nschema_version: 2\n' > "$T/cache/ghl/layer.yml"
+printf 'questions:\n  - {id: gh-name, type: text, desc: Name, default: "{{ github_name }}"}\n  - {id: gh-email, type: text, desc: Email, default: "{{github_noreply_email}}"}\n' > "$T/cache/ghl/questions.yml"
+printf -- '---\nlayers:\n  - {name: ghl, repo: r, priority: 1}\n' > "$MACHINE"
+printf '#!/bin/sh\necho %s\n' "'{\"login\": \"octo\", \"id\": 42, \"name\": null}'" > "$T/ghbin/gh"
+chmod +x "$T/ghbin/gh"
+expect_rc 0 env PATH="$T/ghbin:$PATH" HOME="$T/home" "$T/bin/tenon" questions --json
+[[ "$(field '[.questions[].default] | join("|")')" == "octo|42+octo@users.noreply.github.com" ]] || fail "gh defaults not filled: $out"
+printf '#!/bin/sh\nexit 1\n' > "$T/ghbin/gh"
+expect_rc 0 env PATH="$T/ghbin:$PATH" HOME="$T/home" "$T/bin/tenon" questions --json
+[[ "$(field '[.questions[].default] | join("|")')" == "|" ]] || fail "logged-out defaults not empty: $out"
+printf '#!/bin/sh\necho %s\n' "'{\"login\": \"octo\", \"id\": 42, \"name\": \"Octo Cat\"}'" > "$T/ghbin/gh"
+printf 'answers:\n  gh-email: mine@x.org\n' > "$T/answers.yml"
+expect_rc 0 env PATH="$T/ghbin:$PATH" HOME="$T/home" "$T/bin/tenon" setup --answers "$T/answers.yml" --json < /dev/null
+[[ "$(yq -r '.answers["gh-name"] + "|" + .answers["gh-email"]' "$MACHINE")" == "Octo Cat|mine@x.org" ]] || fail "--answers did not persist the filled default: $(cat "$MACHINE")"
+echo "  ok  github marker defaults: filled, login fallback, empty when logged out, persisted by --answers"

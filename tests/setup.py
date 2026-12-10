@@ -235,19 +235,20 @@ with tempfile.TemporaryDirectory() as scratch:
     answers_file = base / "answers.yml"
     answers_file.write_text("---\nanswers:\n  editor: zed\n  flag: true\n  phantom: gone\nselected_capabilities:\n  - alpha\n  - ripgrep\n")
     result = run(one, "--answers", str(answers_file), tty=False)
-    check("an answers file supplies answers and selections, asks nothing, needs no terminal", (0, {"editor": "zed", "flag": "true"}, ["alpha", "ripgrep"], []),
+    defaults = {"scratch": "/tmp/scratch", "email": "default@example.com", "repos": "{{ home_dir }}/Projects", "editor": "vscode", "flag": "false"}
+    check("an answers file supplies answers and selections, asks nothing, needs no terminal", (0, {**defaults, "editor": "zed", "flag": "true"}, ["alpha", "ripgrep"], []),
           (result.code, one.machine().answers, selected(one), result.unread))
     check("  a YAML bool survives as the string the engine reads, and the file is canonical", True, is_canonical(one))
     result = run(one, "--answers", str(answers_file), "--json", tty=False)
     report = json.loads(result.out)
-    check("  --json reports the written data, with the unknown answer dropped", (1, False, ["phantom"], {"editor": "zed", "flag": "true"}),
+    check("  --json reports the written data, with the unknown answer dropped", (1, False, ["phantom"], {**defaults, "editor": "zed", "flag": "true"}),
           (report["schema"], report["written"], report["dropped"], report["answers"]))
     answers_file.write_text("")
     run(one, "--answers", str(answers_file), tty=False)
-    check("an empty answers file is valid: no answers, no selections", ({}, []), (one.machine().answers, selected(one)))
+    check("an empty answers file is valid: the layer defaults, no selections", (defaults, []), (one.machine().answers, selected(one)))
     answers_file.write_text("answers:\n  editor: none\n")
     run(one, "--answers", str(answers_file), tty=False)
-    check("a partial file is valid: unanswered questions are not invented", ({"editor": "none"}, []), (one.machine().answers, selected(one)))
+    check("a partial file is valid: unanswered questions take their default", ({**defaults, "editor": "none"}, []), (one.machine().answers, selected(one)))
 
     source = lab()
     run(source, inputs=["2", "/tmp/rt", "rt@example.com", "y", ""] + ["y", "y", "y", "n", "n"])
@@ -293,7 +294,7 @@ with tempfile.TemporaryDirectory() as scratch:
     run(one, "--answers", str(answers_file), "--plan-out", str(plan), tty=False)
     check("setup --plan-out writes the plan and leaves machine.yml alone", (True, before), (plan.exists(), one.fingerprint()))
     result = run(one, "--plan", str(plan), command="setup-commit")
-    check("setup-commit records the plan", ({"editor": "zed"}, ["alpha"], True), (one.machine().answers, selected(one), "Machine declaration saved" in result.out))
+    check("setup-commit records the plan", ({"editor": "zed", "scratch": "/tmp/scratch", "email": "default@example.com", "flag": "false", "repos": "{{ home_dir }}/Projects"}, ["alpha"], True), (one.machine().answers, selected(one), "Machine declaration saved" in result.out))
     run(one, "--answers", str(answers_file), "--json", "--plan-out", str(plan), tty=False)
     result = run(one, "--plan", str(plan), command="setup-commit")
     check("  a json plan commits to the json report", (1, False), (json.loads(result.out)["schema"], json.loads(result.out)["written"]))

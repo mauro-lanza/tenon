@@ -1095,6 +1095,9 @@ expect_layer_failure capabilities-yaml "Layer 'bad' has an invalid capabilities.
 expect_layer_failure capabilities-requires "capability ''multi'': requires must be an id"
 expect_layer_failure capabilities-platforms "capability ''scalar'': platforms must be a list"
 
+# A marker default with gh logged out is empty, so the validate assert names the question instead of an undefined variable.
+expect_layer_failure github-marker "Answer '' for question 'git-name' does not match"
+
 # A question's `set:` payload lands in play scope exactly as a layer var does,
 # so it is an escalation path AROUND the reserved-key guard unless it clears the
 # same one. Assert a layer cannot reach the orchestrator's own repo URL through
