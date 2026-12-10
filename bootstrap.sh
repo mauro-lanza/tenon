@@ -428,9 +428,16 @@ ensure_ssh_key() {
     fi
 }
 
+# Pasted HTTPS URLs authenticate through gh; clones stay SSH (architecture.md, "Bootstrap internals").
+gh_setup_git() {
+    gh auth status &>/dev/null || return 0
+    gh auth setup-git --hostname github.com &>/dev/null || warn "Could not set gh as git's HTTPS credential helper."
+}
+
 ensure_gh_auth() {
     if github_ssh_ready; then
         ok "GitHub SSH access confirmed"
+        gh_setup_git
         return
     fi
     if gh auth status &>/dev/null; then
@@ -452,6 +459,7 @@ ensure_gh_auth() {
         error "is not blocked on this network."
         exit 1
     fi
+    gh_setup_git
     ok "GitHub authenticated and SSH access confirmed"
 }
 

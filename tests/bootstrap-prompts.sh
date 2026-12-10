@@ -369,6 +369,8 @@ if [[ "$1" == auth && "$2" == login ]]; then
     echo "Open this URL to continue in your web browser: https://github.com/login/device"
     sleep "${GH_SLEEP:-0.5}"; touch "$EV_LOG.authed"; [[ -n "${GH_NOKEY:-}" ]] || touch "$EV_LOG.keyed"; exit 0
 fi
+if [[ "$1" == auth && "$2" == status ]]; then [[ -f "$EV_LOG.authed" ]]; exit; fi
+if [[ "$1" == auth && "$2" == setup-git ]]; then echo "$*" >> "$EV_LOG.setupgit"; exit 0; fi
 exit 0
 STUB
 }
@@ -440,6 +442,7 @@ expected="${expected# } github/start needs-user/gh-device-code/463F-8C99/https:/
 for s in engine runtime collections cli; do expected="$expected $s/start $s/ok"; done
 events_run
 assert_eq "--events FILE: every line of the file is JSON with schema 1, steps in order ending at cli, the real gh 2.106 device code parsed, then one done (a stub's forged done on stdout is not in it)" "0|$expected done" "$ev_rc|$(ev_read summary)"
+assert_eq "  gh auth setup-git ran once after login, for github.com" "auth setup-git --hostname github.com" "$(cat "$WORK/ev.log.setupgit" 2>/dev/null)"
 assert_eq "  it ran with no machine.yml and no answers, and never reached layers, setup, apply or the backup offer" "0|none" \
     "$([[ -e "$WORK/no-such-machine.yml" ]] && echo 1 || echo 0)|$([[ -e "$WORK/ev.log.called" ]] && cat "$WORK/ev.log.called" || echo none)"
 assert_eq "  human output is on stdout, none of it in the events file; the file is private and ends on a complete line" "1|0|600|" \

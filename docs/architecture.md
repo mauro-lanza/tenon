@@ -564,6 +564,9 @@ With `SUDO_ASKPASS` set (the UI passes `scripts/askpass` and `TENON_SUDO_PASSWOR
 
 ### Bootstrap internals
 
+- **SSH stays the clone protocol.** When `gh` is logged in, bootstrap runs
+  `gh auth setup-git --hostname github.com` (a failure only warns) so that pasted
+  HTTPS URLs authenticate; tenon itself never clones over HTTPS.
 - **One clone, one commit.** Bootstrap reads nothing from a URL but Homebrew's
   installer. After the GitHub step it clones the engine into the pull directory and
   runs the module, the layer helper, `runtime.yml` and `requirements.yml` from
