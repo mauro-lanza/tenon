@@ -677,7 +677,7 @@ for d in ~/.local/share/tenon/layers/computer-setup-layer-*; do
 done
 ```
 
-Then edit `~/.config/tenon/machine.yml`: rename each layer `computer-setup-layer-*` to `tenon-layer-*` and update its URL. Run bootstrap from the new URL (or `tenon apply --tags runtime` if the CLI is already installed), then `tenon apply`, and delete the orphans it reports.
+Then edit `~/.config/tenon/machine.yml`: rename each layer `computer-setup-layer-*` to `tenon-layer-*` and update its URL. If `~/.config/tenon/backup.yml` exists, change its `repo:` from `computer-setup-state` to `tenon-state`. Run bootstrap from the new URL (or `tenon apply --tags runtime` if the CLI is already installed), then `tenon apply`, and delete the orphans it reports.
 
 ## Running your own fork
 
