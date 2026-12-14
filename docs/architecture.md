@@ -291,9 +291,20 @@ every question the file leaves out.
 | `validate` | Optional (`text`/`path`): regex the answer must match |
 | `options[].set` | Optional: literal vars applied when that option is chosen |
 | `options[].implies` | Optional: capability ids added to the selection |
+| `options_from` | Optional (`select`): a registry var (`editors`) whose enabled entries become options, ahead of the question's own `options` |
 
 `implies` is the generic dependency edge: choosing an editor selects the
 capability that installs it.
+
+`options_from: editors` makes each enabled `editors` entry (`id`, `label`,
+`git_editor`, `editor_command`, optional `capability`) an option: value `id`,
+desc `label`, implying `capability`. A higher layer adds an editor with an
+`editors` entry and disables one with `enabled: false`, without redefining the
+question. The question's own options (such as `none`) follow the derived ones;
+answers are validated against the derived list. A `select` whose `default` is not
+among its options (a layer disabled the entry) is an error in `tenon-layers lint`
+and `engine-layers`; the layer that removes it must declare the question again
+with its own default.
 
 `validate` is a Python regex everywhere: `tenon setup` and `tenon answer` check
 it with `re.match` and apply checks it again with Ansible's `is match` (so a
@@ -418,8 +429,9 @@ runs the script from its engine clone and the CLI from `~/.local/bin`, where it 
 deployed next to the other helpers with the `cli` tag.
 
 It filters for display only: capabilities the platform cannot offer are dropped,
-options implying one are hidden and a default on one moves to the first shown
-option, and presets lose such capabilities. Which capabilities those are comes
+options implying one are hidden; a default on one is an error in `tenon questions`,
+setup, `engine-layers` and lint, and so is a stored answer in `engine-layers` and
+`lint --machine`; each message names the question and platform. Presets lose such capabilities. Which capabilities those are comes
 from the registry ("Capability platforms"). Capabilities are ordered so one follows the capability it
 `requires`, because the prompt gate is a single forward pass; a requirement no
 layer declares leaves the entry in place. Each capability carries `present`: its

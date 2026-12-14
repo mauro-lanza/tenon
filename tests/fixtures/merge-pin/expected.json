@@ -70,7 +70,8 @@
             "id": "cap-implied",
             "layer": "low",
             "packages": {
-                "brew": "implied-pkg"
+                "brew": "implied-pkg",
+                "pacman": "implied-pkg"
             }
         }
     },
@@ -298,6 +299,9 @@
             "high-b",
             "mid-c",
             "implied-pkg"
+        ],
+        "pacman": [
+            "implied-pkg"
         ]
     },
     "questions": {
@@ -372,7 +376,8 @@
                 "id": "cap-implied",
                 "layer": "low",
                 "packages": {
-                    "brew": "implied-pkg"
+                    "brew": "implied-pkg",
+                    "pacman": "implied-pkg"
                 }
             }
         },

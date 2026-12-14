@@ -125,7 +125,9 @@ value that is one of the options, a `bool` of `true` or `false`, and a
 `text`/`path` value that `re.match`es the question's `validate` (a value containing
 `{{ … }}` is not checked, as the engine renders it later); anything else exits 64
 and changes nothing. This is stricter than apply, which never checks a bool's value
-and counts every option of a select, including ones this platform hides. `questions`
+and counts every option of a select, including ones this platform hides. A select
+with `options_from: editors` lists the enabled `editors` entries of the merged vars
+first (`enabled: false` removes one). `questions`
 reports the stored `answer`, `null` while the default applies. `presets` is a
 read-only prefill and is never stored. Without `--json` each prints one line per item.
 

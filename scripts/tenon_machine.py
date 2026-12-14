@@ -142,10 +142,14 @@ VAR_TYPES: dict[str, VarType] = {
     "orchestrator_permissions": VarType("ordered-registry", ("action", "resource"), ("effect",), output="orchestrator_permissions_extra"),
     "zsh_env": VarType("registry", ("name",), ("value",), shape="map"),
     "git_config_sections": VarType("registry", ("section", "option"), ("value",), shape="nested"),
-    "editors": VarType("registry", ("id",), ("git_editor", "editor_command"), shape="editors"),
+    "editors": VarType("registry", ("id",), ("label", "git_editor", "editor_command", "capability"), shape="editors"),
 }
+# Registries a question's `options_from:` may name: each enabled entry is an option (value `id`, desc `label`, implying `capability`).
+OPTION_SOURCES = ("editors",)
 # Schema 2 names of registered vars; a schema 3 file using one is a finding.
 RENAMED_VARS = {vt.output: var for var, vt in VAR_TYPES.items() if vt.output}
+# Schema 2 vars an `editors` entry now carries; a schema 3 file setting one is a finding.
+REMOVED_EDITOR_VARS = ("git_editor", "editor_command")
 
 
 @dataclass(frozen=True)
@@ -192,6 +196,7 @@ class VarsMerge:
     entry_definitions: dict[str, list[Definition]]
     notes: list[str]
     findings: list[Finding]
+    option_sources: dict[str, list[dict[str, Any]]]
 
 
 @dataclass(frozen=True)
@@ -490,7 +495,7 @@ def capability_registry(manifest: Path, cache: Path, platform: str, homebrew_pre
             "platforms": platforms[c["id"]],
             "selected": selected,
             "active": selected or is_present(text(c.get("adopt_if_present")), Path.home(), homebrew_prefix),
-            "offerable": platform in platforms[c["id"]],
+            "offerable": c["id"] not in unoffered(platforms, platform),
         })
     return rows
 
@@ -542,7 +547,7 @@ def engine_registry(args: argparse.Namespace) -> None:
     winners = {key: {"src": found[-1].value, "template": found[-1].value.endswith(".j2")} for key, found in sources.items()}
     document = {
         "tenon_capability_registry": {c["id"]: c for c in declared},
-        "tenon_unofferable_capabilities": sorted(id_ for id_, offered in platforms.items() if args.platform not in offered),
+        "tenon_unofferable_capabilities": sorted(unoffered(platforms, args.platform)),
         "tenon_file_sources": {key.removeprefix("file:"): w for key, w in winners.items() if key.startswith("file:")},
         "tenon_snippet_sources": {key.removeprefix("snippet:"): w for key, w in winners.items() if key.startswith("snippet:")},
     }
@@ -557,11 +562,12 @@ def check_layer_questions(name: str, entries: list[Any]) -> None:
     """Refuse a malformed question, or a `set:` payload reaching a reserved key beyond the machine tier; questions are layer content, only the answer is machine-local."""
     for q in entries:
         if not (isinstance(q, dict) and q.get("id") and q.get("type") in QUESTION_TYPES
-                and (q["type"] != "select" or isinstance(q.get("options"), list))
+                and (q["type"] != "select" or isinstance(q.get("options"), list) or "options_from" in q)
+                and ("options_from" not in q or (q["type"] == "select" and q["options_from"] in OPTION_SOURCES))
                 and ("validate" not in q or q["type"] in VALIDATABLE_TYPES)):
             raise MachineError(
                 f"Layer '{name}' has a malformed questions.yml: every entry needs an `id` and a `type` (one of {', '.join(QUESTION_TYPES)}), "
-                f"every `select` needs an `options` list, and `validate:` applies only to {'/'.join(VALIDATABLE_TYPES)} questions.")
+                f"every `select` needs an `options` list (or an `options_from` naming one of {', '.join(OPTION_SOURCES)}), and `validate:` applies only to {'/'.join(VALIDATABLE_TYPES)} questions.")
     keys: set[str] = set()
     for q in entries:
         if "set_var" in q:
@@ -575,6 +581,18 @@ def check_layer_questions(name: str, entries: list[Any]) -> None:
             f"Layer '{name}' declares a question setting reserved key(s): {', '.join(blocked)}. "
             f"A question's `set:` payload is layer content and cannot reach further than the layer's own vars.yml can, "
             f"except for the machine-tier keys ({', '.join(MACHINE_TIER_KEYS)}).")
+
+
+def derive_options(question: dict[str, Any], sources: dict[str, list[dict[str, Any]]]) -> dict[str, Any]:
+    """The question with the enabled entries of its `options_from` registry ahead of its own options; `options_from` is dropped."""
+    registry_name = question.get("options_from")
+    if registry_name is None:
+        return question
+    derived = [
+        {"value": str(entry["id"]), "desc": entry.get("label", entry["id"]), **({"implies": [entry["capability"]]} if entry.get("capability") else {})}
+        for entry in sources.get(registry_name, [])
+    ]
+    return {**{k: v for k, v in question.items() if k != "options_from"}, "options": derived + list(question.get("options") or [])}
 
 
 def question_registry(layers: list[Path]) -> tuple[dict[str, dict[str, Any]], dict[str, list[Definition]]]:
@@ -794,6 +812,19 @@ def fold_set(var: str, vt: VarType, fold: VarFold, file: VarsFile, value: Any, f
     fold.legacy_order |= file.schema < 3
 
 
+def live_entries(vt: VarType, fold: VarFold) -> list[dict[str, Any]]:
+    """The enabled entries of a merged registry, in order, without merge directives."""
+    def order_of(slot: VarSlot) -> tuple[Any, ...]:
+        order = slot.entry.get("order")
+        number = ORDER_DEFAULT if isinstance(order, bool) or not isinstance(order, (int, float)) else order
+        return (number, slot.position)
+
+    live = [slot for slot in fold.slots.values() if slot.entry.get("enabled") is not False]
+    if vt.kind == "ordered-registry":
+        live.sort(key=order_of)
+    return [{k: v for k, v in slot.entry.items() if k not in MERGE_ONLY_DIRECTIVES} for slot in live]
+
+
 def project_var(var: str, vt: VarType, fold: VarFold) -> dict[str, Any]:
     """The vars the roles read for one merged registered var, in the shape they consume."""
     def ordered(items: list[Any]) -> list[Any]:
@@ -804,15 +835,7 @@ def project_var(var: str, vt: VarType, fold: VarFold) -> dict[str, Any]:
     if vt.kind == "set-map":
         return {var: {name: ordered(items) for name, items in fold.items.items()}}
 
-    def order_of(slot: VarSlot) -> tuple[Any, ...]:
-        order = slot.entry.get("order")
-        number = ORDER_DEFAULT if isinstance(order, bool) or not isinstance(order, (int, float)) else order
-        return (number, slot.position)
-
-    live = [slot for slot in fold.slots.values() if slot.entry.get("enabled") is not False]
-    if vt.kind == "ordered-registry":
-        live.sort(key=order_of)
-    entries = [{k: v for k, v in slot.entry.items() if k not in MERGE_ONLY_DIRECTIVES} for slot in live]
+    entries = live_entries(vt, fold)
     if vt.shape == "paths":
         projected: Any = [entry["path"] for entry in entries]
     elif vt.shape == "map":
@@ -867,6 +890,8 @@ def merge_var_files(files: list[VarsFile]) -> VarsMerge:
             vt = VAR_TYPES.get(key)
             if strict and key in RENAMED_VARS:
                 findings.append(Finding(f"[{file.layer}] {file.file} uses retired var '{key}'; use '{RENAMED_VARS[key]}'", True, False))
+            elif strict and key in REMOVED_EDITOR_VARS:
+                findings.append(Finding(f"[{file.layer}] {file.file} sets '{key}', which an 'editors' entry carries now", True, False))
             elif vt is None:
                 if strict and isinstance(value, (list, dict)):
                     findings.append(Finding(f"[{file.layer}] {file.file} var '{key}' is a list or dict with no merge type; declare it in VAR_TYPES in tenon_machine.py", True, False))
@@ -890,7 +915,8 @@ def merge_var_files(files: list[VarsFile]) -> VarsMerge:
     entry_definitions = {
         f"{var}[{slot.display}]": slot.history for var, fold in folds.items() for slot in fold.slots.values()
     }
-    return VarsMerge(merged, values, definitions, entry_definitions, notes, findings)
+    option_sources = {var: live_entries(VAR_TYPES[var], folds[var]) for var in OPTION_SOURCES if var in folds and not folds[var].malformed}
+    return VarsMerge(merged, values, definitions, entry_definitions, notes, findings, option_sources)
 
 
 def declared_schema(document: Any) -> Any:
@@ -926,6 +952,41 @@ def layer_vars(layers: list[Path], priorities: dict[str, int], platform: str, sc
     return merge_var_files(files)
 
 
+def select_problems(questions: list[dict[str, Any]], sources: dict[str, list[dict[str, Any]]], entry_definitions: dict[str, list[Definition]],
+                    hidden: set[str], platform: str, answers: dict[str, str]) -> list[str]:
+    """One message per select whose default, or stored answer, is not offered on `platform`: not an option, or one implying a capability in `hidden`; `questions` carry their winning `layer`."""
+    problems = []
+    for q in questions:
+        if q.get("type") != "select":
+            continue
+        options = [o for o in derive_options(q, sources)["options"] if isinstance(o, dict)]
+        values = [text(o.get("value")) for o in options]
+        checked = [("default", text(q.get("default")))] + ([("answer", text(answers[q["id"]]))] if q["id"] in answers else [])
+        for what, value in dict.fromkeys(checked):
+            blocked = sorted(hidden & {capability for o in options if text(o.get("value")) == value for capability in o.get("implies") or []})
+            if value in values and not blocked:
+                continue
+            found = entry_definitions.get(f"{q['options_from']}[{value}]") if "options_from" in q else None
+            if value in values:
+                reason = f"it implies {', '.join(blocked)}, which {platform} cannot offer"
+            elif found and found[-1].value.get("enabled") is False:
+                reason = f"layer '{found[-1].layer}' disabled it"
+            else:
+                reason = "no layer offers it"
+            fix = "the layer that removes it must set its own default" if what == "default" else "change the answer"
+            problems.append(f"[{q['layer']}] question '{q['id']}' on {platform}: {what} '{value}' is not offered ({reason}); {fix}")
+    return problems
+
+
+def unoffered(platforms_of: dict[str, list[str]], platform: str) -> set[str]:
+    """The capability ids `platform` cannot offer, given the platforms each is offerable on."""
+    return {id_ for id_, where in platforms_of.items() if platform not in where}
+
+
+def unofferable_capabilities(manifest: Path, cache: Path, platform: str) -> set[str]:
+    return unoffered(declared_capabilities(manifest, cache, platform)[1], platform)
+
+
 def engine_layers(args: argparse.Namespace) -> None:
     """Write the vars file the engine's core role loads: the layers in merge order, their merged vars and the question registry, Jinja untouched; print the scalar overrides."""
     layers = layers_by_priority(load_machine(args.manifest).layers)
@@ -935,10 +996,15 @@ def engine_layers(args: argparse.Namespace) -> None:
     if shape_errors:
         raise MachineError("a layer's vars are malformed:\n  " + "\n  ".join(shape_errors))
     merged_vars, notes = result.merged, result.notes
+    questions, question_definitions = question_registry(directories)
+    problems = select_problems([{**q, "layer": question_definitions[id_][-1].layer} for id_, q in questions.items()], result.option_sources, result.entry_definitions,
+                               unofferable_capabilities(args.manifest, args.cache, args.platform), args.platform, load_machine(args.manifest).answers)
+    if problems:
+        raise MachineError("a select question's default or answer is not offered:\n  " + "\n  ".join(problems))
     document = {
         "tenon_active_layers": [layer_entry(layer) for layer in layers],
         "tenon_merged_vars": merged_vars,
-        "tenon_question_registry": question_registry(directories)[0],
+        "tenon_question_registry": {id_: derive_options(q, result.option_sources) for id_, q in questions.items()},
     }
     args.out.write_text(json.dumps(document, default=str), encoding="utf-8")
     print("\n".join(notes))
@@ -1032,15 +1098,13 @@ def github_profile_values() -> dict[str, str]:
     return values
 
 
-def merged_questions(layers: list[Path], hidden: set[str]) -> list[dict[str, Any]]:
+def merged_questions(layers: list[Path], hidden: set[str], sources: dict[str, list[dict[str, Any]]]) -> list[dict[str, Any]]:
     """An option implying a hidden capability is not offered, and a default on one moves to the first shown."""
     rows = []
-    for q in merge_layer_file(layers, "questions.yml", "questions"):
+    for q in (derive_options(q, sources) for q in merge_layer_file(layers, "questions.yml", "questions")):
         options = [o for o in q.get("options") or [] if isinstance(o, dict)]
         shown = [text(o.get("value")) for o in options if not hidden & set(o.get("implies") or [])]
         default = text(q.get("default"))
-        if default in {text(o.get("value")) for o in options} and default not in shown and shown:
-            default = shown[0]
         if GITHUB_MARKER.search(default):  # markers: "The question model" in docs/architecture.md
             default = GITHUB_MARKER.sub(lambda m: github_profile_values()[m.group(1)], default)
         rows.append({
@@ -1076,12 +1140,18 @@ def merged(args: argparse.Namespace) -> dict[str, Any]:
     layers = layer_dirs_by_priority(args.manifest, args.cache)
     if not layers:
         return {"schema": SCHEMA, "capabilities": [], "questions": [], "presets": [], "presets_dropped": []}
-    hidden = {c["id"] for c in capability_registry(args.manifest, args.cache, args.platform, args.homebrew_prefix) if not c["offerable"]}
+    hidden = unofferable_capabilities(args.manifest, args.cache, args.platform)
+    priorities = {layer.name: layer.priority for layer in load_machine(args.manifest).layers}
+    vars_merge = layer_vars(layers[::-1], priorities, args.platform, args.schema_version, args.manifest)
+    sources = vars_merge.option_sources
+    default_problems = select_problems(merge_layer_file(layers, "questions.yml", "questions"), sources, vars_merge.entry_definitions, hidden, args.platform, {})
+    if default_problems:
+        raise MachineError("a select question's default is not offered:\n  " + "\n  ".join(default_problems))
     presets, presets_dropped = merged_presets(layers, hidden)
     return {
         "schema": SCHEMA,
         "capabilities": merged_capabilities(layers, hidden, Path.home(), args.homebrew_prefix),
-        "questions": merged_questions(layers, hidden),
+        "questions": merged_questions(layers, hidden, sources),
         "presets": presets,
         "presets_dropped": presets_dropped,
     }
@@ -1301,6 +1371,9 @@ def check_lint_layer(layer: LintLayer, layers: list[LintLayer], capability_ids: 
         for entry in mapping_entries(document, "shell_config_files"):
             if entry.get("key") is not None and not resolves(entry["key"]):
                 report.unresolved(f"[{name}] shell_config_files key '{entry['key']}' matches no files/{entry['key']} or templates/{entry['key']}.j2")
+        for entry in mapping_entries(document, "editors"):
+            if entry.get("capability") is not None and entry["capability"] not in capability_ids:
+                report.unresolved(f"[{name}] editor '{entry.get('id')}' implies capability '{entry['capability']}', which no layer declares")
         for var in document if isinstance(document, dict) else []:
             if var in REMOVED_VARS:
                 report.error(f"[{name}] {file_name} sets '{var}', which no role reads any more (see packages_baseline in the example layer)")
@@ -1314,6 +1387,8 @@ def check_lint_layer(layer: LintLayer, layers: list[LintLayer], capability_ids: 
             if str(question) not in question_ids:
                 report.unresolved(f"[{name}] preset answers question '{question}', which no layer declares")
     for question in layer.questions:
+        if "options_from" in question and (question.get("type") != "select" or question["options_from"] not in OPTION_SOURCES):
+            report.error(f"[{name}] question '{question.get('id')}' options_from must be on a select and name one of {', '.join(OPTION_SOURCES)}")
         for option in mapping_entries(question, "options"):
             for capability in strings(option.get("implies")):
                 if capability not in capability_ids:
@@ -1442,6 +1517,16 @@ def lint(args: argparse.Namespace) -> None:
     if ordered:
         check_overrides(layers, platforms, report)
     check_offerable(layers, platforms, ordered, report)
+    if ordered or args.layer is not None:
+        lint_answers = load_machine(args.machine).answers if ordered else {}
+        winners = winning_entries(merge_entries([(layer.name, layer.questions) for layer in reversed(layers)], "questions.yml"))
+        capabilities = [c for c in winning_entries(merge_entries([(layer.name, layer.capabilities) for layer in reversed(layers)], "capabilities.yml")) if capability_shape_problem(c) is None]
+        offered = narrow_by_requires({c["id"]: capability_platforms(c, platforms) for c in capabilities}, {c["id"]: c.get("requires") for c in capabilities})
+        for platform in platforms:
+            result = merge_var_files(platform_var_files(layers, platform))
+            hidden = unoffered(offered, platform)
+            for problem in dict.fromkeys(select_problems(winners, result.option_sources, result.entry_definitions, hidden, platform, lint_answers)):
+                report.error(problem)
 
     in_a_preset = {capability for layer in layers for preset in layer.presets for capability in strings(preset.get("capabilities"))}
     uncovered = sorted(set(capability_ids) - in_a_preset)
@@ -2012,7 +2097,9 @@ def main() -> None:
     registry_source.add_argument("--cache", type=Path, required=True)
     registry_source.add_argument("--platform", required=True)
     registry_source.add_argument("--homebrew-prefix", required=True)
-    commands.add_parser("merged", parents=[registry_source], help="the merged capabilities, questions and presets, as bootstrap.sh offers them").set_defaults(
+    merged_source = ArgumentParser(add_help=False, parents=[registry_source])
+    merged_source.add_argument("--schema-version", type=int, required=True)
+    commands.add_parser("merged", parents=[merged_source], help="the merged capabilities, questions and presets, as bootstrap.sh offers them").set_defaults(
         run=lambda args: print(json.dumps(merged(args))))
     commands.add_parser("registry", parents=[registry_source], help="the merged capability registry with where each is offerable, as `tenon capabilities --json` prints it").set_defaults(run=registry)
     engine = commands.add_parser("engine-registry", help="write the capability registry the engine's core role loads as vars")

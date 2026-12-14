@@ -221,7 +221,12 @@ with tempfile.TemporaryDirectory() as scratch:
                    questions=[{"id": "pick", "type": "select", "desc": "Pick", "default": "gui", "options": [{"value": "gui", "implies": ["caskapp"]}, {"value": "zed"}, {"value": "none"}]}])
 
     result = run(pick_lab(), "--json", target="Linux")
-    check("Linux hides the option implying a cask-only capability and moves the default to the first shown", "zed", json.loads(result.out)["answers"]["pick"])
+    check("a default implying a capability the platform cannot offer is an error naming the question and platform", (True, True, True),
+          (result.code != 0, "question 'pick' on Linux" in result.err, "implies caskapp" in result.err))
+    result = run(lab(caps=[{"id": "caskapp", "desc": "Cask app", "packages": {"cask": "x"}}, {"id": "cfg", "desc": "Config", "config": [{"src": "a", "dest": "/tmp/a"}]}],
+                     questions=[{"id": "pick", "type": "select", "desc": "Pick", "default": "zed", "options": [{"value": "gui", "implies": ["caskapp"]}, {"value": "zed"}, {"value": "none"}]}]),
+                 "--json", target="Linux")
+    check("  with a default that stays offered, Linux hides the option and sets it", "zed", json.loads(result.out)["answers"]["pick"])
     result = run(pick_lab(), "--json", target="Darwin")
     check("  Darwin keeps it", "gui", json.loads(result.out)["answers"]["pick"])
     cask = lab(caps=[{"id": "caskapp", "desc": "Cask app", "packages": {"cask": "x"}}],
@@ -406,7 +411,7 @@ with tempfile.TemporaryDirectory() as scratch:
 
     print("==> setup: the merged menus")
     fixtures = argparse.Namespace(manifest=ROOT / "tests/fixtures/machine.yml", cache=ROOT / "tests/fixtures/layers_cache", layers_script=LAYERS_SCRIPT,
-                                  homebrew_prefix="/opt/homebrew", platform="Darwin")
+                                  homebrew_prefix="/opt/homebrew", platform="Darwin", schema_version=3)
 
     def menus(target: str) -> dict:
         fixtures.platform = target
@@ -425,7 +430,7 @@ with tempfile.TemporaryDirectory() as scratch:
 
     cask = lab(caps=[{"id": "caskapp", "desc": "Cask app", "packages": {"cask": "x"}}, {"id": "cfg", "desc": "Config only", "config": [{"src": "a", "dest": "/tmp/a"}]},
                      {"id": "paru-app", "desc": "AUR app", "packages": {"aur": "y"}}, {"id": "cask", "desc": "Prefix of caskapp", "packages": {"aur": "z"}}],
-               questions=[{"id": "editor", "type": "select", "desc": "Editor", "default": "gui", "options": [{"value": "gui", "implies": ["caskapp"]}, {"value": "zed"}, {"value": "none"}]}],
+               questions=[{"id": "editor", "type": "select", "desc": "Editor", "default": "zed", "options": [{"value": "gui", "implies": ["caskapp"]}, {"value": "zed"}, {"value": "none"}]}],
                presets=[{"id": "p", "desc": "P", "capabilities": ["caskapp", "cfg", "paru-app"]}])
     for target, ids in (("Linux", "cfg paru-app cask"), ("Darwin", "caskapp cfg")):
         fixtures.manifest, fixtures.cache, fixtures.platform = cask.manifest, cask.cache, target
@@ -436,6 +441,70 @@ with tempfile.TemporaryDirectory() as scratch:
           ["gui", "zed", "none"], next(q["options"] for q in menu["questions"]))
     check("  presets lose the capabilities the platform cannot offer", ["cfg", "paru-app"], m.merged(argparse.Namespace(**{**vars(fixtures), "platform": "Linux"}))["presets"][0]["capabilities"])
 
+    print("==> setup: options derived from a registry")
+    derived = lab(caps=[{"id": "zed", "desc": "Zed", "packages": {"cask": "zed"}}, {"id": "code", "desc": "Code", "packages": {"cask": "vscode"}}],
+                  questions=[{"id": "editor", "type": "select", "desc": "Editor", "default": "zed", "options_from": "editors", "options": [{"value": "none"}]}])
+    layer_dir = derived.cache / "lay"
+    (layer_dir / "layer.yml").write_text("name: lay\nschema_version: 3\n")
+    editor_entries = [{"id": "zed", "label": "Zed", "capability": "zed"}, {"id": "vscode", "label": "VS Code", "capability": "code"}]
+
+    def derived_menu(entries: list) -> list:
+        (layer_dir / "vars.yml").write_text(yaml.safe_dump({"editors": entries}))
+        fixtures.manifest, fixtures.cache, fixtures.platform = derived.manifest, derived.cache, "Darwin"
+        os.environ["HOME"] = str(derived.home)
+        return m.merged(fixtures)["questions"]
+
+    shown = derived_menu(editor_entries)[0]
+
+    def layered_problems(over_questions: bool, answers: dict | None = None) -> list[str]:
+        root = base / f"layered{next(counter)}"
+        editor_question = {"id": "editor", "type": "select", "desc": "Editor", "options_from": "editors", "options": [{"value": "none"}]}
+        layers = {"base": {"questions": [{**editor_question, "default": "zed"}], "vars": {"editors": editor_entries}},
+                  "over": {"vars": {"editors": [{"id": "zed", "enabled": False, "override": True}]}}}
+        if over_questions:
+            layers["over"]["questions"] = [{**editor_question, "default": "vscode"}]
+        for name, files in layers.items():
+            (root / "cache" / name).mkdir(parents=True)
+            (root / "cache" / name / "layer.yml").write_text(f"name: {name}\nschema_version: 3\n")
+            for key, document in files.items():
+                (root / "cache" / name / f"{key}.yml").write_text(yaml.safe_dump({"questions": document} if key == "questions" else document))
+        m.write_machine(root / "machine.yml", m.Machine((m.Layer("base", "r", 10), m.Layer("over", "r", 20)), dict(answers or {}), ()))
+        try:
+            m.engine_layers(argparse.Namespace(manifest=root / "machine.yml", cache=root / "cache", platform="Darwin", schema_version=3, out=root / "out.json"))
+        except m.MachineError as error:
+            return str(error).splitlines()[1:]
+        return []
+
+    check("a select takes its options from the enabled registry entries, its own fixed options last", ["zed", "vscode", "none"], shown["options"])
+    try:
+        m.check_answer(shown, "emacs")
+        check("an answer outside the derived options is refused", "refused", "accepted")
+    except m.MachineError:
+        check("an answer outside the derived options is refused", "refused", "refused")
+    m.check_answer(shown, "vscode")
+    check("  a derived option is a valid answer", True, True)
+    check("an entry with enabled: false is not an option", ["zed", "none"], derived_menu([editor_entries[0], {**editor_entries[1], "enabled": False}])[0]["options"])
+    check("  a default on a disabled entry is an error naming the question and the layer that disabled it", True,
+          any("question 'editor' on Darwin: default 'zed'" in p and "layer 'over' disabled it" in p for p in layered_problems(over_questions=False)))
+    check("  the layer that disables it can set its own default", [], layered_problems(over_questions=True))
+    check("a stored answer to a disabled entry is an error naming the question, the answer and the layer", True,
+          any("question 'editor' on Darwin: answer 'zed'" in p and "layer 'over' disabled it" in p for p in layered_problems(over_questions=True, answers={"editor": "zed"})))
+    check("  a stored answer that is still offered passes", [], layered_problems(over_questions=True, answers={"editor": "vscode"}))
+    hidden_answer = lab(caps=[{"id": "caskapp", "desc": "Cask app", "packages": {"cask": "x"}}, {"id": "cfg", "desc": "Config", "config": [{"src": "a", "dest": "/tmp/a"}]}],
+                        questions=[{"id": "pick", "type": "select", "desc": "Pick", "default": "zed", "options": [{"value": "gui", "implies": ["caskapp"]}, {"value": "zed"}]}])
+    hidden_answer.seed(answers={"pick": "gui"})
+    for target, expected in (("Linux", True), ("Darwin", False)):
+        try:
+            m.engine_layers(argparse.Namespace(manifest=hidden_answer.manifest, cache=hidden_answer.cache, platform=target, schema_version=3, out=hidden_answer.root / "out.json"))
+            refused = False
+        except m.MachineError as error:
+            refused = "question 'pick' on Linux: answer 'gui'" in str(error) and "caskapp" in str(error)
+        check(f"  a stored answer implying a capability {target} cannot offer is {'an error' if expected else 'fine'}", expected, refused)
+    derived_registry, _ = m.question_registry([layer_dir])
+    check("the engine's question registry carries the derived options with the capability each implies",
+          [{"value": "zed", "desc": "Zed", "implies": ["zed"]}, {"value": "vscode", "desc": "VS Code", "implies": ["code"]}, {"value": "none"}],
+          m.derive_options(derived_registry["editor"], {"editors": editor_entries})["options"])
+
     print("==> setup: the merge fixture (winners, order, presence, malformed input)")
     merge_dir = ROOT / "tests/fixtures/merge"
     merge_home, merge_brew = base / "merge-home", base / "merge-brew"
@@ -443,7 +512,7 @@ with tempfile.TemporaryDirectory() as scratch:
         directory.mkdir()
         (directory / "present").touch()
     os.environ["HOME"] = str(merge_home)
-    merge_args = argparse.Namespace(manifest=merge_dir / "machine.yml", cache=merge_dir / "cache", platform=HOST, homebrew_prefix=str(merge_brew))
+    merge_args = argparse.Namespace(manifest=merge_dir / "machine.yml", cache=merge_dir / "cache", platform=HOST, homebrew_prefix=str(merge_brew), schema_version=3)
 
     def merge_with(machine_file: str) -> dict:
         return m.merged(argparse.Namespace(**{**vars(merge_args), "manifest": merge_dir / machine_file}))
@@ -460,7 +529,7 @@ with tempfile.TemporaryDirectory() as scratch:
     check("  adopt_if_present is probed with {{ home_dir }} and {{ homebrew_prefix }} in any spacing",
           {"present-tight", "present-spaced", "brew-present"}, {c["id"] for c in menu["capabilities"] if c["present"]})
     questions_by_id = {q["id"]: q for q in menu["questions"]}
-    check("  questions keep unicode and quotes, a missing desc is the id, and a default on a hidden option moves",
+    check("  questions keep unicode and quotes, a missing desc is the id, and a default on a hidden option stays",
           ("Editor (mid)", "b", "nodesc", "", "Ünï: name", "Ünï: x", 'say "hi"', "y", ["y"]),
           (questions_by_id["editor"]["desc"], questions_by_id["editor"]["default"], questions_by_id["nodesc"]["desc"], questions_by_id["nodesc"]["default"],
            questions_by_id["name"]["desc"], questions_by_id["name"]["default"], questions_by_id["quoted"]["desc"], questions_by_id["pick"]["default"], questions_by_id["pick"]["options"]))

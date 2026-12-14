@@ -15,3 +15,4 @@ capabilities:
     desc: "Implied by an answer"
     packages:
       brew: implied-pkg
+      pacman: implied-pkg

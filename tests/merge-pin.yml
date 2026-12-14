@@ -87,6 +87,8 @@
           - "{{ tenon_platform.name }}"
           - --homebrew-prefix
           - /opt/homebrew
+          - --schema-version
+          - "{{ tenon_schema_version }}"
       changed_when: false
       register: pin_menus
       environment:

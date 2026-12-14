@@ -66,6 +66,14 @@ repositories:
 #     install_args: [--install-extension]
 #     settings_key: vscode/settings.json
 #     settings_dest: "{{ home_dir }}/Library/Application Support/Code/User/settings.json"
+#
+# A question with `options_from: editors` offers each enabled entry; `enabled: false` hides one.
+# editors:
+#   - id: vscode
+#     label: Visual Studio Code
+#     git_editor: code --wait
+#     editor_command: code
+#     capability: vscode
 
 # ─── macOS defaults ──────────────────────────────────────────────────────────
 # Native YAML types, not strings. `notify` is optional, for Dock and Finder.

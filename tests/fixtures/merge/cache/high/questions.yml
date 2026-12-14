@@ -2,7 +2,7 @@ questions:
   - id: pick
     type: select
     desc: Pick one
-    default: x
+    default: y
     options:
       - {value: x, implies: [nowhere]}
       - {value: y}

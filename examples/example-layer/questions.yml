@@ -25,6 +25,8 @@
 #               desc:    label
 #               set:     (optional) literal vars applied when this is chosen
 #               implies: (optional) capability ids added to the selection
+#   options_from: (optional, select only) `editors`: each enabled `editors`
+#             entry in vars becomes an option ahead of `options`
 #
 # A `set:` payload obeys the same reserved-key rules as vars.yml, with a narrow
 # exception for machine-tier keys. Both are specified in docs/architecture.md
