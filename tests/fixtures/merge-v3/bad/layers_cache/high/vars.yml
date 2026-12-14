@@ -1,0 +1,10 @@
+---
+repositories:
+  - {folder: /r/a, remote: "git@x:a2.git", override: true}
+  - {folder: /r/b, remote: "git@x:b2.git"}
+  - {folder: /r/stale, remote: "git@x:s.git", override: true}
+zsh_env:
+  - {name: K, value: null}
+  - {name: L, value: "x", bogus: 1}
+my_list: [a]
+ai_model: null

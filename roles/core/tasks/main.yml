@@ -91,7 +91,7 @@
           _cs_layer_manifests.results
           | map(attribute='content') | map('b64decode') | map('from_yaml')
           | map(attribute='schema_version', default=1)
-          | reject('eq', tenon_schema_version | int) | list | length > 0
+          | reject('in', range(tenon_schema_version_min | int, tenon_schema_version | int + 1) | list) | list | length > 0
 
 
     # tenon_machine.py owns the layer merge (docs/architecture.md, "Layer merge"); its output is loaded

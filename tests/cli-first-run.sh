@@ -72,9 +72,9 @@ echo "  ok  status, questions, presets and layers list answer with no machine.ym
 expect_rc 0 status
 [[ "$out" == "No run recorded yet. Run \`tenon check\` to populate it." ]] || fail "status on an empty machine: $out"
 expect_rc 0 version --json
-[[ "$(field '.schema')|$(field '.engine.branch')|$(field '.runtime.behind')|$(field '.layer_schema_version')" == "1|main|null|2" ]] || fail "version --json before any checkout: $out"
+[[ "$(field '.schema')|$(field '.engine.branch')|$(field '.runtime.behind')|$(field '.layer_schema_version')" == "1|main|null|3" ]] || fail "version --json before any checkout: $out"
 expect_rc 0 version
-[[ "$out" == *"Layer schema: 2"* ]] || fail "version on an empty machine: $out"
+[[ "$out" == *"Layer schema: 3"* ]] || fail "version on an empty machine: $out"
 expect_rc 0 history --json
 [[ "$(field '.schema')|$(field '.entries | length')" == "1|0" ]] || fail "history --json on an empty machine: $out"
 expect_rc 0 progress --json

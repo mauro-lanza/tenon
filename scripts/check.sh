@@ -12,7 +12,7 @@ SECTION_TIMEOUT="${TENON_CHECK_SECTION_TIMEOUT:-600}"
 
 # Section names, in run order. Each is a function of the same name with `-`
 # turned into `_`, defined below.
-SECTIONS=(shellcheck bootstrap watchdog templates syntax contract merge-pin machine machine-cli cli-first-run setup run-state runstate
+SECTIONS=(shellcheck bootstrap watchdog templates syntax contract merge-pin merge-v3 machine machine-cli cli-first-run setup run-state runstate
           manifest progress roles runner negative layers agreement ansible-lint)
 
 verbose="${TENON_CHECK_VERBOSE:-0}"
@@ -364,6 +364,113 @@ if ! mp_diff="$(diff -u tests/fixtures/merge-pin/expected.json "$mp_root/got.jso
     return 1
 fi
 echo "  ok  merge output matches tests/fixtures/merge-pin/expected.json"
+}
+
+# Schema 3 semantics over tests/fixtures/merge-v3: `ok` is a v2/v3 mixed stack that merges cleanly, `bad` trips every lint rule.
+section_merge_v3() {
+echo "==> Schema 3 layer merge"
+v3_run() {
+    local stack="$1"
+    shift
+    "$TENON_PY" scripts/tenon_machine.py "$@" --manifest "tests/fixtures/merge-v3/$stack/machine.yml" --cache "tests/fixtures/merge-v3/$stack/layers_cache" --schema-version 3
+}
+v3_out="$TENON_TMP/merge-v3.json"
+v3_run ok engine-layers --platform Darwin --out "$v3_out" >/dev/null
+"$TENON_PY" - "$v3_out" <<'PY'
+import json, sys
+merged = json.load(open(sys.argv[1]))["tenon_merged_vars"]
+assert merged == {
+    "repositories": [{"folder": "/r/two", "remote": "git@x:two-fork.git"}, {"folder": "/r/three", "remote": "git@x:three-legacy.git"}],
+    "zsh_env": {"A": "9", "B": "2"},
+    "opencode_permissions_extra": [
+        {"action": "shell", "resource": "make *", "effect": "allow"},
+        {"action": "shell", "resource": "git push *", "effect": "ask"},
+        {"action": "shell", "resource": "rm *", "effect": "deny"}],
+    "packages_baseline": {"brew": ["wget", "jq", "curl"]},
+    "zsh_plugins": ["/p/first.zsh", "/p/auto.zsh", "/p/syntax.zsh"],
+    "git_config_sections": {"pull": {"rebase": "true", "ff": "only"}},
+    "scalar": "user",
+}, merged
+assert list(merged) == ["repositories", "zsh_env", "opencode_permissions_extra", "packages_baseline", "zsh_plugins", "git_config_sections", "scalar"], list(merged)
+PY
+echo "  ok  a v2 + v3 stack merges as one model: override, tombstone, ordered permissions split back to *_extra, sets, nested maps"
+
+v3_explain() {
+    v3_run "$1" explain "$2" --layers-script unused --platform Darwin --homebrew-prefix /unused
+}
+for expect in \
+    "ok|repositories[/r/one]|* org  vars.yml  disable|base  vars.yml  set" \
+    "ok|zsh_env[C]|* user  vars.yml  disable|org  vars.yml  set" \
+    "ok|opencode_permissions[shell:rm *]|* org  vars.yml  override|base  vars.yml  set" \
+    "bad|repositories[/r/a]|* high  vars.yml  lock-bypass|low  vars.yml  set"
+do
+    IFS='|' read -r v3_stack v3_key v3_first v3_second <<<"$expect"
+    v3_text="$(v3_explain "$v3_stack" "$v3_key")"
+    [[ "$v3_text" == *"$v3_first"* && "$v3_text" == *"$v3_second"* ]] \
+        || { echo "ERROR: explain $v3_key did not show '$v3_first' and '$v3_second': $v3_text" >&2; exit 1; }
+done
+echo "  ok  explain shows disable, override and lock-bypass per registry entry"
+
+v3_lint() {
+    "$TENON_PY" scripts/tenon_machine.py lint --cache "tests/fixtures/merge-v3/$1/layers_cache" --machine "tests/fixtures/merge-v3/$1/machine.yml" --schema-version 3 2>&1
+}
+v3_ok_lint="$(v3_lint ok)" \
+    || { echo "ERROR: lint rejected the clean v2 + v3 stack: $v3_ok_lint" >&2; exit 1; }
+[[ "$v3_ok_lint" == *"warn:  repositories entry '/r/three' from org is overridden by legacy"* && "$v3_ok_lint" != *ERROR* ]] \
+    || { echo "ERROR: a v2 layer overriding without override: true should only warn: $v3_ok_lint" >&2; exit 1; }
+v3_bad_lint="$(v3_lint bad)" && {
+    echo "ERROR: lint accepted the broken v3 stack" >&2
+    exit 1
+}
+for expect in \
+    "ERROR: [high] vars.yml sets 'ai_model' to null" \
+    "ERROR: [high] vars.yml zsh_env entry 1 sets 'value' to null" \
+    "ERROR: [high] vars.yml zsh_env entry 2 has unknown key 'bogus'" \
+    "ERROR: [high] vars.yml var 'my_list' is a list or dict with no merge type" \
+    "ERROR: [high] vars.yml repositories '/r/a' overrides the entry low locked" \
+    "ERROR: repositories entry '/r/b' from low is overridden by high without override: true" \
+    "ERROR: [high] vars.yml repositories '/r/stale' has override: true but no lower layer defines it" \
+    "ERROR: repositories entry '/r/b' is defined differently at the same priority by high (vars.yml) and peer (vars.yml)"
+do
+    [[ "$v3_bad_lint" == *"$expect"* ]] || { echo "ERROR: lint did not report: $expect: $v3_bad_lint" >&2; exit 1; }
+done
+echo "  ok  lint: override missing and stale, lock bypass, null, unknown key, unregistered var and same-priority conflict are errors"
+
+# engine-layers refuses what is malformed (shape errors) but applies despite advisory findings (override, stale, lock, same priority).
+v3_stack() {
+    local dir="$TENON_TMP/v3-$1" layer
+    mkdir -p "$dir/cache"
+    printf -- '---\nlayers:\n' > "$dir/machine.yml"
+    for layer in low high; do
+        mkdir -p "$dir/cache/$layer"
+        printf 'name: %s\nschema_version: 3\n' "$layer" > "$dir/cache/$layer/layer.yml"
+        printf -- '  - name: %s\n    repo: git@github.com:example/%s.git\n    priority: %s\n' "$layer" "$layer" "$([[ $layer == low ]] && echo 10 || echo 20)" >> "$dir/machine.yml"
+    done
+    printf -- 'repositories:\n  - {folder: /r/a, remote: a, locked: true}\n' > "$dir/cache/low/vars.yml"
+    printf '%s\n' "$2" > "$dir/cache/high/vars.yml"
+    "$TENON_PY" scripts/tenon_machine.py engine-layers --manifest "$dir/machine.yml" --cache "$dir/cache" --platform Darwin --schema-version 3 --out "$dir/out.json" 2>&1
+}
+while IFS='|' read -r v3_name v3_vars v3_expect; do
+    v3_text="$(v3_stack "$v3_name" "$(printf '%b' "$v3_vars")")" && { echo "ERROR: engine-layers accepted $v3_name: $v3_text" >&2; exit 1; }
+    [[ "$v3_text" == *"$v3_expect"* ]] || { echo "ERROR: engine-layers $v3_name failed without '$v3_expect': $v3_text" >&2; exit 1; }
+done <<'CASES'
+null|ai_model: null|[high] vars.yml sets 'ai_model' to null
+unknown|repositories:\n  - {folder: /r/b, remote: b, bogus: 1}|[high] vars.yml repositories entry 1 has unknown key 'bogus'
+missing|repositories:\n  - {remote: b}|[high] vars.yml repositories entry 1 lacks folder
+wrongtype|zsh_env:\n  - {name: K, value: "1", enabled: "no"}|[high] vars.yml zsh_env entry 1 enabled must be true or false
+notlist|zsh_env: {K: "1"}|[high] vars.yml zsh_env must be a list of entries
+retired|opencode_permissions_extra: []|[high] vars.yml uses retired var 'opencode_permissions_extra'
+unregistered|my_list: [a]|[high] vars.yml var 'my_list' is a list or dict with no merge type
+CASES
+v3_text="$(v3_stack advisory "$(printf 'repositories:\n  - {folder: /r/a, remote: a2, override: true}\n  - {folder: /r/stale, remote: s, override: true}')")" \
+    || { echo "ERROR: engine-layers refused advisory-only findings (lock bypass, stale override): $v3_text" >&2; exit 1; }
+echo "  ok  engine-layers fails on each shape error and applies with only advisory findings"
+
+v2_dup_out="$("$TENON_PY" scripts/tenon_machine.py lint --layer tests/fixtures/merge-v3/dup-v2 --schema-version 3 2>&1)" \
+    || { echo "ERROR: a duplicate key in a v2 layer should only warn: $v2_dup_out" >&2; exit 1; }
+[[ "$v2_dup_out" == *"warn:  [dup-v2] vars.yml repositories '/r/x' is declared twice in this file"* && "$v2_dup_out" == *"macos_defaults 'NSGlobalDomain:K'"* ]] \
+    || { echo "ERROR: lint did not warn about v2 duplicate keys: $v2_dup_out" >&2; exit 1; }
+echo "  ok  a duplicate registry key in one v2 file warns, naming both entries"
 }
 
 section_contract() {
@@ -1348,7 +1455,7 @@ done
 echo "  ok  overrides of ids and scalar vars warn; a same-priority conflict is an error naming both layers and files, an identical duplicate is not"
 
 # An explicit null or false schema_version is refused, by lint and by the sync check alike.
-for version in null false; do
+for version in null false '"3"'; do
     layer_dir="$(mktemp -d "$TENON_TMP/schema.XXXXXX")"
     printf 'name: sv\nschema_version: %s\n' "$version" > "$layer_dir/layer.yml"
     check_out="$("$TENON_PY" scripts/tenon_machine.py check-layer sv "$layer_dir" --schema-version 2 2>&1)" && {
@@ -1402,6 +1509,13 @@ if [[ "$sv_bootstrap" != "$sv_playbook" || "$sv_bootstrap" != "$sv_sync" ]]; the
     exit 1
 fi
 echo "  ok  all three agree on schema_version $sv_bootstrap"
+sv_min_py="$(sed -n 's/^LAYER_SCHEMA_MIN = \([0-9]*\)$/\1/p' scripts/tenon_machine.py)"
+sv_min_role="$(yq -r '.tenon_schema_version_min' roles/core/defaults/main.yml)"
+if [[ -z "$sv_min_py" || "$sv_min_py" != "$sv_min_role" ]]; then
+    echo "ERROR: lowest schema_version disagreement: tenon_machine.py LAYER_SCHEMA_MIN='$sv_min_py', roles/core/defaults tenon_schema_version_min='$sv_min_role'" >&2
+    exit 1
+fi
+echo "  ok  the lowest schema_version agrees ($sv_min_py)"
 
 # bootstrap.sh clones the orchestrator before the playbook has ever run, so it
 # cannot read the play var. If the two spellings drift, bootstrap clones into one

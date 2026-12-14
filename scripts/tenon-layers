@@ -63,7 +63,7 @@ normalize_repo_url() {
 }
 
 # Duplicates local.yml's tenon_schema_version; check.sh asserts they agree.
-schema_version_max=2
+schema_version_max=3
 validate_layer() {
     machine_module check-layer "$1" "$2" --schema-version "$3" || exit 1
 }

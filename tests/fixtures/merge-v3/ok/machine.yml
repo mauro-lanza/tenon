@@ -1,0 +1,18 @@
+---
+layers:
+  - name: base
+    repo: git@github.com:example/base.git
+    priority: 10
+  - name: org
+    repo: git@github.com:example/org.git
+    priority: 20
+  - name: user
+    repo: git@github.com:example/user.git
+    priority: 30
+  - name: legacy
+    repo: git@github.com:example/legacy.git
+    priority: 40
+
+answers: {}
+
+selected_capabilities: []

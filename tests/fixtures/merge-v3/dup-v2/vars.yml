@@ -1,0 +1,7 @@
+---
+repositories:
+  - {folder: /r/x, remote: one}
+  - {folder: /r/x, remote: two}
+macos_defaults:
+  - {domain: NSGlobalDomain, key: K, type: bool, value: true}
+  - {domain: NSGlobalDomain, key: K, type: bool, value: false}

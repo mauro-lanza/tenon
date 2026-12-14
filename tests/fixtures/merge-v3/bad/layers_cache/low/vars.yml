@@ -1,0 +1,6 @@
+---
+repositories:
+  - {folder: /r/a, remote: "git@x:a.git", locked: true}
+  - {folder: /r/b, remote: "git@x:b.git"}
+zsh_env:
+  - {name: K, value: "1"}

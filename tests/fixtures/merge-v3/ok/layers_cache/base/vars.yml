@@ -1,0 +1,16 @@
+---
+repositories:
+  - {folder: /r/one, remote: "git@x:one.git"}
+  - {folder: /r/two, remote: "git@x:two.git"}
+zsh_env:
+  A: "1"
+  B: "2"
+opencode_permissions_extra:
+  - {action: shell, resource: "make *", effect: allow}
+  - {action: shell, resource: "rm *", effect: deny}
+packages_baseline:
+  brew: [wget, jq]
+zsh_plugins: [/p/auto.zsh, /p/syntax.zsh]
+git_config_sections:
+  pull: {rebase: "true"}
+scalar: base

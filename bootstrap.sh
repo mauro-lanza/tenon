@@ -64,7 +64,7 @@ REPO_BRANCH="${BOOTSTRAP_BRANCH:-main}"
 # Highest layer schema_version understood. Duplicates local.yml and
 # scripts/tenon-layers, which cannot import from each other;
 # check.sh asserts all three agree.
-SCHEMA_VERSION_MAX=2
+SCHEMA_VERSION_MAX=3
 
 export HOMEBREW_NO_ANALYTICS=1
 # One ssh for every git call. ControlPath=none: a ControlPersist master would inherit
