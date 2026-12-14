@@ -1,6 +1,6 @@
 ---
 # capabilities.yml — selectable capabilities offered in bootstrap's menu and
-# merged into the engine's capability registry (union by id across layers).
+# merged into the engine's capability registry (by id; the higher layer's entry replaces a lower one).
 #
 # The `id` IS the capability token. Schema per item:
 #   id:               stable primary key (never rename; remembers prior answers)

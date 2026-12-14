@@ -7,7 +7,7 @@
 #   tasks/upgrade/<manager>.yml   preview, and upgrade once confirmed (upgrade role)
 # Only declared packages are touched; nothing is ever removed.
 
-# Layer data (lists append across layers):
+# Layer data (a set, unioned across layers):
 #   packages_baseline:
 #     brew: [git]           # Homebrew formulae; `owner/tap/name` adds the tap
 #     cask: [rectangle]     # Homebrew casks

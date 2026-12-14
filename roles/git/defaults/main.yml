@@ -16,7 +16,7 @@ git_default_branch: ""
 # recursively across layers). The gitconfig.j2 template renders it generically.
 git_config_sections: {}
 
-# Entries written to the global gitignore (list — appends across layers).
+# Entries written to the global gitignore (a set, unioned across layers).
 git_global_gitignore_entries: []
 
 # ─── Where the managed config lives ──────────────────────────────────────────

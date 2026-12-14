@@ -11,6 +11,6 @@
 tenon_repositories_override_file: "{{ tenon_config_dir }}/repositories.yml"
 
 # Safe empty default — the real list is the variable interface `repositories`,
-# supplied and list-appended across content layers. Cloning only adds what is
+# supplied and merged by `folder` across content layers. Cloning only adds what is
 # missing; existing checkouts are never fetched, reset, or pruned.
 repositories: []
