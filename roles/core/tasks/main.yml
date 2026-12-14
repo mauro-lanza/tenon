@@ -235,15 +235,6 @@
       loop_control:
         label: "{{ item.key }}"
 
-- name: Build the cross-layer file and template search paths
-  ansible.builtin.set_fact:
-    tenon_file_search_dirs: >-
-      {{ _names | map('regex_replace', '^(.*)$', tenon_layer_cache + '/\1/files') | list }}
-    tenon_template_search_dirs: >-
-      {{ _names | map('regex_replace', '^(.*)$', tenon_layer_cache + '/\1/templates') | list }}
-  vars:
-    _names: "{{ tenon_active_layers | reverse | map(attribute='name') | list }}"
-
 - name: Load the capability registry
   # tenon_machine.py owns the capability merge (docs/architecture.md, "Layer merge"). It is loaded with
   # include_vars, not -e (extra vars would outrank the `selected_capabilities` fold) and not from command

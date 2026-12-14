@@ -386,7 +386,7 @@ for sh_phase in 1 2 3; do
     ANSIBLE_ROLES_PATH="$PWD/roles" run_quiet "shell snippet test failed in phase $sh_phase" \
         ansible-playbook tests/shell.yml -e shell_scratch="$sh_scratch" -e shell_phase="$sh_phase"
 done
-echo "  ok  copy, render, gate, a deleted snippet and a missing directory are handled"
+echo "  ok  copy, render, gate, a shadowed snippet, a deleted snippet, a missing directory and an old-format name are handled"
 
 # Two roles declaring the SAME directory with DIFFERENT modes is invisible until
 # it ships: one role sets the mode, the other reports drift on it, forever. That
@@ -1291,7 +1291,9 @@ for expect in \
     "cap-a|capability 'cap-a'|* mid  capabilities.yml  override|low  capabilities.yml  set" \
     "pin-choice|question 'pin-choice'|* high  questions.yml  override|low  questions.yml  set" \
     "pin_scalar|var 'pin_scalar' = \"high\"|* high  vars.yml  override|mid  vars.yml  override|low  vars.yml  set" \
-    "pin_list|var 'pin_list'|* high  vars/Darwin.yml  append|high  vars.yml  append|mid  vars.yml  append|low  vars.yml  set"
+    "pin_list|var 'pin_list'|* high  vars/Darwin.yml  append|high  vars.yml  append|mid  vars.yml  append|low  vars.yml  set" \
+    "file:promoted.conf|file 'file:promoted.conf'|* high  files/promoted.conf  override|low  templates/promoted.conf.j2  set" \
+    "snippet:10-shared.zsh|snippet 'snippet:10-shared.zsh'|* high  files/shell/10-shared.zsh  override|low  files/shell/10-shared.zsh  set"
 do
     explain_key="${expect%%|*}"
     explain_out="$(pin_explain "$explain_key")"

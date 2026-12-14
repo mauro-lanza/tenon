@@ -4,9 +4,6 @@
 # Directory of managed zsh snippets, sourced by a layer-provided ~/.zshrc.
 shell_zsh_config_dir: "{{ home_dir }}/.zsh"
 
-# Zero-padding of the layer-priority prefix: sourcing is a lexical glob, so at width 2 priority 100 would sort before 20. 3 covers 0-999.
-shell_priority_width: 3
-
 # Paths created by this role; cleanup removes only these, never user files in ~/.zsh.
 shell_snippet_manifest_path: "{{ shell_zsh_config_dir }}/.tenon-snippets"
 

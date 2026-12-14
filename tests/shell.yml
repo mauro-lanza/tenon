@@ -1,8 +1,10 @@
 ---
-# The shell role's snippet discovery, gating and reaping. State lives in a scratch
+# The shell role's snippet resolution, gating and reaping. State lives in a scratch
 # dir across processes, because the role's facts persist within one play: check.sh
 # runs this once per phase (-e shell_phase=1..3 -e shell_scratch=DIR).
-- name: Shell snippet discovery and reaping
+# Snippets are keyed by filename across layers (beta, the higher priority, shadows
+# alpha's 40-shadow.zsh) and deploy under that filename.
+- name: Shell snippet resolution and reaping
   hosts: localhost
   connection: local
   gather_facts: false
@@ -10,51 +12,107 @@
     homebrew_prefix: /opt/homebrew
     home_dir: "{{ shell_scratch }}/home"
     tenon_layer_cache: "{{ shell_scratch }}/cache"
-    tenon_active_layers:
-      - {name: alpha, priority: 10}
-      - {name: beta, priority: 20}
     shell_config_files: []
-    _snip: "{{ tenon_layer_cache }}/alpha/files/shell"
+    _alpha: "{{ tenon_layer_cache }}/alpha/files/shell"
+    _beta: "{{ tenon_layer_cache }}/beta/files/shell"
     _zsh: "{{ home_dir }}/.zsh"
   tasks:
     - name: Seed layers (phase 1)
       when: shell_phase | int == 1
       block:
-        - name: Create the layer snippet directories
+        - name: Create the layer and home directories
           ansible.builtin.file:
             path: "{{ item }}"
             state: directory
             mode: "0755"
           loop:
-            - "{{ _snip }}"
-            - "{{ tenon_layer_cache }}/beta"
+            - "{{ _alpha }}"
+            - "{{ _beta }}"
             - "{{ _zsh }}"
-        - name: Write the snippets
+        - name: Write the layer manifests and the machine file
           ansible.builtin.copy:
-            dest: "{{ _snip }}/{{ item.name }}"
+            dest: "{{ item.dest }}"
             content: "{{ item.content }}"
             mode: "0644"
           loop:
-            - {name: 10-plain.zsh, content: "alias a=b\n"}
-            - {name: 20-tpl.zsh.j2, content: "export P={{ '{{' }} homebrew_prefix {{ '}}' }}\n"}
-            - {name: 30-gated.zsh, content: "# cs:requires-capability: nope\nalias g=h\n"}
+            - {dest: "{{ tenon_layer_cache }}/alpha/layer.yml", content: "name: alpha\nschema_version: 2\n"}
+            - {dest: "{{ tenon_layer_cache }}/beta/layer.yml", content: "name: beta\nschema_version: 2\n"}
+            - dest: "{{ shell_scratch }}/machine.yml"
+              content: |
+                ---
+                layers:
+                  - {name: alpha, repo: "git@example.com:a.git", priority: 10}
+                  - {name: beta, repo: "git@example.com:b.git", priority: 20}
+        - name: Write the snippets
+          ansible.builtin.copy:
+            dest: "{{ item.dir }}/{{ item.name }}"
+            content: "{{ item.content }}"
+            mode: "0644"
+          loop:
+            - {dir: "{{ _alpha }}", name: 10-plain.zsh, content: "alias a=b\n"}
+            - {dir: "{{ _alpha }}", name: 20-tpl.zsh.j2, content: "export P={{ '{{' }} homebrew_prefix {{ '}}' }}\n"}
+            - {dir: "{{ _alpha }}", name: 30-gated.zsh, content: "# cs:requires-capability: nope\nalias g=h\n"}
+            - {dir: "{{ _alpha }}", name: 40-shadow.zsh, content: "alias s=alpha\n"}
+            - {dir: "{{ _beta }}", name: 40-shadow.zsh, content: "alias s=beta\n"}
         - name: Write a user-owned snippet the role must never reap
           ansible.builtin.copy:
             dest: "{{ _zsh }}/user.zsh"
             content: "alias u=v\n"
             mode: "0644"
+        - name: Leave a previous run's priority-prefixed snippet and its manifest
+          ansible.builtin.copy:
+            dest: "{{ item.dest }}"
+            content: "{{ item.content }}"
+            mode: "0644"
+          loop:
+            - {dest: "{{ _zsh }}/010-alpha-10-plain.zsh", content: "alias a=b\n"}
+            - {dest: "{{ _zsh }}/.tenon-snippets", content: "{{ _zsh }}/010-alpha-10-plain.zsh\n"}
 
-    - name: Delete a snippet from the layer (phase 2)
+    - name: Delete a snippet from alpha and the shadowing one from beta (phase 2)
       ansible.builtin.file:
-        path: "{{ _snip }}/10-plain.zsh"
+        path: "{{ item }}"
         state: absent
+      loop:
+        - "{{ _alpha }}/10-plain.zsh"
+        - "{{ _beta }}/40-shadow.zsh"
       when: shell_phase | int == 2
 
-    - name: Delete the whole snippet directory (phase 3)
+    - name: Delete every snippet directory (phase 3)
       ansible.builtin.file:
-        path: "{{ _snip }}"
+        path: "{{ item }}"
         state: absent
+      loop:
+        - "{{ _alpha }}"
+        - "{{ _beta }}"
       when: shell_phase | int == 3
+
+    - name: Resolve the snippet sources with the real module
+      ansible.builtin.tempfile:
+        state: file
+        suffix: .json
+      register: registry_file
+
+    - name: Write the registry
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_playbook_python }}"
+          - "{{ playbook_dir }}/../scripts/tenon_machine.py"
+          - engine-registry
+          - --manifest
+          - "{{ shell_scratch }}/machine.yml"
+          - --cache
+          - "{{ tenon_layer_cache }}"
+          - --platform
+          - Darwin
+          - --out
+          - "{{ registry_file.path }}"
+      changed_when: false
+      environment:
+        TENON_PLATFORM_DIR: "{{ playbook_dir }}/../roles/core/vars/platform"
+
+    - name: Read the registry as vars
+      ansible.builtin.include_vars:
+        file: "{{ registry_file.path }}"
 
     - name: Run the shell role
       ansible.builtin.include_role:
@@ -76,27 +134,35 @@
 
     - name: Read the rendered template
       ansible.builtin.slurp:
-        src: "{{ _zsh }}/010-alpha-20-tpl.zsh"
+        src: "{{ _zsh }}/20-tpl.zsh"
       register: rendered
       when: shell_phase | int < 3
 
-    - name: Assert phase 1 (copy, render, gate closed)
+    - name: Read the shadowed snippet
+      ansible.builtin.slurp:
+        src: "{{ _zsh }}/40-shadow.zsh"
+      register: shadow
+      when: shell_phase | int < 3
+
+    - name: Assert phase 1 (copy, render, gate closed, higher layer shadows, old name reaped)
       vars:
         names: "{{ deployed.files | map(attribute='path') | map('basename') | sort | list }}"
       ansible.builtin.assert:
         that:
-          - names == ['010-alpha-10-plain.zsh', '010-alpha-20-tpl.zsh', 'user.zsh']
+          - names == ['10-plain.zsh', '20-tpl.zsh', '40-shadow.zsh', 'user.zsh']
           - (rendered.content | b64decode) == "export P=/opt/homebrew\n"
-          - (manifest.content | b64decode).splitlines() | map('basename') | sort | list == ['010-alpha-10-plain.zsh', '010-alpha-20-tpl.zsh']
+          - (shadow.content | b64decode) == "alias s=beta\n"
+          - (manifest.content | b64decode).splitlines() | map('basename') | sort | list == ['10-plain.zsh', '20-tpl.zsh', '40-shadow.zsh']
       when: shell_phase | int == 1
 
-    - name: Assert phase 2 (deleted snippet reaped, gate open)
+    - name: Assert phase 2 (deleted snippet reaped, gate open, lower layer's snippet surfaces)
       vars:
         names: "{{ deployed.files | map(attribute='path') | map('basename') | sort | list }}"
       ansible.builtin.assert:
         that:
-          - names == ['010-alpha-20-tpl.zsh', '010-alpha-30-gated.zsh', 'user.zsh']
-          - (manifest.content | b64decode).splitlines() | map('basename') | sort | list == ['010-alpha-20-tpl.zsh', '010-alpha-30-gated.zsh']
+          - names == ['20-tpl.zsh', '30-gated.zsh', '40-shadow.zsh', 'user.zsh']
+          - (shadow.content | b64decode) == "alias s=alpha\n"
+          - (manifest.content | b64decode).splitlines() | map('basename') | sort | list == ['20-tpl.zsh', '30-gated.zsh', '40-shadow.zsh']
       when: shell_phase | int == 2
 
     - name: Assert phase 3, no snippets, all reaped, empty manifest
@@ -107,3 +173,9 @@
           - names == ['user.zsh']
           - (manifest.content | b64decode) == ''
       when: shell_phase | int == 3
+
+    - name: Remove the registry scratch file
+      ansible.builtin.file:
+        path: "{{ registry_file.path }}"
+        state: absent
+      changed_when: false

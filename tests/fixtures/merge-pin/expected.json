@@ -102,9 +102,9 @@
             "source": "<CACHE>/low/files/only-low.txt"
         },
         "promoted.conf": {
-            "as_template": true,
-            "content": "template low promoted high\n",
-            "source": "<CACHE>/low/templates/promoted.conf.j2"
+            "as_template": false,
+            "content": "file high promoted\n",
+            "source": "<CACHE>/high/files/promoted.conf"
         },
         "tpl-vs-tpl.txt": {
             "as_template": true,
@@ -376,6 +376,46 @@
                 }
             }
         },
+        "tenon_file_sources": {
+            "demoted.conf": {
+                "src": "<CACHE>/high/templates/demoted.conf.j2",
+                "template": true
+            },
+            "file-vs-file.txt": {
+                "src": "<CACHE>/high/files/file-vs-file.txt",
+                "template": false
+            },
+            "only-low.txt": {
+                "src": "<CACHE>/low/files/only-low.txt",
+                "template": false
+            },
+            "promoted.conf": {
+                "src": "<CACHE>/high/files/promoted.conf",
+                "template": false
+            },
+            "tpl-vs-tpl.txt": {
+                "src": "<CACHE>/mid/templates/tpl-vs-tpl.txt.j2",
+                "template": true
+            }
+        },
+        "tenon_snippet_sources": {
+            "10-shared.zsh": {
+                "src": "<CACHE>/high/files/shell/10-shared.zsh",
+                "template": false
+            },
+            "20-mid.zsh": {
+                "src": "<CACHE>/mid/files/shell/20-mid.zsh.j2",
+                "template": true
+            },
+            "30-low-only.zsh": {
+                "src": "<CACHE>/low/files/shell/30-low-only.zsh",
+                "template": false
+            },
+            "40-both.zsh": {
+                "src": "<CACHE>/high/files/shell/40-both.zsh.j2",
+                "template": true
+            }
+        },
         "tenon_unofferable_capabilities": []
     },
     "reminders": [
@@ -388,6 +428,12 @@
         "ghost",
         "cap-implied"
     ],
+    "snippets": {
+        "10-shared.zsh": "alias shared=high\n",
+        "20-mid.zsh": "export MID=high\n",
+        "30-low-only.zsh": "alias low_only=1\n",
+        "40-both.zsh": "alias both=template-high\n"
+    },
     "unknown_selections": [
         "ghost"
     ],

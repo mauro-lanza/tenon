@@ -32,6 +32,24 @@
       loop_control:
         loop_var: pin_key
 
+    - name: Deploy the shell snippets through the shell role
+      ansible.builtin.include_role:
+        name: shell
+
+    - name: Find the deployed snippets
+      ansible.builtin.find:
+        paths: "{{ home_dir }}/.zsh"
+        patterns: ["*.zsh"]
+      register: pin_snippet_files
+
+    - name: Read the deployed snippets
+      ansible.builtin.slurp:
+        src: "{{ item.path }}"
+      register: pin_snippet_reads
+      loop: "{{ pin_snippet_files.files }}"
+      loop_control:
+        label: "{{ item.path | basename }}"
+
     - name: Write the raw registry with the real module
       ansible.builtin.command:
         argv:
@@ -120,5 +138,8 @@
           config_deploys: "{{ tenon_config_deploys }}"
           reminders: "{{ tenon_reminders }}"
           deploys: "{{ pin_deploys }}"
+          snippets: >-
+            {{ dict(pin_snippet_reads.results | map(attribute='item.path') | map('basename')
+               | zip(pin_snippet_reads.results | map(attribute='content') | map('b64decode'))) }}
           registry_raw: "{{ pin_engine_registry.content | b64decode | from_json }}"
           menus: "{{ pin_menus.stdout | from_json }}"

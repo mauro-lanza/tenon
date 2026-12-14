@@ -31,8 +31,9 @@ data, and so is the decision to run it on a schedule.
 
 ## Shell snippets: `files/shell/*.zsh`
 
-Every `*.zsh` here is deployed into `~/.zsh/` (prefixed with this layer's
-priority and name) and sourced by the layer-provided `~/.zshrc`. Use these for
+Every `*.zsh` here is deployed into `~/.zsh/` under its own filename (a
+same-named snippet in a lower-priority layer is shadowed; load order is the `NN`
+prefix, then name) and sourced by the layer-provided `~/.zshrc`. Use these for
 aliases, functions, PATH tweaks, and tool integrations.
 
 A snippet named `*.zsh.j2` is RENDERED as a template (it can read merged layer

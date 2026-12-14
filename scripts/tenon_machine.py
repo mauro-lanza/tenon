@@ -417,12 +417,44 @@ def registry(args: argparse.Namespace) -> None:
     print(json.dumps({"schema": SCHEMA, "capabilities": read_registry(args)}))
 
 
+def is_hidden(path: Path, root: Path) -> bool:
+    return any(part.startswith(".") for part in path.relative_to(root).parts)
+
+
+def config_file_keys(layer: Path) -> list[tuple[str, str]]:
+    """(key, path relative to the layer) of each config file the layer supplies, a `templates/<key>.j2` after a `files/<key>` so it beats it; hidden paths are skipped."""
+    plain = [(path.relative_to(layer / "files").as_posix(), path) for path in sorted((layer / "files").rglob("*"))
+             if path.is_file() and path.parent != layer / "files/shell" and not is_hidden(path, layer / "files")]
+    templates = [(path.relative_to(layer / "templates").as_posix().removesuffix(".j2"), path)
+                 for path in sorted((layer / "templates").rglob("*.j2")) if path.is_file() and not is_hidden(path, layer / "templates")]
+    return [(f"file:{key}", path.relative_to(layer).as_posix()) for key, path in plain + templates]
+
+
+def snippet_keys(layer: Path) -> list[tuple[str, str]]:
+    """(key, path relative to the layer) of each shell snippet the layer supplies, keyed by filename without `.j2`, a template after a plain file; hidden files are skipped."""
+    found = sorted((layer / "files/shell").glob("*.zsh")) + sorted((layer / "files/shell").glob("*.zsh.j2"))
+    return [(f"snippet:{path.name.removesuffix('.j2')}", path.relative_to(layer).as_posix()) for path in found if not path.name.startswith(".")]
+
+
+def merge_sources(layers: list[Path]) -> dict[str, list[Definition]]:
+    """Every layer's source for each file or snippet key, lowest priority first; the last wins. The value is the source's absolute path."""
+    found: dict[str, list[Definition]] = {}
+    for layer in layers:
+        for key, relative in config_file_keys(layer) + snippet_keys(layer):
+            found.setdefault(key, []).append(Definition(layer.name, relative, "override", str(layer / relative)))
+    return {key: [replace(declared[0], action="set"), *declared[1:]] for key, declared in found.items()}
+
+
 def engine_registry(args: argparse.Namespace) -> None:
-    """Write the vars file the engine's core role loads: each winning declaration as written (Jinja untouched, for Ansible to render) and the ids this platform cannot offer."""
+    """Write the vars file the engine's core role loads: each winning declaration as written (Jinja untouched, for Ansible to render), the ids this platform cannot offer, and the winning source of each file and shell snippet."""
     declared, platforms = declared_capabilities(args.manifest, args.cache, args.platform, strict=True)
+    sources = merge_sources([args.cache / layer.name for layer in layers_by_priority(load_machine(args.manifest).layers)])
+    winners = {key: {"src": found[-1].value, "template": found[-1].value.endswith(".j2")} for key, found in sources.items()}
     document = {
         "tenon_capability_registry": {c["id"]: c for c in declared},
         "tenon_unofferable_capabilities": sorted(id_ for id_, offered in platforms.items() if args.platform not in offered),
+        "tenon_file_sources": {key.removeprefix("file:"): w for key, w in winners.items() if key.startswith("file:")},
+        "tenon_snippet_sources": {key.removeprefix("snippet:"): w for key, w in winners.items() if key.startswith("snippet:")},
     }
     args.out.write_text(json.dumps(document, default=str), encoding="utf-8")
 
@@ -1174,7 +1206,7 @@ def shorten(value: Any) -> str:
 
 
 def provenance(layers: list[Path], platform: str, schema_version: int, machine_file: Path) -> list[Provenance]:
-    """Every capability, question, preset and top-level var with the definitions the merges behind apply recorded; `layers` lowest priority first."""
+    """Every capability, question, preset, top-level var, config file (`file:<key>`) and shell snippet (`snippet:<filename>`) with the definitions the merges behind apply recorded; `layers` lowest priority first."""
     merged_vars, _, var_definitions = layer_vars(layers, platform, schema_version, machine_file)
     entries = {
         "capability": merge_entries(layer_entries(layers[::-1], "capabilities.yml", "capabilities", strict=True), "capabilities.yml"),
@@ -1183,6 +1215,8 @@ def provenance(layers: list[Path], platform: str, schema_version: int, machine_f
     }
     return [Provenance("var", key, merged_vars[key], found) for key, found in var_definitions.items()] + [
         Provenance(kind, id_, found[-1].value, found) for kind, declared in entries.items() for id_, found in declared.items()
+    ] + [
+        Provenance(key.split(":")[0], key, found[-1].value, found) for key, found in merge_sources(layers).items()
     ]
 
 
@@ -1191,7 +1225,7 @@ def explain(args: argparse.Namespace) -> None:
     layers = [args.cache / layer.name for layer in layers_by_priority(load_machine(args.manifest).layers)]
     matches = [p for p in provenance(layers, args.platform, args.schema_version, args.manifest) if p.key == args.key]
     if not matches:
-        raise MachineError(f"nothing named '{args.key}': no layer declares a capability, question or preset with that id or sets that var", EXIT_USAGE)
+        raise MachineError(f"nothing named '{args.key}': no layer declares a capability, question or preset with that id, sets that var or supplies that `file:<key>` or `snippet:<name>`", EXIT_USAGE)
     lines = []
     for match in matches:
         lines.append(f"{match.kind} '{match.key}' = {shorten(match.value)}")

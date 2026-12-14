@@ -88,7 +88,7 @@ tenon layers remove NAME [--json]
 tenon questions --json                   # {"schema": 1, "questions": [{id, type, desc, default, options, validate, layer, answer}]}
 tenon answer KEY VALUE [--json]          # {"schema": 1, "id", "value"}
 tenon presets --json                     # {"schema": 1, "presets": [{id, desc, capabilities, answers, layer}], "dropped": [...]}
-tenon explain KEY [--json]               # {"schema": 1, "key", "matches": [{kind, value, definitions: [{layer, file, action, value}]}]}
+tenon explain KEY [--json]               # {"schema": 1, "key", "matches": [{kind, value, definitions: [{layer, file, action, value}]}]}; KEY may be file:<key> or snippet:<filename>
 tenon setup                              # prompts for the presets, answers and capabilities
 tenon setup --answers FILE | --preset ID [--json]   # headless; --json: {"schema": 1, "written", "answers", "selected_capabilities", "dropped"}
 tenon setup --stage layers               # the first-run layer prompts

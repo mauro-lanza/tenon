@@ -31,11 +31,10 @@
         tenon_lookup_key: contract.txt
         tenon_deploy_dest: "{{ contract_scratch.path }}/nested/contract.txt"
 
-    - name: Deploy a key promoted from a file to a template
-      # `promoted.conf` is supplied as files/promoted.conf by the HIGHER-priority
-      # layer and as templates/promoted.conf.j2 by the LOWER-priority one. The
-      # template must win: promotion is a property of the key, not of priority.
-      # This is what lets one value reach several config files.
+    - name: Deploy a key supplied as a file by the higher layer and a template by the lower
+      # `promoted.conf` is files/promoted.conf in the HIGHER-priority layer and
+      # templates/promoted.conf.j2 in the LOWER one. Priority decides first, so the
+      # file wins; a template beats a file only within one layer.
       ansible.builtin.include_role:
         name: core
         tasks_from: deploy_layer_file
@@ -107,7 +106,7 @@
         src: "{{ contract_scratch.path }}/nested/contract.txt"
       register: contract_deployed_file
 
-    - name: Read back the promoted (file -> template) deployment
+    - name: Read back the file-over-template deployment
       ansible.builtin.slurp:
         src: "{{ contract_scratch.path }}/nested/promoted.conf"
       register: contract_promoted
@@ -192,11 +191,10 @@
           # deploy_layer_file: highest-priority layer wins, parent dir is created
           - (contract_deployed_file.content | b64decode | trim) == 'override file'
           - (contract_deployed_template.content | b64decode | trim) == 'override template'
-          # A key supplied as templates/<key>.j2 is RENDERED even when a
-          # higher-priority layer supplies files/<key> verbatim.
+          # The higher layer's files/<key> beats a lower layer's template.
           - >-
             (contract_promoted.content | b64decode | trim)
-            == 'rendered from base: override'
+            == 'verbatim from override (higher priority)'
           # ── Questions and answers ──────────────────────────────────────
           # The higher-priority layer's entry for a shared id wins outright.
           - tenon_question_registry['editor'].desc == 'Default editor (override)'

@@ -11,9 +11,10 @@
     mode: "0755"
 
 # ─── Layer-provided shell snippets ────────────────────────────────────────────
-# Gather files/shell/*.zsh from every active layer and deploy them into ~/.zsh,
-# prefixed with the layer priority + name so load order is deterministic (lower
-# priority first) and multiple layers never collide.
+# tenon_snippet_sources (scripts/tenon_machine.py) holds the winning
+# files/shell/*.zsh[.j2] per filename (sans .j2): the highest-priority layer's file
+# shadows lower layers' files of the same name, which are not deployed. Snippets
+# land in ~/.zsh under that filename, so load order is the NN prefix, then name.
 #
 # A snippet may opt into a capability gate with a directive on its own line:
 #   # cs:requires-capability: <name>
@@ -25,40 +26,26 @@
 # layer vars (homebrew_prefix, a Python version, an active-capability list)
 # rather than repeating them as literals.
 #
-# Each candidate carries its source, its deterministic managed dest (priority +
-# layer name + filename) and whether its capability gate is satisfied; the deploy
-# map and the stale-cleanup paths are both derived from this list. `fileglob`
-# yields nothing for a layer without files/shell, so no stat is needed.
+# Each candidate carries its source, its managed dest and whether its capability
+# gate is satisfied; the deploy map and the stale-cleanup paths are both derived
+# from this list. A gated-off winner is not replaced by a lower layer's snippet.
 - name: Build the shell snippet candidate list
   ansible.builtin.set_fact:
     shell_snippet_candidates: >-
       {{ (shell_snippet_candidates | default([])) + [{
-           'src': _path,
-           'dest': shell_zsh_config_dir ~ '/'
-                   ~ (('%0' ~ (shell_priority_width | int) ~ 'd')
-                      | format(_layer.priority | int))
-                   ~ '-' ~ _layer.name ~ '-'
-                   ~ (_path | basename | regex_replace('\.j2$', '')),
-           'template': _path.endswith('.j2'),
+           'src': _snippet.value.src,
+           'dest': shell_zsh_config_dir ~ '/' ~ _snippet.key,
+           'template': _snippet.value.template,
            'enabled': (_cap | length == 0)
                       or (_cap in tenon_active_capabilities)
          }] }}
-  loop: "{{ query('ansible.builtin.fileglob', *_globs) }}"
+  loop: "{{ (tenon_snippet_sources | default({})) | dict2items }}"
   loop_control:
-    loop_var: _path
-    label: "{{ _layer.name }}/{{ _path | basename }}"
+    loop_var: _snippet
+    label: "{{ _snippet.key }}"
   vars:
-    _layers: "{{ tenon_active_layers | default([]) }}"
-    _globs: >-
-      {{ _layers | map(attribute='name')
-         | map('regex_replace', '^', tenon_layer_cache ~ '/')
-         | map('regex_replace', '$', '/files/shell/')
-         | product(['*.zsh', '*.zsh.j2']) | map('join') | list }}
-    _layer: >-
-      {{ _layers | selectattr('name', 'eq', _path | relpath(tenon_layer_cache) | split('/') | first)
-         | first }}
     _cap: >-
-      {{ (lookup('ansible.builtin.file', _path)
+      {{ (lookup('ansible.builtin.file', _snippet.value.src)
           | regex_search('(?m)^#\s*cs:requires-capability:\s*(\S+)', '\1')
           | default([], true)) | join('') }}
 

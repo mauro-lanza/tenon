@@ -116,7 +116,8 @@ last and win.
 | Capabilities (`capabilities.yml`), questions (`questions.yml`) | Union by `id` into one registry; the highest-priority layer wins a duplicate id **wholesale**, not field-wise. |
 | List vars | Append across layers (Ansible `append_rp` semantics). |
 | Scalar vars | Highest-priority layer wins; overrides are reported at runtime. |
-| Files/templates | Highest-priority layer wins; absent files are skipped, not an error. |
+| Files/templates | Highest-priority layer supplying the key wins, a template beating a file only within one layer; absent files are skipped, not an error. |
+| Shell snippets | Keyed by filename; the highest-priority layer's snippet shadows lower ones. |
 
 A key whose value is null (a bare `some_key:` with no entries) is dropped before
 merging, so the consuming role's own default applies.
@@ -971,28 +972,29 @@ plus a library of primitives the real roles call via `tasks_from`.
 
 ### File vs template resolution
 
-For a lookup key `<key>`, `deploy_layer_file` resolves in two steps:
+For a lookup key `<key>`, `scripts/tenon_machine.py` resolves one source and
+`deploy_layer_file` deploys it (`tenon_file_sources`, written with the capability
+registry). The highest-priority layer supplying the key wins; within that layer
+`templates/<key>.j2` (rendered) beats `files/<key>` (copied verbatim).
 
-1. `<key>.j2` across the layers' `templates/` dirs → rendered as a template
-2. `<key>` across the layers' `files/` dirs → copied verbatim
-
-A layer therefore promotes any config file to a template by renaming it and
-moving it under `templates/` — no capability, role, or engine change. This is
+A layer promotes a config file to a template by renaming it and moving it under
+`templates/` — no capability, role, or engine change. This is
 what lets one value reach several config files; verbatim `files/` cannot, and a
 layer var cannot reference another layer var (see below), so duplication was
 otherwise the only option. Templates render late, after the layer merge, so they
-*can* read merged layer vars.
-
-A key should be supplied as either a file or a template across all layers, not
-both: step 1 wins over step 2 regardless of layer priority.
+*can* read merged layer vars. A template in a lower layer does not beat a plain
+file in a higher one.
 
 A lookup key is always written **without** the `.j2` suffix — whether a layer
 supplies the key as a template is the layer's business, not the caller's. This
-is the only resolution rule; there is no per-caller override.
+is the only resolution rule; there is no per-caller override. `tenon explain
+file:<key>` shows the sources.
 
-Shell snippets are globbed rather than looked up, so they follow the same rule
-with a different path: `files/shell/*.zsh.j2` is rendered, `*.zsh` is copied,
-and both land at the same managed destination.
+Shell snippets (`files/shell/*.zsh[.j2]`) resolve the same way, keyed by filename
+without `.j2`: the highest-priority layer's snippet shadows lower layers' of that
+name, which are not deployed. A snippet deploys to `~/.zsh/<filename>`, so load
+order is the `NN` prefix, then name. `tenon explain snippet:<filename>` shows the
+sources.
 
 The remaining roles (`runtime`, `homebrew`, `git`, `shell`, `extensions`,
 `capability_configs`, `macos`, `runtimes`, `docker`, `repositories`, `upgrade`,
