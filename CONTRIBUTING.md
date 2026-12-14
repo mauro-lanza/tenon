@@ -68,6 +68,7 @@ Extend the tests when you touch what they cover:
   Ansible sees it, templated paths) is `tests/contract.yml`.
 - **`tests/cli-first-run.sh`** — the `cli`-tagged play run for real with no `machine.yml` and no layer cache (what `bootstrap.sh --events` leaves), then `status`, `version`, `history`, `progress`, `log --list`, `questions`, `presets`, `layers list|add` and `setup --json --answers` through the command it deployed (which includes the `tenon_runstate.py` helper).
 - **`tests/machine-cli.sh`** (with `tests/fixtures/machine-{canonical,legacy}.yml`) — the one `machine.yml` writer and the commands over it, through the rendered runner against a scratch HOME and local git repos: canonical byte-for-byte round-trip, `layers list|add|pin|remove` (rollback, pruning, cache deletion), `questions`, `answer`, `presets`, `capabilities select|deselect`, the `run.lock` refusal (75), and that `tenon-layers` and the module reject the same bad layer entries.
+- **`tests/merge-pin.yml`** (with `tests/fixtures/merge-pin/`) — the merge outputs of a three-layer fixture (vars, questions, presets, capabilities, file/template resolution, `{{ home_dir }}` values) compared with `expected.json`; `GOLDEN_UPDATE=1 ./scripts/check.sh merge-pin` rewrites it, review the diff.
 - **`tests/contract.yml`** — the merge logic. Confirm list vars append, scalar
   vars take the highest-priority value, capability ids collide correctly, and
   machine-local settings stay out of layer `vars.yml`.

@@ -1,0 +1,16 @@
+---
+questions:
+  - id: pin-choice
+    type: select
+    desc: "Choice (low)"
+    default: first
+    options:
+      - value: first
+        set: {pin_choice_var: from-low-first}
+      - value: second
+        set: {pin_choice_var: from-low-second}
+  - id: pin-low-only
+    type: text
+    desc: "Only in low"
+    default: low-default
+    set_var: pin_answer_var

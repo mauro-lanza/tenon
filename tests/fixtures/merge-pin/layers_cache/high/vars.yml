@@ -1,0 +1,7 @@
+---
+pin_scalar: high
+pin_nested:
+  c: high
+pin_list: [both, high-only]
+pin_plat: high
+pin_home: "{{ home_dir }}/high"

@@ -1,0 +1,21 @@
+---
+layers:
+  - name: high
+    repo: git@github.com:example/high.git
+    priority: 30
+  - name: low
+    repo: git@github.com:example/low.git
+    priority: 10
+  - name: mid
+    repo: git@github.com:example/mid.git
+    priority: 20
+
+answers:
+  pin-choice: second
+  phantom: dropped
+
+selected_capabilities:
+  - cap-a
+  - cap-b
+  - cap-c
+  - ghost

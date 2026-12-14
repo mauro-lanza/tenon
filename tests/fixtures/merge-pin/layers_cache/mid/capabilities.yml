@@ -1,0 +1,12 @@
+---
+capabilities:
+  - id: cap-a
+    desc: "A (mid)"
+    packages:
+      brew: mid-a
+    config:
+      - {src: a.conf, dest: "{{ home_dir }}/.pin/a-mid.conf"}
+  - id: cap-c
+    desc: "C (mid)"
+    packages:
+      brew: mid-c

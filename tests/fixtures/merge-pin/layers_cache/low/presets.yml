@@ -1,0 +1,9 @@
+---
+presets:
+  - id: shared
+    desc: "Shared (low)"
+    answers: {pin-choice: first}
+    capabilities: [cap-a]
+  - id: low-only
+    desc: "Low only"
+    capabilities: [cap-b]

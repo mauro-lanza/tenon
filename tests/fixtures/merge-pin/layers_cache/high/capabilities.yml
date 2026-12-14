@@ -1,0 +1,7 @@
+---
+capabilities:
+  - id: cap-b
+    desc: "B (high)"
+    packages:
+      brew: high-b
+    reminders: ["Reminder from high"]

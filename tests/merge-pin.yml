@@ -1,0 +1,124 @@
+---
+# Pins the merge outputs of the layers in fixtures/merge-pin as sorted-keys JSON, so a change to the
+# merge shows as a diff of tests/fixtures/merge-pin/expected.json. check.sh passes -e pin_out=FILE.
+- name: Pin the layer merge
+  hosts: localhost
+  connection: local
+  gather_facts: true
+  vars:
+    pin_fixture: "{{ playbook_dir }}/fixtures/merge-pin"
+    home_dir: "{{ pin_home_root }}/home"
+    tenon_layer_cache: "{{ pin_fixture }}/layers_cache"
+    tenon_machine_file: "{{ pin_fixture }}/machine.yml"
+    tenon_schema_version: 2
+    tenon_package_manager_probes:
+      brew: "{{ playbook_dir }}/merge-pin.yml"
+      pacman: /nonexistent/pacman
+  pre_tasks:
+    - name: Initialize tenon orchestration
+      ansible.builtin.import_role:
+        name: core
+      tags: [always]
+  tasks:
+    - name: Resolve each key through the engine primitive
+      ansible.builtin.include_tasks: merge-pin-deploy.yml
+      loop:
+        - only-low.txt
+        - file-vs-file.txt
+        - tpl-vs-tpl.txt
+        - promoted.conf
+        - demoted.conf
+        - nothing-provides-this.txt
+      loop_control:
+        loop_var: pin_key
+
+    - name: Write the raw registry with the real module
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_playbook_python }}"
+          - "{{ playbook_dir }}/../scripts/tenon_machine.py"
+          - engine-registry
+          - --manifest
+          - "{{ tenon_machine_file }}"
+          - --cache
+          - "{{ tenon_layer_cache }}"
+          - --platform
+          - "{{ tenon_platform.name }}"
+          - --out
+          - "{{ pin_home_root }}/engine-registry.json"
+      changed_when: false
+      environment:
+        TENON_PLATFORM_DIR: "{{ playbook_dir }}/../roles/core/vars/platform"
+
+    - name: Read the raw registry
+      ansible.builtin.slurp:
+        src: "{{ pin_home_root }}/engine-registry.json"
+      register: pin_engine_registry
+
+    - name: Merge the menus (presets) with the real module
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_playbook_python }}"
+          - "{{ playbook_dir }}/../scripts/tenon_machine.py"
+          - merged
+          - --manifest
+          - "{{ tenon_machine_file }}"
+          - --cache
+          - "{{ tenon_layer_cache }}"
+          - --platform
+          - "{{ tenon_platform.name }}"
+          - --homebrew-prefix
+          - /opt/homebrew
+      changed_when: false
+      register: pin_menus
+      environment:
+        HOME: "{{ pin_home_root }}"
+        TENON_PLATFORM_DIR: "{{ playbook_dir }}/../roles/core/vars/platform"
+
+    - name: Late-bind probe, a different home_dir in scope when the exposed var is read
+      ansible.builtin.set_fact:
+        pin_lazy_probe:
+          pin_home: "{{ pin_home }}"
+          pin_home_list: "{{ pin_home_list }}"
+      vars:
+        home_dir: /LATE/HOME
+
+    - name: Write the pinned document
+      ansible.builtin.copy:
+        dest: "{{ pin_out }}"
+        mode: "0644"
+        content: >-
+          {{ document | to_nice_json(sort_keys=True) | replace(home_dir, '<HOME>')
+             | replace(tenon_layer_cache, '<CACHE>') | replace(pin_home_root, '<ROOT>') }}
+      vars:
+        document:
+          active_layers: "{{ tenon_active_layers }}"
+          merged_vars: "{{ tenon_merged_vars }}"
+          exposed_vars:
+            pin_scalar: "{{ pin_scalar }}"
+            pin_nested: "{{ pin_nested }}"
+            pin_list: "{{ pin_list }}"
+            pin_nullkey: "{{ pin_nullkey }}"
+            pin_nullonly_defined: "{{ pin_nullonly is defined }}"
+            pin_plat: "{{ pin_plat }}"
+            pin_home: "{{ pin_home }}"
+            pin_uses_answer: "{{ pin_uses_answer }}"
+            packages_baseline: "{{ packages_baseline }}"
+            pin_choice_var: "{{ pin_choice_var }}"
+            pin_answer_var: "{{ pin_answer_var }}"
+          lazy_probe: "{{ pin_lazy_probe }}"
+          questions: "{{ tenon_question_registry }}"
+          answers: "{{ tenon_answers }}"
+          answer_vars: "{{ tenon_answer_vars }}"
+          selected_capabilities: "{{ selected_capabilities }}"
+          unknown_selections: "{{ tenon_unknown_selections }}"
+          active_capabilities: "{{ tenon_active_capabilities }}"
+          capability_registry: "{{ tenon_capability_registry }}"
+          unofferable: "{{ tenon_unofferable_capabilities }}"
+          packages_optional: "{{ tenon_packages_optional }}"
+          packages: "{{ tenon_packages }}"
+          config_deploys: "{{ tenon_config_deploys }}"
+          reminders: "{{ tenon_reminders }}"
+          deploys: "{{ pin_deploys }}"
+          registry_raw: "{{ pin_engine_registry.content | b64decode | from_json }}"
+          menus: "{{ pin_menus.stdout | from_json }}"

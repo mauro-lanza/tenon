@@ -1,0 +1,24 @@
+---
+# Loop var: pin_key. Deploys one key into the scratch home and records what resolved.
+- name: "Deploy {{ pin_key }}"
+  ansible.builtin.include_role:
+    name: core
+    tasks_from: deploy_layer_file
+  vars:
+    tenon_lookup_key: "{{ pin_key }}"
+    tenon_deploy_dest: "{{ home_dir }}/deployed/{{ pin_key }}"
+
+- name: "Read back {{ pin_key }}"
+  ansible.builtin.slurp:
+    src: "{{ home_dir }}/deployed/{{ pin_key }}"
+  register: pin_read
+  failed_when: false
+
+- name: "Record {{ pin_key }}"
+  ansible.builtin.set_fact:
+    pin_deploys: "{{ pin_deploys | default({}) | combine({pin_key: _entry}) }}"
+  vars:
+    _entry:
+      source: "{{ _cs_deploy_src | replace(tenon_layer_cache, '<CACHE>') }}"
+      as_template: "{{ _cs_deploy_as_template }}"
+      content: "{{ (pin_read.content | b64decode) if pin_read.content is defined else None }}"

@@ -1,0 +1,13 @@
+---
+pin_scalar: mid
+pin_nested:
+  b: mid
+  c: mid
+  deep: {y: mid}
+pin_list: [both, mid-only, dup, new]
+pin_nullkey:
+pin_nullonly:
+pin_plat: mid
+packages_baseline:
+  brew: [wget, curl]
+  pacman: [base-devel]

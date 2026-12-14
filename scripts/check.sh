@@ -12,7 +12,7 @@ SECTION_TIMEOUT="${TENON_CHECK_SECTION_TIMEOUT:-600}"
 
 # Section names, in run order. Each is a function of the same name with `-`
 # turned into `_`, defined below.
-SECTIONS=(shellcheck bootstrap watchdog templates syntax contract machine machine-cli cli-first-run setup run-state runstate
+SECTIONS=(shellcheck bootstrap watchdog templates syntax contract merge-pin machine machine-cli cli-first-run setup run-state runstate
           manifest progress roles runner negative layers agreement ansible-lint)
 
 verbose="${TENON_CHECK_VERBOSE:-0}"
@@ -344,6 +344,26 @@ ansible-playbook --list-tasks --tags repositories local.yml >/dev/null
 
 echo "==> Upgrade task graph"
 ansible-playbook --list-tasks --tags upgrade local.yml >/dev/null
+}
+
+# The merge outputs of a three-layer fixture, compared byte for byte with tests/fixtures/merge-pin/expected.json.
+# GOLDEN_UPDATE=1 rewrites the expected file; review the diff.
+section_merge_pin() {
+echo "==> Layer merge pinned"
+mp_root="$(mktemp -d "$TENON_TMP/merge-pin.XXXXXX")"
+ANSIBLE_ROLES_PATH="$PWD/roles" run_quiet "merge-pin playbook failed" \
+    ansible-playbook tests/merge-pin.yml -e pin_home_root="$mp_root" -e pin_out="$mp_root/got.json"
+if [[ -n "${GOLDEN_UPDATE:-}" ]]; then
+    cp "$mp_root/got.json" tests/fixtures/merge-pin/expected.json
+    echo "  ok  expected.json rewritten"
+    return 0
+fi
+if ! mp_diff="$(diff -u tests/fixtures/merge-pin/expected.json "$mp_root/got.json")"; then
+    printf '%s\n' "$mp_diff" >&2
+    echo "ERROR: the layer merge output changed (GOLDEN_UPDATE=1 to accept)" >&2
+    return 1
+fi
+echo "  ok  merge output matches tests/fixtures/merge-pin/expected.json"
 }
 
 section_contract() {

@@ -1,0 +1,17 @@
+---
+capabilities:
+  - id: cap-a
+    desc: "A (low)"
+    packages:
+      brew: low-a pkg-shared
+    config:
+      - {src: a.conf, dest: "{{ home_dir }}/.pin/a.conf"}
+    reminders: ["Reminder from low"]
+  - id: cap-b
+    desc: "B (low)"
+    packages:
+      brew: low-b
+  - id: cap-implied
+    desc: "Implied by an answer"
+    packages:
+      brew: implied-pkg

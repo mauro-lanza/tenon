@@ -1,0 +1,12 @@
+---
+questions:
+  - id: pin-choice
+    type: select
+    desc: "Choice (high)"
+    default: second
+    options:
+      - value: first
+        set: {pin_choice_var: from-high-first}
+      - value: second
+        set: {pin_choice_var: from-high-second}
+        implies: [cap-implied]

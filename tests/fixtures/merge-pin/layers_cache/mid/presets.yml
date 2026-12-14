@@ -1,0 +1,6 @@
+---
+presets:
+  - id: shared
+    desc: "Shared (mid)"
+    answers: {pin-choice: second}
+    capabilities: [cap-a, cap-c]
