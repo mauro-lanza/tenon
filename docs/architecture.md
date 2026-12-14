@@ -38,7 +38,7 @@ mismatch, re-run the engine's own `scripts/tenon-layers sync` with the
 engine's version. The installed runner bakes the version in at deploy time, so
 after an engine update it still syncs with the old one; this step is what lets
 the first run after the update succeed. A layer whose origin has not moved to
-the new schema still fails, with `merge_layer_vars` naming the layer.
+the new schema still fails, with `engine-layers` (`tenon_machine.py`) naming the layer.
 
 Not to be confused with the `schema_version` on the state files below, which
 are a separate contract.
@@ -87,7 +87,7 @@ file in another layout, such as the dated one an older bootstrap wrote, keeps it
 takes the canonical layout on its next write. `write_machine` checks that the
 text parses back to the same data, writes a temp file in the same directory
 (mode 0600), fsyncs and `os.replace`s it, and refuses control characters. The
-reserved-key guard stays in the Ansible merge: the writer emits only the three
+reserved-key guard stays in the layer merge: the writer emits only the three
 top-level keys, and `answers` are values of declared questions, never var names.
 
 `tenon setup` is the one place the questions are asked. Its prompts are plain
@@ -109,9 +109,11 @@ declares, on any platform); ids that were already undeclared are left for lint.
 Layers are applied in ascending priority order, so higher-priority layers merge
 last and win.
 
+`tenon_machine.py` implements every merge below except files/templates; Ansible receives the result.
+
 | Input | Rule |
 |---|---|
-| Capabilities (`capabilities.yml`) | Union by `id` into one registry; the highest-priority layer wins a duplicate id **wholesale**, not field-wise. |
+| Capabilities (`capabilities.yml`), questions (`questions.yml`) | Union by `id` into one registry; the highest-priority layer wins a duplicate id **wholesale**, not field-wise. |
 | List vars | Append across layers (Ansible `append_rp` semantics). |
 | Scalar vars | Highest-priority layer wins; overrides are reported at runtime. |
 | Files/templates | Highest-priority layer wins; absent files are skipped, not an error. |
@@ -322,7 +324,7 @@ the *machine* makes. `repositories_base_dir` is the clearest — `~/Projects` wa
 a play var, reserved, and duplicated as a literal in the shell CLI, so there was
 no way to answer it at all.
 
-`tenon_machine_tier_keys` is the enumeration of keys a **question** may
+`MACHINE_TIER_KEYS` (`tenon_machine.py`) is the enumeration of keys a **question** may
 set although a layer's `vars.yml` may not:
 
 | Key | Decision |
@@ -362,8 +364,8 @@ layer that cannot write `tenon_repo_url` in its `vars.yml` could declare a
 question whose only option sets it, and redirect the unattended morning
 `ansible-pull` at its own playbook.
 
-`merge_layer_questions.yml` therefore applies the **same** reserved-key and
-reserved-prefix guard to every `set:` payload that `merge_layer_vars.yml`
+`check_layer_questions` (`tenon_machine.py`) therefore applies the **same**
+reserved-key and reserved-prefix guard to every `set:` payload that `layer_vars`
 applies to `vars.yml`. A question cannot reach further than the layer's own vars
 can. `tests/fixtures/negative/question/` asserts this rejects, for the right
 reason.
@@ -399,10 +401,17 @@ written (Jinja untouched) and the ids the platform cannot offer to a temporary v
 which the core role loads with `include_vars` (trusted, so a `{{ home_dir }}` in a
 config `dest` still renders; `-e` would outrank the `selected_capabilities` fold, and
 command output is untrusted). Ansible renders `adopt_if_present`, package strings and
-config paths itself. What stays in Ansible is what needs its templating: the vars merge
-(`vars/<platform>.yml`, lazy Jinja), answers and their `set`/`set_var` payloads,
-`files/` against `templates/` lookup, and the questions merge with its reserved-key
-guards, which need the engine's reserved lists. The module runs with
+config paths itself. The vars and questions merges are the module's too:
+`engine-layers` writes the layers in merge order (`tenon_active_layers`), the merged vars
+(`tenon_merged_vars`: `schema_version` exact match, `vars.yml` then `vars/<platform>.yml`,
+reserved-key guard, null keys dropped, dicts merged recursively, lists appended with an
+item already present moving to its later position, other values replaced) and the question
+registry (`tenon_question_registry`: the last layer to declare an id wins wholesale, with
+the reserved-key guard on `set:` payloads) to a temporary vars file loaded the same way, and prints each
+scalar a higher layer overrides. Layers merge lowest priority first, on a tie the later manifest
+entry last, the order `layers_by_priority` defines. Jinja strings pass through untouched. What stays in Ansible is
+what needs its templating: exposing the merged vars as play scope, answers and their
+`set`/`set_var` payloads, and the `files/` against `templates/` lookup. The module runs with
 the runtime's Python, which has PyYAML because ansible-core depends on it. Bootstrap
 runs the script from its engine clone and the CLI from `~/.local/bin`, where it is
 deployed next to the other helpers with the `cli` tag.
@@ -950,8 +959,6 @@ plus a library of primitives the real roles call via `tasks_from`.
 | Primitive | Purpose |
 |---|---|
 | `tasks/main.yml` | Platform check, machine-declaration loading, layer var merge, capability registry + adoption probe, and the derived interface (packages, config deploys, reminders). |
-| `tasks/merge_layer_vars.yml` | Merge one layer's `vars.yml` into play scope: enforces `schema_version`, rejects reserved keys, appends lists, overrides scalars. |
-| `tasks/merge_layer_questions.yml` | Merge one layer's `questions.yml` into the question registry, rejecting any `set:` payload that names a reserved key. |
 | `tasks/deploy_layer_file.yml` | Resolve **and** deploy one layer file/template: creates the parent dir, copies or templates, no-ops when no layer provides the key. Leaves the destination's mode alone unless `tenon_deploy_executable` is set. The primitive behind every "a layer supplies this file" case — capability `config:` bundles, the prompt, editor settings, `~/.zshrc`. |
 | `scripts/tenon-layers` | Sync layer repos into the cache. Validates layer names and `schema_version`, and force-syncs to `origin` (fetch + hard reset), so a diverged or hand-edited cache can never silently persist. Repo URLs are used as written — an explicit `https://` is not rewritten to SSH, since that is a deliberate choice where port 22 is blocked. |
 
@@ -1039,8 +1046,8 @@ becomes *variables* is checked against a reserved list; data that would become
 ## Reserved keys
 
 A layer's `vars.yml` may not define certain keys. The authoritative lists are
-`tenon_reserved_layer_keys` and `tenon_reserved_layer_prefixes`
-in [`roles/core/tasks/main.yml`](../roles/core/tasks/main.yml).
+`RESERVED_KEYS` and `RESERVED_PREFIXES`
+in [`scripts/tenon_machine.py`](../scripts/tenon_machine.py).
 They are deliberately not re-listed here, because an enumeration in prose is a
 copy that goes stale.
 

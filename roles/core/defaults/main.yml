@@ -1,5 +1,8 @@
 ---
 tenon_capability_registry: {}
 tenon_unofferable_capabilities: []
+tenon_active_layers: []
+tenon_merged_vars: {}
+tenon_question_registry: {}
 github_name: ""
 github_noreply_email: ""

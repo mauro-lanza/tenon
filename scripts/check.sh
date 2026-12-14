@@ -1100,7 +1100,7 @@ expect_layer_failure reserved "defines reserved key"
 expect_layer_failure schema "requires schema_version 99"
 expect_layer_failure schema-old "requires schema_version 1"
 # An explicit null is no schema_version, not a default of 1.
-expect_layer_failure schema-null "requires schema_version"
+expect_layer_failure schema-null "non-integer schema_version"
 # Reserved by PREFIX, not by name: the engine's scheduled jobs read these keys.
 expect_layer_failure drift-prefix "defines reserved key"
 # Ansible's execution controls are reserved as a NAMESPACE. Enumerating five of
@@ -1112,6 +1112,7 @@ expect_layer_failure cs-prefix "defines reserved key"
 expect_layer_failure capabilities "malformed capabilities.yml"
 # The registry is built by tenon_machine.py, whose errors must still stop the play and name layer, file or id.
 expect_layer_failure capabilities-yaml "Layer 'bad' has an invalid capabilities.yml"
+expect_layer_failure vars-yaml "Layer 'bad' has an invalid vars.yml"
 expect_layer_failure capabilities-requires "capability ''multi'': requires must be an id"
 expect_layer_failure capabilities-platforms "capability ''scalar'': platforms must be a list"
 
@@ -1216,6 +1217,11 @@ for expect in \
     "capability 'badmgr' packages: key 'apt' must be one of" \
     "capability 'baduv' packages: uv spec 'ruff==0.5' must be a bare PyPI name" \
     "vars.yml sets 'homebrew_baseline_formulae', which no role reads" \
+    "vars.yml sets 'upgrade_casks_exclude', which no role reads" \
+    "vars.yml sets 'upgrade_casks_greedy', which no role reads" \
+    "vars.yml sets 'packages_pacman_baseline', which no role reads" \
+    "vars.yml sets 'packages_aur_baseline', which no role reads" \
+    "vars.yml sets 'packages_flatpak_baseline', which no role reads" \
     "vars/Darwn.yml names no platform" \
     "preset selects capability 'does-not-exist'" \
     "preset answers question 'no-such-question'" \
@@ -1241,7 +1247,7 @@ do
         exit 1
     fi
 done
-echo "  ok  all 26 broken references rejected"
+echo "  ok  all 31 broken references rejected"
 for unflagged in "value no is unquoted" "value 2.50 is unquoted" "value fine is unquoted" "value 42 is unquoted" "value 010 is unquoted"; do
     if grep -qF "$unflagged" <<<"$lint_out"; then
         echo "ERROR: the linter flagged a quoted or plain string: $unflagged" >&2

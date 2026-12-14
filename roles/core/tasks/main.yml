@@ -46,50 +46,9 @@
     file: "{{ tenon_machine_file }}"
   when: machine_file.stat.exists
 
-- name: Seed the accumulated layer vars
-  ansible.builtin.set_fact:
-    tenon_merged_vars: {}
-    tenon_active_layers: []
-    tenon_question_registry: {}
-    # Namespaces a layer's vars.yml may never touch; by prefix so new engine vars are covered.
-    tenon_reserved_layer_prefixes:
-      - tenon_
-      - drift_correction_
-      - ansible_
-      # deploy_layer_file's scratch facts
-      - _cs_
-    # Keys a question may set but a layer var may not; see "The machine tier" in docs/architecture.md.
-    tenon_machine_tier_keys:
-      - repositories_base_dir
-      - drift_correction_enabled
-      - drift_correction_schedule_hour
-      - drift_correction_upgrade_schedule_hour
-      - git_user_name
-      - git_user_email
-    # Public-interface names only (machine.yml keys, machine tier, play vars layers template against); engine-owned vars are covered by the prefixes.
-    tenon_reserved_layer_keys:
-      - selected_capabilities
-      - answers
-      - layers
-      - git_user_name
-      - git_user_email
-      - home_dir
-      - homebrew_prefix
-      - repositories_base_dir
-
-- name: Build the reserved-prefix pattern
-  ansible.builtin.set_fact:
-    tenon_reserved_prefix_re: "^({{ tenon_reserved_layer_prefixes | join('|') }})"
-
 - name: Load and merge content layers
   when: machine_file.stat.exists
   block:
-    - name: Resolve active layers (ascending priority — highest wins last)
-      ansible.builtin.set_fact:
-        tenon_active_layers: >-
-          {{ (layers | default([], true))
-             | sort(attribute='priority') }}
-
     # An engine update can land before the layers move to its schema: the runner that
     # started this run synced with the old version. Re-sync here with the engine's own
     # script and version, so the next run self-heals; see docs/architecture.md (layer schema_version).
@@ -97,7 +56,7 @@
       ansible.builtin.slurp:
         src: "{{ tenon_layer_cache }}/{{ item.name }}/layer.yml"
       register: _cs_layer_manifests
-      loop: "{{ tenon_active_layers }}"
+      loop: "{{ layers | default([], true) }}"
       loop_control:
         label: "{{ item.name }}"
 
@@ -106,7 +65,7 @@
       ansible.builtin.stat:
         path: "{{ tenon_layer_cache }}/{{ item.name }}/.git"
       register: _cs_layer_git
-      loop: "{{ tenon_active_layers }}"
+      loop: "{{ layers | default([], true) }}"
       loop_control:
         label: "{{ item.name }}"
 
@@ -135,14 +94,56 @@
           | reject('eq', tenon_schema_version | int) | list | length > 0
 
 
+    # tenon_machine.py owns the layer merge (docs/architecture.md, "Layer merge"); its output is loaded
+    # with include_vars for the same reasons as the capability registry below.
     # Answers are applied twice, before and after the layer var merge; see
     # "Resolution order" in docs/architecture.md.
-    - name: Merge each layer's questions.yml into the question registry
-      ansible.builtin.include_tasks: merge_layer_questions.yml
-      loop: "{{ tenon_active_layers }}"
-      loop_control:
-        loop_var: _layer
-        label: "{{ _layer.name }}"
+    - name: Merge the layers' vars and questions
+      block:
+        - name: Make a scratch file for the layer merge
+          ansible.builtin.tempfile:
+            state: file
+            suffix: .json
+          register: _cs_layers_file
+          changed_when: false
+          check_mode: false
+
+        - name: Merge each layer's vars.yml and questions.yml in priority order
+          ansible.builtin.command:
+            argv:
+              - "{{ ansible_playbook_python }}"
+              - "{{ role_path }}/../../scripts/tenon_machine.py"
+              - engine-layers
+              - --manifest
+              - "{{ tenon_machine_file }}"
+              - --cache
+              - "{{ tenon_layer_cache }}"
+              - --platform
+              - "{{ tenon_platform.name }}"
+              - --schema-version
+              - "{{ tenon_schema_version }}"
+              - --out
+              - "{{ _cs_layers_file.path }}"
+          register: _cs_layers_merge
+          changed_when: false
+          check_mode: false
+
+        - name: Read the layer merge as vars
+          ansible.builtin.include_vars:
+            file: "{{ _cs_layers_file.path }}"
+
+        - name: Report scalar vars a higher-priority layer overrides
+          ansible.builtin.debug:
+            msg: "{{ item }}"
+          loop: "{{ _cs_layers_merge.stdout_lines }}"
+      always:
+        - name: Remove the scratch file
+          ansible.builtin.file:
+            path: "{{ _cs_layers_file.path }}"
+            state: absent
+          changed_when: false
+          check_mode: false
+          when: _cs_layers_file.path is defined
 
     - name: Resolve the answer to every registered question
       # Unanswered falls back to the declared default; answers to undeclared questions are dropped.
@@ -218,13 +219,6 @@
       loop: "{{ tenon_answer_vars | default({}) | dict2items }}"
       loop_control:
         label: "{{ item.key }}"
-
-    - name: Merge each layer's vars.yml
-      ansible.builtin.include_tasks: merge_layer_vars.yml
-      loop: "{{ tenon_active_layers }}"
-      loop_control:
-        loop_var: _layer
-        label: "{{ _layer.name }} (priority {{ _layer.priority }})"
 
     - name: Expose merged layer vars as the role interface
       ansible.builtin.set_fact:

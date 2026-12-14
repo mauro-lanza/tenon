@@ -1,6 +1,11 @@
 ---
 shell_config_files:
   - {key: no-such-shell-file, dest: /tmp/no-such-shell-file}
-# A pre-unification name: no role reads it any more, so the formula would
+# Pre-unification names: no role reads them any more, so the packages would
 # silently never be installed.
 homebrew_baseline_formulae: [jq]
+upgrade_casks_exclude: [x]
+upgrade_casks_greedy: [x]
+packages_pacman_baseline: [x]
+packages_aur_baseline: [x]
+packages_flatpak_baseline: [x]
