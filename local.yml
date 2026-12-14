@@ -45,7 +45,7 @@
     tenon_command_path: "{{ tenon_bin_dir }}/tenon"
     # One log per run; see LOG_DIR in the runner. Where per the platform profile.
     tenon_log_dir: "{{ home_dir }}/{{ tenon_platform.log_dir }}"
-    # The highest layer schema_version this orchestrator understands; the lowest is LAYER_SCHEMA_MIN in scripts/tenon_machine.py.
+    # The layer schema_version this orchestrator accepts, exactly.
     tenon_schema_version: 3
 
   pre_tasks:

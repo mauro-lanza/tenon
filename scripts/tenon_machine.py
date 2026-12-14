@@ -58,7 +58,6 @@ MACHINE_TIER_KEYS = (
 )
 QUESTION_TYPES = ("bool", "text", "path", "select")
 VALIDATABLE_TYPES = ("text", "path")
-LAYER_SCHEMA_MIN = 2
 DIRECTIVES = ("override", "locked", "enabled", "order")
 FLAG_DIRECTIVES = DIRECTIVES[:3]
 ORDER_DEFAULT = 1000
@@ -157,15 +156,13 @@ class VarsFile:
     layer: str
     file: str
     priority: int | None
-    schema: int
     data: dict[str, Any]
 
 
 @dataclass(frozen=True)
 class Finding:
-    """A problem the merge found; `needs_order` means it can only be judged with the layer order known."""
+    """A lint error the merge found; `needs_order` means it can only be judged with the layer order known."""
     message: str
-    error: bool
     needs_order: bool
 
 
@@ -183,9 +180,7 @@ class VarSlot:
 class VarFold:
     slots: dict[str, VarSlot] = field(default_factory=dict)
     items: dict[str, list[Any]] = field(default_factory=dict)
-    legacy_order: bool = False
     malformed: bool = False
-    raw_keys: set[str] = field(default_factory=set)
 
 
 @dataclass(frozen=True)
@@ -606,20 +601,6 @@ def question_registry(layers: list[Path]) -> tuple[dict[str, dict[str, Any]], di
     return {id_: {key: value for key, value in winners[id_].items() if key != "layer"} for id_ in declared}, definitions
 
 
-def combine_vars(base: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
-    """Dicts merge recursively, lists append (an item already in `base` moves to its later position), anything else is replaced."""
-    merged = dict(base)
-    for key, value in incoming.items():
-        current = merged.get(key)
-        if isinstance(current, dict) and isinstance(value, dict):
-            merged[key] = combine_vars(current, value)
-        elif isinstance(current, list) and isinstance(value, list):
-            merged[key] = [item for item in current if item not in value] + value
-        else:
-            merged[key] = value
-    return merged
-
-
 def read_layer_document(path: Path, name: str) -> Any:
     try:
         return yaml.safe_load(path.read_text(encoding="utf-8"))
@@ -729,36 +710,33 @@ def entry_display(vt: VarType, entry: dict[str, Any]) -> str:
 
 def fold_entry(var: str, vt: VarType, fold: VarFold, file: VarsFile, entry: dict[str, Any], findings: list[Finding]) -> None:
     """One registry entry applied to what the lower layers defined: whole-entry replacement, with the override, tombstone, lock and same-priority rules."""
-    strict = file.schema >= 3
     display = entry_display(vt, entry)
     label = f"[{file.layer}] {file.file} {var} '{display}'"
     key = json.dumps([entry.get(name) for name in vt.key], default=str)
     tombstone = entry.get("enabled") is False
     prior = fold.slots.get(key)
     if prior is None:
-        if strict and entry.get("override") is True:
-            findings.append(Finding(f"{label} has override: true but no lower layer defines it", True, True))
+        if entry.get("override") is True:
+            findings.append(Finding(f"{label} has override: true but no lower layer defines it", True))
         action = "disable" if tombstone else "set"
         fold.slots[key] = VarSlot(len(fold.slots), display, file, entry, [Definition(file.layer, file.file, action, entry)], entry.get("locked") is True)
         return
     if prior.file.layer == file.layer:
-        if prior.file.file == file.file and not strict:
-            findings.append(Finding(f"{label} is declared twice in this file ({json.dumps(prior.entry, default=str)} and {json.dumps(entry, default=str)}); the last one wins", False, False))
         if prior.entry == entry:
             return
-        if strict and prior.file.file == file.file:
-            findings.append(Finding(f"{label} is declared twice in this layer with different values", True, False))
+        if prior.file.file == file.file:
+            findings.append(Finding(f"{label} is declared twice in this layer with different values", False))
         action = "disable" if tombstone else "override"
     else:
         if {k: v for k, v in prior.entry.items() if k != "override"} == {k: v for k, v in entry.items() if k != "override"}:
             return
         where = f"{prior.file.layer} ({prior.file.file}) and {file.layer} ({file.file})"
         if prior.file.priority is not None and prior.file.priority == file.priority:
-            findings.append(Finding(f"{var} entry '{display}' is defined differently at the same priority by {where}", strict, True))
+            findings.append(Finding(f"{var} entry '{display}' is defined differently at the same priority by {where}", True))
         elif entry.get("override") is not True:
-            findings.append(Finding(f"{var} entry '{display}' from {prior.file.layer} is overridden by {file.layer}" + (" without override: true" if strict else ""), strict, True))
+            findings.append(Finding(f"{var} entry '{display}' from {prior.file.layer} is overridden by {file.layer} without override: true", True))
         if prior.locked:
-            findings.append(Finding(f"{label} {'disables' if tombstone else 'overrides'} the entry {prior.file.layer} locked", True, True))
+            findings.append(Finding(f"{label} {'disables' if tombstone else 'overrides'} the entry {prior.file.layer} locked", True))
             action = "lock-bypass"
         else:
             action = "disable" if tombstone else "override"
@@ -768,11 +746,9 @@ def fold_entry(var: str, vt: VarType, fold: VarFold, file: VarsFile, entry: dict
 
 def fold_registry(var: str, vt: VarType, fold: VarFold, file: VarsFile, value: Any, findings: list[Finding]) -> None:
     where = f"[{file.layer}] {file.file} {var}"
-    strict = file.schema >= 3
     allowed = {*vt.key, *vt.fields, *(DIRECTIVES if vt.kind == "ordered-registry" else FLAG_DIRECTIVES)}
     if not isinstance(value, list):
-        if strict:
-            findings.append(Finding(f"{where} must be a list of entries keyed by {' + '.join(vt.key)}", True, False))
+        findings.append(Finding(f"{where} must be a list of entries keyed by {' + '.join(vt.key)}", False))
         fold.malformed = True
         return
     for index, entry in enumerate(value):
@@ -780,20 +756,17 @@ def fold_registry(var: str, vt: VarType, fold: VarFold, file: VarsFile, value: A
         if not isinstance(entry, dict):
             problems.append(f"entry {index + 1} is not a mapping")
         else:
-            problems += [f"entry {index + 1} has unknown key '{name}'" for name in entry if strict and name not in allowed]
-            problems += [f"entry {index + 1} sets '{name}' to null; null never deletes, use enabled: false" for name, item in entry.items() if strict and item is None]
-            problems += [f"entry {index + 1} {name} must be true or false" for name in FLAG_DIRECTIVES if strict and name in entry and entry[name] is not None and not isinstance(entry[name], bool)]
+            problems += [f"entry {index + 1} has unknown key '{name}'" for name in entry if name not in allowed]
+            problems += [f"entry {index + 1} sets '{name}' to null; null never deletes, use enabled: false" for name, item in entry.items() if item is None]
+            problems += [f"entry {index + 1} {name} must be true or false" for name in FLAG_DIRECTIVES if name in entry and entry[name] is not None and not isinstance(entry[name], bool)]
             order = entry.get("order")
-            if strict and order is not None and (isinstance(order, bool) or not isinstance(order, (int, float))):
+            if order is not None and (isinstance(order, bool) or not isinstance(order, (int, float))):
                 problems.append(f"entry {index + 1} order must be a number")
             missing = [name for name in vt.key if entry.get(name) is None and name not in vt.optional]
             if missing:
                 problems.append(f"entry {index + 1} lacks {' and '.join(missing)}")
         if problems:
-            if strict:
-                findings += [Finding(f"{where} {problem}", True, False) for problem in problems]
-            else:
-                fold.malformed = True
+            findings += [Finding(f"{where} {problem}", False) for problem in problems]
             continue
         fold_entry(var, vt, fold, file, entry, findings)
 
@@ -802,14 +775,12 @@ def fold_set(var: str, vt: VarType, fold: VarFold, file: VarsFile, value: Any, f
     where = f"[{file.layer}] {file.file} {var}"
     groups = value if vt.kind == "set-map" and isinstance(value, dict) else {"": value} if vt.kind == "set" else None
     if groups is None or any(not isinstance(items, list) or any(item is None or isinstance(item, (list, dict)) for item in items) for items in groups.values()):
-        if file.schema >= 3:
-            findings.append(Finding(f"{where} must be {'a map of manager to a list of names' if vt.kind == 'set-map' else 'a list of plain values'}", True, False))
+        findings.append(Finding(f"{where} must be {'a map of manager to a list of names' if vt.kind == 'set-map' else 'a list of plain values'}", False))
         fold.malformed = True
         return
     for name, items in groups.items():
         added = list(dict.fromkeys(items))
         fold.items[name] = [item for item in fold.items.get(name, []) if item not in added] + added
-    fold.legacy_order |= file.schema < 3
 
 
 def live_entries(vt: VarType, fold: VarFold) -> list[dict[str, Any]]:
@@ -827,13 +798,10 @@ def live_entries(vt: VarType, fold: VarFold) -> list[dict[str, Any]]:
 
 def project_var(var: str, vt: VarType, fold: VarFold) -> dict[str, Any]:
     """The vars the roles read for one merged registered var, in the shape they consume."""
-    def ordered(items: list[Any]) -> list[Any]:
-        return items if fold.legacy_order else sorted(items, key=str)
-
     if vt.kind == "set":
-        return {var: ordered(fold.items[""])}
+        return {var: sorted(fold.items[""], key=str)}
     if vt.kind == "set-map":
-        return {var: {name: ordered(items) for name, items in fold.items.items()}}
+        return {var: {name: sorted(items, key=str) for name, items in fold.items.items()}}
 
     entries = live_entries(vt, fold)
     if vt.shape == "paths":
@@ -853,7 +821,7 @@ def project_var(var: str, vt: VarType, fold: VarFold) -> dict[str, Any]:
 
 
 def var_action(current: dict[str, Any], key: str, value: Any) -> str:
-    """How a var's value combines with what the lower layers left in `current`, for provenance."""
+    """How a var's value relates to the lower layers' value in `current`, for provenance."""
     if key not in current:
         return "set"
     if isinstance(current[key], dict) and isinstance(value, dict):
@@ -864,54 +832,47 @@ def var_action(current: dict[str, Any], key: str, value: Any) -> str:
 def merge_var_files(files: list[VarsFile]) -> VarsMerge:
     """Every layer's vars file (lowest priority first) merged by the registry of merge types; the one merge behind apply, lint and explain.
 
-    Vars with no merge type keep the schema 2 rule (dicts merge, lists append, scalars replace); in a schema 3 file that is a finding.
+    Vars with no merge type take the scalar rule (a higher layer replaces); a list or dict among them is a finding.
     """
     findings: list[Finding] = []
     notes: list[str] = []
-    legacy: dict[str, Any] = {}
+    lower: dict[str, Any] = {}
     definitions: dict[str, list[Definition]] = {}
     folds: dict[str, VarFold] = {}
     for file in files:
-        strict = file.schema >= 3
         for key, value in file.data.items():
-            if value is None and strict:
-                findings.append(Finding(f"[{file.layer}] {file.file} sets '{key}' to null; null never deletes, use enabled: false or remove the key", True, False))
+            if value is None:
+                findings.append(Finding(f"[{file.layer}] {file.file} sets '{key}' to null; null never deletes, use enabled: false or remove the key", False))
         incoming = {key: value for key, value in file.data.items() if value is not None}
         notes += [
-            f"Layer '{file.layer}' overrides scalar '{key}': '{legacy[key]}' -> '{value}'"
+            f"Layer '{file.layer}' overrides scalar '{key}': '{lower[key]}' -> '{value}'"
             for key, value in incoming.items()
-            if key in legacy and isinstance(value, (str, int, float)) and legacy[key] != value
+            if key in lower and isinstance(value, (str, int, float)) and lower[key] != value
         ]
         for key, value in incoming.items():
-            definitions[key] = [*definitions.get(key, []), Definition(file.layer, file.file, var_action(legacy, key, value), value)]
-        legacy = combine_vars(legacy, incoming)
-        raw_names = {key: key for key in incoming} if strict else {RENAMED_VARS.get(key, key): key for key in incoming}
-        for key, value in (incoming if strict else v2_to_v3_vars(incoming)).items():
+            definitions[key] = [*definitions.get(key, []), Definition(file.layer, file.file, var_action(lower, key, value), value)]
+        lower = {**lower, **incoming}
+        for key, value in incoming.items():
             vt = VAR_TYPES.get(key)
-            if strict and key in RENAMED_VARS:
-                findings.append(Finding(f"[{file.layer}] {file.file} uses retired var '{key}'; use '{RENAMED_VARS[key]}'", True, False))
-            elif strict and key in REMOVED_EDITOR_VARS:
-                findings.append(Finding(f"[{file.layer}] {file.file} sets '{key}', which an 'editors' entry carries now", True, False))
+            if key in RENAMED_VARS:
+                findings.append(Finding(f"[{file.layer}] {file.file} uses retired var '{key}'; use '{RENAMED_VARS[key]}'", False))
+            elif key in REMOVED_EDITOR_VARS:
+                findings.append(Finding(f"[{file.layer}] {file.file} sets '{key}', which an 'editors' entry carries now", False))
             elif vt is None:
-                if strict and isinstance(value, (list, dict)):
-                    findings.append(Finding(f"[{file.layer}] {file.file} var '{key}' is a list or dict with no merge type; declare it in VAR_TYPES in tenon_machine.py", True, False))
+                if isinstance(value, (list, dict)):
+                    findings.append(Finding(f"[{file.layer}] {file.file} var '{key}' is a list or dict with no merge type; declare it in VAR_TYPES in tenon_machine.py", False))
             else:
-                fold = folds.setdefault(key, VarFold())
-                (fold_registry if vt.kind.endswith("registry") else fold_set)(key, vt, fold, file, value, findings)
-                fold.raw_keys.add(raw_names[key])
+                fold_var = fold_registry if vt.kind.endswith("registry") else fold_set
+                fold_var(key, vt, folds.setdefault(key, VarFold()), file, value, findings)
     merged: dict[str, Any] = {}
     values: dict[str, Any] = {}
-    emitted: set[str] = set()
-    owner = {raw: var for var, fold in folds.items() if not fold.malformed for raw in fold.raw_keys}
-    for raw, value in legacy.items():
-        if raw not in owner:
-            merged[raw] = values[raw] = value
+    for key, value in lower.items():
+        if key not in folds or folds[key].malformed:
+            merged[key] = values[key] = value
             continue
-        projected = project_var(owner[raw], VAR_TYPES[owner[raw]], folds[owner[raw]])
-        values[raw] = next(iter(projected.values())) if len(projected) == 1 else projected
-        if owner[raw] not in emitted:
-            emitted.add(owner[raw])
-            merged.update(projected)
+        projected = project_var(key, VAR_TYPES[key], folds[key])
+        values[key] = next(iter(projected.values())) if len(projected) == 1 else projected
+        merged.update(projected)
     entry_definitions = {
         f"{var}[{slot.display}]": slot.history for var, fold in folds.items() for slot in fold.slots.values()
     }
@@ -934,7 +895,7 @@ def layer_vars(layers: list[Path], priorities: dict[str, int], platform: str, sc
         document = read_layer_document(manifest, layer.name)
         problem = schema_problem(layer.name, document, schema_version)
         if problem:
-            raise MachineError(f"{problem}. Update the layer, or if it was just synced by an older runner, re-run `tenon layers sync` (or bootstrap.sh).")
+            raise MachineError(problem)
         for relative in ("vars.yml", f"vars/{platform}.yml"):
             path = layer / relative
             if not path.is_file():
@@ -948,7 +909,7 @@ def layer_vars(layers: list[Path], priorities: dict[str, int], platform: str, sc
                     f"Layer '{layer.name}' ({relative}) defines reserved key(s): {', '.join(map(str, blocked))}. "
                     f"These are machine-local settings (use {machine_file}) or engine-owned vars "
                     f"(the {'*, '.join(RESERVED_PREFIXES)}* namespaces) — not layer content.")
-            files.append(VarsFile(layer.name, relative, priorities.get(layer.name), declared_schema(document), incoming))
+            files.append(VarsFile(layer.name, relative, priorities.get(layer.name), incoming))
     return merge_var_files(files)
 
 
@@ -992,7 +953,7 @@ def engine_layers(args: argparse.Namespace) -> None:
     layers = layers_by_priority(load_machine(args.manifest).layers)
     directories = [args.cache / layer.name for layer in layers]
     result = layer_vars(directories, {layer.name: layer.priority for layer in layers}, args.platform, args.schema_version, args.manifest)
-    shape_errors = [finding.message for finding in result.findings if finding.error and not finding.needs_order]
+    shape_errors = [finding.message for finding in result.findings if not finding.needs_order]
     if shape_errors:
         raise MachineError("a layer's vars are malformed:\n  " + "\n  ".join(shape_errors))
     merged_vars, notes = result.merged, result.notes
@@ -1170,7 +1131,6 @@ class LintLayer:
     vars_files: list[tuple[str, Any]]
     invalid: frozenset[Path]
     priority: int | None
-    schema: int
 
     @property
     def name(self) -> str:
@@ -1226,9 +1186,9 @@ def schema_problem(name: str, document: Any, supported: int) -> str | None:
     version = declared_schema(document)
     if isinstance(version, bool) or not isinstance(version, int):
         return f"Layer '{name}' has a non-integer schema_version: '{json.dumps(version)}'"
-    if not LAYER_SCHEMA_MIN <= version <= supported:
-        wanted = str(supported) if supported == LAYER_SCHEMA_MIN else f"{LAYER_SCHEMA_MIN} to {supported}"
-        return f"Layer '{name}' requires schema_version {version}, but this orchestrator supports {wanted}"
+    if version != supported:
+        hint = "; run `tenon-layers migrate --layer DIR` to convert it" if version == 2 else ""
+        return f"Layer '{name}' requires schema_version {version}, but this orchestrator supports {supported}{hint}"
     return None
 
 
@@ -1269,7 +1229,6 @@ def load_lint_layer(path: Path, supported_schema: int, platforms: dict[str, tupl
     layer = LintLayer(
         path, mapping_entries(documents["capabilities"], "capabilities"), mapping_entries(documents["questions"], "questions"),
         mapping_entries(documents["presets"], "presets"), vars_files, frozenset(invalid), priority,
-        3 if declared_schema(layer_document) == 3 else 2,
     )
     for kind, entries in (("capability", layer.capabilities), ("question", layer.questions)):
         ids = [str(entry["id"]) for entry in entries if entry.get("id") is not None]
@@ -1422,7 +1381,7 @@ def check_overrides(layers: list[LintLayer], platforms: dict[str, tuple[str, ...
                 judge("var", key, found)
         for finding in result.findings:
             if finding.needs_order:
-                findings.setdefault(finding.message, finding.error)
+                findings.setdefault(finding.message, True)
     for message, is_error in findings.items():
         if is_error:
             report.error(message)
@@ -1433,7 +1392,7 @@ def check_overrides(layers: list[LintLayer], platforms: dict[str, tuple[str, ...
 def platform_var_files(layers: list[LintLayer], platform: str) -> list[VarsFile]:
     """The vars files that apply on `platform`, layer by layer, for the merge."""
     return [
-        VarsFile(layer.name, file_name, layer.priority, layer.schema, document)
+        VarsFile(layer.name, file_name, layer.priority, document)
         for layer in layers
         for file_name, document in layer.vars_files
         if file_name in ("vars.yml", f"vars/{platform}.yml") and isinstance(document, dict)
@@ -1441,13 +1400,10 @@ def platform_var_files(layers: list[LintLayer], platform: str) -> list[VarsFile]
 
 
 def check_var_shapes(layers: list[LintLayer], platforms: dict[str, tuple[str, ...]], report: LintReport) -> None:
-    """The problems of a schema 3 vars file that need no layer order: nulls, unknown keys, vars with no merge type."""
-    found = {finding.message: finding.error for platform in platforms for finding in merge_var_files(platform_var_files(layers, platform)).findings if not finding.needs_order}
-    for message, is_error in found.items():
-        if is_error:
-            report.error(message)
-        else:
-            report.warn(message)
+    """The errors of a vars file that need no layer order: nulls, retired or unknown keys, malformed entries, untyped lists and dicts."""
+    found = {finding.message for platform in platforms for finding in merge_var_files(platform_var_files(layers, platform)).findings if not finding.needs_order}
+    for message in found:
+        report.error(message)
 
 
 def check_offerable(layers: list[LintLayer], platforms: dict[str, tuple[str, ...]], order_known: bool, report: LintReport) -> None:

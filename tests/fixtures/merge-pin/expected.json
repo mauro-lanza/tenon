@@ -114,11 +114,21 @@
         }
     },
     "exposed_vars": {
+        "git_global_gitignore_entries": [
+            "both",
+            "dup",
+            "high-only",
+            "high-platform",
+            "low-only",
+            "low-platform",
+            "mid-only",
+            "new"
+        ],
         "packages_baseline": {
             "brew": [
+                "curl",
                 "jq",
-                "wget",
-                "curl"
+                "wget"
             ],
             "pacman": [
                 "base-devel"
@@ -127,34 +137,18 @@
         "pin_answer_var": "low-default",
         "pin_choice_var": "from-high-second",
         "pin_home": "<HOME>/high",
-        "pin_list": [
-            "low-only",
-            "low-platform",
-            "mid-only",
-            "dup",
-            "new",
-            "both",
-            "high-only",
-            "high-platform"
-        ],
-        "pin_nested": {
-            "a": "low",
-            "b": "mid",
-            "c": "high",
-            "deep": {
-                "x": "low",
-                "y": "mid"
-            }
-        },
-        "pin_nullkey": "kept",
-        "pin_nullonly_defined": false,
         "pin_plat": "high-platform",
         "pin_scalar": "high",
-        "pin_uses_answer": "low-default/suffix"
+        "pin_uses_answer": "low-default/suffix",
+        "zsh_env": {
+            "A": "low",
+            "B": "mid",
+            "C": "high"
+        }
     },
     "lazy_probe": {
         "pin_home": "<HOME>/high",
-        "pin_home_list": [
+        "zsh_path_prepend": [
             "<HOME>/list"
         ]
     },
@@ -243,50 +237,45 @@
         "schema": 1
     },
     "merged_vars": {
+        "git_global_gitignore_entries": [
+            "both",
+            "dup",
+            "high-only",
+            "high-platform",
+            "low-only",
+            "low-platform",
+            "mid-only",
+            "new"
+        ],
         "packages_baseline": {
             "brew": [
+                "curl",
                 "jq",
-                "wget",
-                "curl"
+                "wget"
             ],
             "pacman": [
                 "base-devel"
             ]
         },
         "pin_home": "<HOME>/high",
-        "pin_home_list": [
-            "<HOME>/list"
-        ],
-        "pin_list": [
-            "low-only",
-            "low-platform",
-            "mid-only",
-            "dup",
-            "new",
-            "both",
-            "high-only",
-            "high-platform"
-        ],
-        "pin_nested": {
-            "a": "low",
-            "b": "mid",
-            "c": "high",
-            "deep": {
-                "x": "low",
-                "y": "mid"
-            }
-        },
-        "pin_nullkey": "kept",
         "pin_number": 1,
         "pin_plat": "high-platform",
         "pin_scalar": "high",
-        "pin_uses_answer": "low-default/suffix"
+        "pin_uses_answer": "low-default/suffix",
+        "zsh_env": {
+            "A": "low",
+            "B": "mid",
+            "C": "high"
+        },
+        "zsh_path_prepend": [
+            "<HOME>/list"
+        ]
     },
     "packages": {
         "brew": [
+            "curl",
             "jq",
             "wget",
-            "curl",
             "mid-a",
             "high-b",
             "mid-c",

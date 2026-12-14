@@ -1,7 +1,7 @@
 name: example
 # The layer schema version this layer targets. The orchestrator refuses to
 # load a layer whose schema_version differs from the one it supports.
-schema_version: 2
+schema_version: 3
 description: >-
   Reference content layer. Copy this directory into a new git repo to create
   your own layer. Delete the parts you don't need — every file except layer.yml

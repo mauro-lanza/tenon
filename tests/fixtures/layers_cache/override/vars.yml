@@ -1,15 +1,14 @@
 ---
-contract_list:
-  - override
 contract_scalar: override
-contract_nullkey:
-contract_dedup: [high, both]
-contract_nested: {b: override, c: override}
+git_global_gitignore_entries: [high, both]
+zsh_env:
+  - {name: b, value: override, override: true}
+  - {name: c, value: override}
 # A layer var colliding with an answer's payload. The answer must win (the
 # second, post-merge application), because the machine is more specific than
 # the layer that proposed the question.
 contract_editor_cmd: from-layer-var
-# Appends to base's brew list; ripgrep is also selected, so dedup is exercised.
+# Unioned with base's brew set; ripgrep is also selected, so dedup is exercised.
 packages_baseline:
   brew: [ripgrep]
   pacman: [base-pacman]

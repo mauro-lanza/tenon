@@ -170,7 +170,7 @@ git_commit() { git -C "$1" -c user.email=t@t -c user.name=t commit -qam "$2"; }
 mklayer() {
     local name="$1" dir="$T/src/$1"
     git init -q -b main "$dir"
-    printf 'name: %s\nschema_version: 2\n' "$name" > "$dir/layer.yml"
+    printf 'name: %s\nschema_version: 3\n' "$name" > "$dir/layer.yml"
     echo one > "$dir/marker"
     cat > "$dir/capabilities.yml"
     git -C "$dir" add -A
@@ -424,7 +424,7 @@ echo "  ok  unknown layer key rejected with its name and the file to fix"
 
 # Marker defaults are filled from `gh api user`; --answers records them for questions it leaves out.
 mkdir -p "$T/cache/ghl" "$T/ghbin"
-printf 'name: ghl\nschema_version: 2\n' > "$T/cache/ghl/layer.yml"
+printf 'name: ghl\nschema_version: 3\n' > "$T/cache/ghl/layer.yml"
 printf 'questions:\n  - {id: gh-name, type: text, desc: Name, default: "{{ github_name }}"}\n  - {id: gh-email, type: text, desc: Email, default: "{{github_noreply_email}}"}\n' > "$T/cache/ghl/questions.yml"
 printf -- '---\nlayers:\n  - {name: ghl, repo: r, priority: 1}\n' > "$MACHINE"
 printf '#!/bin/sh\necho %s\n' "'{\"login\": \"octo\", \"id\": 42, \"name\": null}'" > "$T/ghbin/gh"

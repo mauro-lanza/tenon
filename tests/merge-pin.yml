@@ -10,7 +10,7 @@
     home_dir: "{{ pin_home_root }}/home"
     tenon_layer_cache: "{{ pin_fixture }}/layers_cache"
     tenon_machine_file: "{{ pin_fixture }}/machine.yml"
-    tenon_schema_version: 2
+    tenon_schema_version: 3
     tenon_package_manager_probes:
       brew: "{{ playbook_dir }}/merge-pin.yml"
       pacman: /nonexistent/pacman
@@ -99,7 +99,7 @@
       ansible.builtin.set_fact:
         pin_lazy_probe:
           pin_home: "{{ pin_home }}"
-          pin_home_list: "{{ pin_home_list }}"
+          zsh_path_prepend: "{{ zsh_path_prepend }}"
       vars:
         home_dir: /LATE/HOME
 
@@ -116,10 +116,8 @@
           merged_vars: "{{ tenon_merged_vars }}"
           exposed_vars:
             pin_scalar: "{{ pin_scalar }}"
-            pin_nested: "{{ pin_nested }}"
-            pin_list: "{{ pin_list }}"
-            pin_nullkey: "{{ pin_nullkey }}"
-            pin_nullonly_defined: "{{ pin_nullonly is defined }}"
+            zsh_env: "{{ zsh_env }}"
+            git_global_gitignore_entries: "{{ git_global_gitignore_entries }}"
             pin_plat: "{{ pin_plat }}"
             pin_home: "{{ pin_home }}"
             pin_uses_answer: "{{ pin_uses_answer }}"

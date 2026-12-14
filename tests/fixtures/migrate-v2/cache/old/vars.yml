@@ -1,0 +1,13 @@
+repositories:
+  - {folder: /r/x, remote: one}
+zsh_env: {A: "1", B: "2"}
+opencode_permissions_extra:
+  - {action: shell, resource: "z *", effect: allow}
+  - {action: shell, resource: "a *", effect: deny}
+packages_baseline:
+  brew: [wget, jq, wget]
+zsh_plugins: [/p/a.zsh, /p/b.zsh]
+zsh_path_prepend: [/opt/bin]
+git_config_sections:
+  pull: {rebase: "true"}
+scalar: old

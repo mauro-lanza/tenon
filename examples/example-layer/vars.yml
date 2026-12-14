@@ -1,22 +1,25 @@
 ---
 # vars.yml — variable values fed to the orchestrator's roles.
 #
-# These keys are the orchestrator's public "variable interface". Lists append
-# across layers; scalars are overridden by the highest-priority layer (with an
-# info message printed on overlap). Only set what you need.
+# These keys are the orchestrator's public "variable interface". List and map
+# vars hold entries keyed by a declared field; a higher layer replaces a whole
+# entry only with `override: true`, and `enabled: false` disables one. Sets
+# (packages_baseline, ...) are unioned. Scalars are overridden by the
+# highest-priority layer (with an info message printed on overlap). Only set
+# what you need.
 #
 # vars/<platform>.yml (Darwin, Linux) has the same shape and is merged after
 # this file, only on that platform. Put platform-only values there (Homebrew
 # lists, macOS defaults, paths that differ) so templates read plain values.
 
-# ─── Repositories to clone (list — appends across layers) ────────────────────
+# ─── Repositories to clone (registry keyed by `folder`) ──────────────────────
 # `folder` may use {{ repositories_base_dir }} (default ~/Projects) or an
 # absolute path. `branch`, `active`, and `post_clone` are optional.
 repositories:
   - folder: "{{ repositories_base_dir }}/example-project"
     remote: "git@github.com:example-org/example-project.git"
 
-# ─── Packages always installed (lists append across layers, per manager) ────
+# ─── Packages always installed (sets, unioned across layers, per manager) ───
 # Same managers as a capability's `packages:`. Each runs only where detected;
 # nothing is ever removed. pacman/AUR installs need root: `tenon apply`
 # asks for the sudo password on Linux.
@@ -30,8 +33,8 @@ repositories:
 
 # ─── git ─────────────────────────────────────────────────────────────────────
 # git_default_branch: main
-# git_config_sections:                 # section: {key: "value"}, merged recursively
-#   pull: {rebase: "true"}
+# git_config_sections:                 # one entry per section + option
+#   - {section: pull, option: rebase, value: "true"}
 # git_global_gitignore_entries: [.DS_Store]
 #
 # A work address for repositories whose remote matches. `condition` is passed to
@@ -94,7 +97,7 @@ repositories:
 # packages_cask_upgrade_exclude: [example-cask]  # casks whose own updater owns the job
 # packages_cask_upgrade_greedy: false
 
-# ─── Scheduled jobs (list — appends across layers) ───────────────────────────
+# ─── Scheduled jobs (registry keyed by `label`) ──────────────────────────────
 # Recurring work is layer data too: the engine schedules jobs, it does not know
 # what any of them do. Each entry becomes a macOS LaunchAgent (no Linux
 # scheduler yet: entries are ignored there).
@@ -117,7 +120,7 @@ repositories:
 #     enabled: true              # optional, default true
 #     requires_capability: example-tidy   # optional
 
-# ─── Credentials a person has to obtain (list — appends across layers) ───────
+# ─── Credentials a person has to obtain (registry keyed by `id`) ─────────────
 # Reported as drift only while the credential is missing, by name in `status`.
 # The remedy runs only on an interactive run, never from a scheduled one.
 # logins:

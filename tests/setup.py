@@ -71,7 +71,7 @@ class Lab:
         for directory in (self.home, self.brew, self.cache / "lay"):
             directory.mkdir(parents=True, exist_ok=True)
         layer = self.cache / "lay"
-        (layer / "layer.yml").write_text("name: lay\nschema_version: 2\n")
+        (layer / "layer.yml").write_text("name: lay\nschema_version: 3\n")
         for filename, key, rows in (("capabilities.yml", "capabilities", caps), ("questions.yml", "questions", questions), ("presets.yml", "presets", list(presets))):
             if rows:
                 (layer / filename).write_text(yaml.safe_dump({key: rows}))
@@ -104,7 +104,7 @@ def run(lab: Lab, *args: str, command="setup", inputs=(), tty=True, target="Darw
             raise EOFError from None
 
     argv = ["tenon_machine.py", command, "--manifest", str(lab.manifest), "--cache", str(lab.cache), "--layers-script", str(LAYERS_SCRIPT),
-            "--schema-version", "2", "--platform", target, "--homebrew-prefix", str(lab.brew), *args]
+            "--schema-version", "3", "--platform", target, "--homebrew-prefix", str(lab.brew), *args]
     out, err = io.StringIO(), io.StringIO()
     saved = (builtins.input, m.has_terminal, sys.argv, os.environ.get("HOME"))
     builtins.input, m.has_terminal, sys.argv = fake_input, (lambda: tty), argv
@@ -266,7 +266,7 @@ with tempfile.TemporaryDirectory() as scratch:
     result = run(one, tty=False)
     check("no terminal and no --answers or --json exits 64 and changes nothing", (64, True, before), (result.code, "needs a terminal" in result.err, one.fingerprint()))
     proc = subprocess.run([sys.executable, str(ROOT / "scripts" / "tenon_machine.py"), "setup", "--manifest", str(one.manifest), "--cache", str(one.cache),
-                           "--layers-script", str(LAYERS_SCRIPT), "--schema-version", "2", "--platform", HOST, "--homebrew-prefix", str(one.brew)],
+                           "--layers-script", str(LAYERS_SCRIPT), "--schema-version", "3", "--platform", HOST, "--homebrew-prefix", str(one.brew)],
                           stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
     check("  the real stdin check agrees (no tty: 64)", 64, proc.returncode)
     result = run(one, "--answers", str(base / "no-such.yml"), tty=False)
@@ -367,7 +367,7 @@ with tempfile.TemporaryDirectory() as scratch:
     one = lab(presets=PRESETS)
     master, slave = pty.openpty()
     child = subprocess.Popen([sys.executable, str(ROOT / "scripts" / "tenon_machine.py"), "setup", "--manifest", str(one.manifest), "--cache", str(one.cache),
-                              "--layers-script", str(LAYERS_SCRIPT), "--schema-version", "2", "--platform", HOST, "--homebrew-prefix", str(one.brew)],
+                              "--layers-script", str(LAYERS_SCRIPT), "--schema-version", "3", "--platform", HOST, "--homebrew-prefix", str(one.brew)],
                              stdin=slave, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True, text=True)
     before = one.fingerprint()
     time.sleep(1.5)

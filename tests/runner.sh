@@ -546,7 +546,7 @@ golden version <<<"$js"
 [[ "$(yq -p json -r '.runtime.python.pinned + " " + .runtime.ansible_core.pinned + " " + .runtime.mitogen.pinned' <<<"$js")" == "3.14 2.21.5 0.3.54" ]] || fail "version pins wrong: $js"
 [[ "$(yq -p json -r '.runtime.behind' <<<"$js")" == true && "$(yq -p json -r '.runtime.python.installed' <<<"$js")" == null ]] || fail "missing runtime not behind: $js"
 [[ "$(yq -p json -r '.engine.owner + " " + .engine.branch' <<<"$js")" == "o main" ]] || fail "version engine fields wrong: $js"
-[[ "$(yq -p json -r '(.layer_schema_version | tostring) + " " + (.state_schemas | to_entries | map(.key + "=" + (.value | tostring)) | join(","))' <<<"$js")" == "2 last_run=1,manifest=1,history=1,progress=1" ]] || fail "version schemas wrong: $js"
+[[ "$(yq -p json -r '(.layer_schema_version | tostring) + " " + (.state_schemas | to_entries | map(.key + "=" + (.value | tostring)) | join(","))' <<<"$js")" == "3 last_run=1,manifest=1,history=1,progress=1" ]] || fail "version schemas wrong: $js"
 # shellcheck disable=SC2016  # the stub's $1/$* expand when it runs
 printf '#!/bin/bash\n[[ "$1" == *tenon_runstate.py ]] && exec "%s" "$@"\nif [[ "$*" == *mitogen* ]]; then echo 0.3.54; else echo 3.14.2; fi\n' "$RT_PY" > "$T/tools/ansible-core/bin/python"
 printf '#!/bin/bash\necho "ansible [core 2.21.5]"\n' > "$T/bin/ansible"

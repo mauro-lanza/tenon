@@ -1,0 +1,3 @@
+---
+repositories:
+  - {folder: /r/three, remote: "git@x:three-override.git", override: true}

@@ -61,7 +61,7 @@ ORCH_NAME="tenon"
 REPO_URL="git@github.com:${ORCH_OWNER}/${ORCH_NAME}.git"
 REPO_BRANCH="${BOOTSTRAP_BRANCH:-main}"
 
-# Highest layer schema_version understood. Duplicates local.yml and
+# Layer schema_version accepted (exactly). Duplicates local.yml and
 # scripts/tenon-layers, which cannot import from each other;
 # check.sh asserts all three agree.
 SCHEMA_VERSION_MAX=3

@@ -1,15 +1,21 @@
----
 pin_scalar: low
 pin_number: 1
-pin_nested:
-  a: low
-  b: low
-  deep: {x: low, y: low}
-pin_list: [low-only, both, dup, dup]
-pin_nullkey: kept
+zsh_env:
+- name: A
+  value: low
+- name: B
+  value: low
+git_global_gitignore_entries:
+- low-only
+- both
+- dup
+- dup
 pin_plat: low
-pin_home: "{{ home_dir }}/low"
-pin_home_list: ["{{ home_dir }}/list"]
-pin_uses_answer: "{{ pin_answer_var }}/suffix"
+pin_home: '{{ home_dir }}/low'
+zsh_path_prepend:
+- path: '{{ home_dir }}/list'
+pin_uses_answer: '{{ pin_answer_var }}/suffix'
 packages_baseline:
-  brew: [jq, wget]
+  brew:
+  - jq
+  - wget

@@ -63,7 +63,7 @@ Extend the tests when you touch what they cover:
   the run-state callback and the scheduled-agent lifecycle: what a run records,
   the inventory and its orphans (files and packages), truncation, and that a
   failed run says so.
-- **`tests/fixtures/merge/`** (read by `tests/setup.py`) — the menu merge of `tenon_machine.py`: menu order, the winner of each
+- **`tests/fixtures/merge/`** (read by `tests/setup.py`) — the menu merge of `tenon_machine.py` (capabilities, questions, presets only; no vars): menu order, the winner of each
   overlapping id, `adopt_if_present` presence, empty and malformed files. The engine's side (vars merge, the winner as
   Ansible sees it, templated paths) is `tests/contract.yml`.
 - **`tests/cli-first-run.sh`** — the `cli`-tagged play run for real with no `machine.yml` and no layer cache (what `bootstrap.sh --events` leaves), then `status`, `version`, `history`, `progress`, `log --list`, `questions`, `presets`, `layers list|add` and `setup --json --answers` through the command it deployed (which includes the `tenon_runstate.py` helper).

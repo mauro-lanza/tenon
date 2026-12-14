@@ -4,6 +4,5 @@ tenon_unofferable_capabilities: []
 tenon_active_layers: []
 tenon_merged_vars: {}
 tenon_question_registry: {}
-tenon_schema_version_min: 2
 github_name: ""
 github_noreply_email: ""

@@ -35,8 +35,8 @@
             content: "{{ item.content }}"
             mode: "0644"
           loop:
-            - {dest: "{{ tenon_layer_cache }}/alpha/layer.yml", content: "name: alpha\nschema_version: 2\n"}
-            - {dest: "{{ tenon_layer_cache }}/beta/layer.yml", content: "name: beta\nschema_version: 2\n"}
+            - {dest: "{{ tenon_layer_cache }}/alpha/layer.yml", content: "name: alpha\nschema_version: 3\n"}
+            - {dest: "{{ tenon_layer_cache }}/beta/layer.yml", content: "name: beta\nschema_version: 3\n"}
             - dest: "{{ shell_scratch }}/machine.yml"
               content: |
                 ---

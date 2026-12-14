@@ -1,13 +1,19 @@
----
 pin_scalar: mid
-pin_nested:
-  b: mid
-  c: mid
-  deep: {y: mid}
-pin_list: [both, mid-only, dup, new]
-pin_nullkey:
-pin_nullonly:
+zsh_env:
+- name: B
+  value: mid
+  override: true
+- name: C
+  value: mid
+git_global_gitignore_entries:
+- both
+- mid-only
+- dup
+- new
 pin_plat: mid
 packages_baseline:
-  brew: [wget, curl]
-  pacman: [base-devel]
+  brew:
+  - curl
+  - wget
+  pacman:
+  - base-devel

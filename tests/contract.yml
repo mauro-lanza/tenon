@@ -7,7 +7,7 @@
     home_dir: "{{ ansible_facts['env']['HOME'] }}"
     tenon_layer_cache: "{{ playbook_dir }}/fixtures/layers_cache"
     tenon_machine_file: "{{ playbook_dir }}/fixtures/machine.yml"
-    tenon_schema_version: 2
+    tenon_schema_version: 3
     # Deterministic on any host: brew "present", pacman absent.
     tenon_package_manager_probes:
       brew: "{{ playbook_dir }}/contract.yml"
@@ -120,12 +120,10 @@
       ansible.builtin.assert:
         that:
           - tenon_active_layers | map(attribute='name') | list == ['base', 'override']
-          - contract_list == ['base', 'override']
           - contract_scalar == 'override'
-          - contract_nullkey == 'kept'
-          # Lists append across layers and an element both have appears once.
-          - contract_dedup == ['low', 'high', 'both']
-          - "contract_nested == {'a': 'base', 'b': 'override', 'c': 'override'}"
+          # Sets are unioned across layers, sorted, an element both have appears once.
+          - git_global_gitignore_entries == ['both', 'high', 'low']
+          - "zsh_env == {'a': 'base', 'b': 'override', 'c': 'override'}"
           # vars/<platform>.yml merges after vars.yml, and only this platform's.
           - contract_platform == ansible_facts['system']
           # Union-by-id: `nvm` exists in both layers; the higher-priority one

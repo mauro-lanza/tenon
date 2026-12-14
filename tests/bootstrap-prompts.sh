@@ -163,7 +163,7 @@ printf -- '---\nlayers:\n  - name: "lay"\n    repo: "r"\n    priority: 10\n' > "
             setup-commit)
                 echo "commit:$(lock_state)" >> "$LK/states"
                 "$TENON_PY" "$REPO_ROOT/scripts/tenon_machine.py" setup-commit --manifest "$MACHINE_FILE" --cache "$LK/cache" \
-                    --layers-script x --schema-version 2 --platform Darwin --homebrew-prefix x --plan "$plan" ;;
+                    --layers-script x --schema-version 3 --platform Darwin --homebrew-prefix x --plan "$plan" ;;
         esac
     }
     choose_layers
@@ -644,7 +644,7 @@ git init -q -b main --bare "$FX/fork.git"
 fx_commit one
 git -C "$FX/seed" tag v1; git -C "$FX/seed" push -q "$FX/fork.git" v1
 git init -q -b main "$FX/layer-seed"
-printf 'name: lay\nschema_version: 2\n' > "$FX/layer-seed/layer.yml"
+printf 'name: lay\nschema_version: 3\n' > "$FX/layer-seed/layer.yml"
 git -C "$FX/layer-seed" add -A; git -C "$FX/layer-seed" -c user.email=t@t -c user.name=t commit -qm layer
 git clone -q --bare "$FX/layer-seed" "$FX/layer.git"
 # Stubs for everything that would touch the network, the system or the real machine.

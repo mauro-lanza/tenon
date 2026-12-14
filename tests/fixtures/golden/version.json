@@ -5,7 +5,7 @@
     "owner": "o",
     "repo_url": "git@example.invalid:o/r.git"
   },
-  "layer_schema_version": 2,
+  "layer_schema_version": 3,
   "runtime": {
     "ansible_core": {
       "installed": null,

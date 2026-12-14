@@ -9,8 +9,8 @@ layers:
   - name: user
     repo: git@github.com:example/user.git
     priority: 30
-  - name: legacy
-    repo: git@github.com:example/legacy.git
+  - name: overrider
+    repo: git@github.com:example/overrider.git
     priority: 40
 
 answers: {}
