@@ -442,11 +442,18 @@ values that YAML 1.1 reads as a bool or number are a note. `--layer DIR` judges 
 layer alone (unresolved ids are then notes). `--cache DIR --machine FILE` judges the
 layers machine.yml lists, lowest priority first (a tie goes to the later entry, as
 at runtime), and also checks its `selected_capabilities`; a layer in the cache but
-not in machine.yml is not read. Overriding an id in a lower layer is how layers are
-meant to combine, so it is a note (`capability 'x' from a is overridden by b`),
-never a warning. Without `--machine`, `--cache` reads the layers by name, which
-fixes which declaration wins but is not a priority order, so it says so once and
-notes no overrides.
+not in machine.yml is not read. Overriding an id or scalar var of a lower layer is how
+layers are meant to combine, so it is a warning that does not fail lint
+(`capability 'x' from a is overridden by b`); two layers of one priority defining the
+same id or scalar var differently is an error naming both layers and files. Without
+`--machine`, `--cache` reads the layers by name, which fixes which declaration wins
+but is not a priority order, so it says so once and checks no overrides.
+
+**Provenance.** The merge functions record, per capability, question, preset and
+top-level var, each layer's `Definition` (layer, file in the layer, action, value
+supplied), lowest priority first: `merge_entries` for the id registries and
+`merge_var_file` for vars. `tenon explain` and lint read that record; neither
+recomputes a merge.
 
 `tenon setup --answers <file>` (which `bootstrap.sh --answers <file>` passes
 through) skips every prompt and takes the whole preference set from a file with

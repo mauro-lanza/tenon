@@ -88,6 +88,7 @@ tenon layers remove NAME [--json]
 tenon questions --json                   # {"schema": 1, "questions": [{id, type, desc, default, options, validate, layer, answer}]}
 tenon answer KEY VALUE [--json]          # {"schema": 1, "id", "value"}
 tenon presets --json                     # {"schema": 1, "presets": [{id, desc, capabilities, answers, layer}], "dropped": [...]}
+tenon explain KEY [--json]               # {"schema": 1, "key", "matches": [{kind, value, definitions: [{layer, file, action, value}]}]}
 tenon setup                              # prompts for the presets, answers and capabilities
 tenon setup --answers FILE | --preset ID [--json]   # headless; --json: {"schema": 1, "written", "answers", "selected_capabilities", "dropped"}
 tenon setup --stage layers               # the first-run layer prompts
@@ -130,10 +131,20 @@ read-only prefill and is never stored. Without `--json` each prints one line per
 
 `tenon layers lint` checks that every id reference in the layers resolves (see "Lint"
 in `architecture.md`). It reads the cache and `machine.yml` the CLI passes, so layers
-are taken in priority order and an id one layer overrides in another is noted;
+are taken in priority order and an id or scalar var one layer overrides in another is
+warned about; two layers of one priority defining the same id or scalar var differently
+is an error naming both layers and files (an identical duplicate is not).
 `--layer DIR` lints one directory alone, `--cache DIR` without `--machine FILE` reads
 the layers by name and says the order is unknown. It exits 1 when it finds an error
-(notes never fail it).
+(notes and warnings never fail it).
+
+`tenon explain KEY` names where a capability or question or preset id, or a top-level var,
+came from: one block per kind that has the key, each listing the winner (`*`) first
+and then every definition it overrode, highest priority first, with the layer, the file
+in it, the action (`set` for the lowest definition, `override` for a replaced one,
+`append` for a list var, `merge` for a dict var) and the value that layer supplied.
+The definitions are recorded by the merges apply uses, not recomputed. An unknown key
+exits 64.
 
 `add`, `pin`, `remove`, `answer` and `capabilities select|deselect` write
 `machine.yml` and take `run.lock` (busy: 75); the others do not. A write replaces

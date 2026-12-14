@@ -15,7 +15,7 @@ import subprocess
 import sys
 import tempfile
 from collections import Counter
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from functools import cache
 from pathlib import Path
 from typing import Any, NoReturn
@@ -25,6 +25,7 @@ import yaml
 SCHEMA = 1
 EXIT_USAGE = 64
 EXIT_BUSY = 75
+VALUE_WIDTH = 100
 PLATFORM_DIR = Path(os.environ.get("TENON_PLATFORM_DIR") or Path(__file__).resolve().parent.parent / "roles/core/vars/platform")
 HOME_DIR = re.compile(r"\{\{\s*home_dir\s*\}\}")
 HOMEBREW_PREFIX = re.compile(r"\{\{\s*homebrew_prefix\s*\}\}")
@@ -84,6 +85,23 @@ class Layer:
     repo: str
     priority: int
     ref: str = ""
+
+
+@dataclass(frozen=True)
+class Definition:
+    """One layer's contribution to a merged key: where it came from, how it combined with the lower layers, and the value it supplied."""
+    layer: str
+    file: str
+    action: str
+    value: Any
+
+
+@dataclass(frozen=True)
+class Provenance:
+    kind: str
+    key: str
+    value: Any
+    definitions: list[Definition]
 
 
 @dataclass(frozen=True)
@@ -247,15 +265,19 @@ def layer_dirs_by_priority(manifest: Path, cache: Path) -> list[Path]:
     return [cache / layer.name for layer in reversed(layers_by_priority(load_machine(manifest).layers))]
 
 
-def merge_entries(layers: list[tuple[str, list[Any]]]) -> list[dict[str, Any]]:
-    """Entries from each named layer (highest priority first), the first to declare an id winning wholesale."""
-    merged: dict[str, dict[str, Any]] = {}
+def merge_entries(layers: list[tuple[str, list[Any]]], file: str) -> dict[str, list[Definition]]:
+    """Every declaration of each id in the entries of `file` from each named layer (highest priority first), lowest priority first; the last wins wholesale."""
+    found: dict[str, list[Definition]] = {}
     for name, entries in layers:
         for entry in entries:
-            if not isinstance(entry, dict) or not entry.get("id"):
-                continue
-            merged.setdefault(str(entry["id"]), {**entry, "id": str(entry["id"]), "layer": name})
-    return list(merged.values())
+            if isinstance(entry, dict) and entry.get("id"):
+                found.setdefault(str(entry["id"]), []).append(Definition(name, file, "override", entry))
+    ordered = {id_: declared[::-1] for id_, declared in found.items()}
+    return {id_: [replace(declared[0], action="set"), *declared[1:]] for id_, declared in ordered.items()}
+
+
+def winning_entries(definitions: dict[str, list[Definition]]) -> list[dict[str, Any]]:
+    return [{**declared[-1].value, "id": id_, "layer": declared[-1].layer} for id_, declared in definitions.items()]
 
 
 def layer_entries(layers: list[Path], filename: str, key: str, strict: bool) -> list[tuple[str, list[Any]]]:
@@ -284,7 +306,7 @@ def layer_entries(layers: list[Path], filename: str, key: str, strict: bool) -> 
 
 def merge_layer_file(layers: list[Path], filename: str, key: str, strict: bool = False) -> list[dict[str, Any]]:
     """Entries of `key` from each layer's `filename` (highest priority first), the first to declare an id winning wholesale."""
-    return merge_entries(layer_entries(layers, filename, key, strict))
+    return winning_entries(merge_entries(layer_entries(layers, filename, key, strict), filename))
 
 
 def layers_script_env() -> dict[str, str]:
@@ -433,14 +455,15 @@ def check_layer_questions(name: str, entries: list[Any]) -> None:
             f"except for the machine-tier keys ({', '.join(MACHINE_TIER_KEYS)}).")
 
 
-def question_registry(layers: list[Path]) -> dict[str, dict[str, Any]]:
-    """The questions of every layer (lowest priority first) by id, the last to declare an id winning wholesale; entries as written, in order of first declaration."""
+def question_registry(layers: list[Path]) -> tuple[dict[str, dict[str, Any]], dict[str, list[Definition]]]:
+    """The questions of every layer (lowest priority first) by id, the last to declare an id winning wholesale; entries as written, in order of first declaration. With every declaration of each id."""
     documents = layer_entries(layers, "questions.yml", "questions", strict=True)
     for name, entries in documents:
         check_layer_questions(name, entries)
-    winners = {q["id"]: q for q in merge_entries([(name, entries[::-1]) for name, entries in reversed(documents)])}
+    definitions = merge_entries([(name, entries[::-1]) for name, entries in reversed(documents)], "questions.yml")
+    winners = {q["id"]: q for q in winning_entries(definitions)}
     declared = dict.fromkeys(str(q["id"]) for _, entries in documents for q in entries)
-    return {id_: {key: value for key, value in winners[id_].items() if key != "layer"} for id_ in declared}
+    return {id_: {key: value for key, value in winners[id_].items() if key != "layer"} for id_ in declared}, definitions
 
 
 def combine_vars(base: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
@@ -464,9 +487,27 @@ def read_layer_document(path: Path, name: str) -> Any:
         raise MachineError(f"Layer '{name}' has an invalid {path.name} ({path}): {error}") from error
 
 
-def layer_vars(layers: list[Path], platform: str, schema_version: int, machine_file: Path) -> tuple[dict[str, Any], list[str]]:
-    """The vars of every layer (lowest priority first): `vars.yml`, then `vars/<platform>.yml`; and a note for each scalar one layer overrides."""
+def merge_var_file(merged: dict[str, Any], definitions: dict[str, list[Definition]], layer: str, file: str,
+                   incoming: dict[str, Any]) -> tuple[dict[str, Any], dict[str, list[Definition]]]:
+    """One vars file folded into the merged vars and each top-level key's definitions (lowest priority first); a null value is skipped."""
+    incoming = {key: value for key, value in incoming.items() if value is not None}
+
+    def action(key: str, value: Any) -> str:
+        current = merged.get(key)
+        if key not in merged:
+            return "set"
+        if isinstance(current, dict) and isinstance(value, dict):
+            return "merge"
+        return "append" if isinstance(current, list) and isinstance(value, list) else "override"
+
+    added = {key: [*definitions.get(key, []), Definition(layer, file, action(key, value), value)] for key, value in incoming.items()}
+    return combine_vars(merged, incoming), {**definitions, **added}
+
+
+def layer_vars(layers: list[Path], platform: str, schema_version: int, machine_file: Path) -> tuple[dict[str, Any], list[str], dict[str, list[Definition]]]:
+    """The vars of every layer (lowest priority first): `vars.yml`, then `vars/<platform>.yml`; a note for each scalar one layer overrides; and each key's definitions."""
     merged: dict[str, Any] = {}
+    definitions: dict[str, list[Definition]] = {}
     notes: list[str] = []
     for layer in layers:
         manifest = layer / "layer.yml"
@@ -493,19 +534,19 @@ def layer_vars(layers: list[Path], platform: str, schema_version: int, machine_f
                 for key, value in incoming.items()
                 if key in merged and isinstance(value, (str, int, float)) and merged[key] != value
             ]
-            merged = combine_vars(merged, {key: value for key, value in incoming.items() if value is not None})
-    return merged, notes
+            merged, definitions = merge_var_file(merged, definitions, layer.name, relative, incoming)
+    return merged, notes, definitions
 
 
 def engine_layers(args: argparse.Namespace) -> None:
     """Write the vars file the engine's core role loads: the layers in merge order, their merged vars and the question registry, Jinja untouched; print the scalar overrides."""
     layers = layers_by_priority(load_machine(args.manifest).layers)
     directories = [args.cache / layer.name for layer in layers]
-    merged_vars, notes = layer_vars(directories, args.platform, args.schema_version, args.manifest)
+    merged_vars, notes, _ = layer_vars(directories, args.platform, args.schema_version, args.manifest)
     document = {
         "tenon_active_layers": [layer_entry(layer) for layer in layers],
         "tenon_merged_vars": merged_vars,
-        "tenon_question_registry": question_registry(directories),
+        "tenon_question_registry": question_registry(directories)[0],
     }
     args.out.write_text(json.dumps(document, default=str), encoding="utf-8")
     print("\n".join(notes))
@@ -666,6 +707,7 @@ class LintLayer:
     presets: list[dict[str, Any]]
     vars_files: list[tuple[str, Any]]
     invalid: frozenset[Path]
+    priority: int | None
 
     @property
     def name(self) -> str:
@@ -683,6 +725,9 @@ class LintReport:
 
     def note(self, message: str) -> None:
         print(f"  note:  {message}")
+
+    def warn(self, message: str) -> None:
+        print(f"  warn:  {message}")
 
     def unresolved(self, message: str) -> None:
         """An id that resolves nowhere is certainly wrong only with every layer in view; one layer alone may rely on another."""
@@ -742,7 +787,7 @@ def check_synced_layer(args: argparse.Namespace) -> None:
         raise MachineError(problem)
 
 
-def load_lint_layer(path: Path, supported_schema: int, platforms: dict[str, tuple[str, ...]], report: LintReport) -> LintLayer:
+def load_lint_layer(path: Path, supported_schema: int, platforms: dict[str, tuple[str, ...]], priority: int | None, report: LintReport) -> LintLayer:
     """Read one layer's files, reporting a missing layer.yml, a wrong schema, malformed YAML, platform-less vars files and repeated ids."""
     name = path.name
     invalid: set[Path] = set()
@@ -761,7 +806,7 @@ def load_lint_layer(path: Path, supported_schema: int, platforms: dict[str, tupl
             report.error(f"[{name}] vars/{file.name} names no platform (expected one of: {' '.join(platforms)})")
     layer = LintLayer(
         path, mapping_entries(documents["capabilities"], "capabilities"), mapping_entries(documents["questions"], "questions"),
-        mapping_entries(documents["presets"], "presets"), vars_files, frozenset(invalid),
+        mapping_entries(documents["presets"], "presets"), vars_files, frozenset(invalid), priority,
     )
     for kind, entries in (("capability", layer.capabilities), ("question", layer.questions)):
         ids = [str(entry["id"]) for entry in entries if entry.get("id") is not None]
@@ -886,16 +931,37 @@ def check_lint_layer(layer: LintLayer, layers: list[LintLayer], capability_ids: 
             report.note(f"[{name}] question '{question_id}' value {value} is unquoted; YAML 1.1 reads it as a bool or number, so quote it")
 
 
-def note_overrides(layers: list[LintLayer], report: LintReport) -> None:
-    """Overriding an id is how layers are meant to combine, so it is a note; `layers` run from lowest to highest priority."""
-    for kind, entries_of in (("capability", lambda layer: layer.capabilities), ("question", lambda layer: layer.questions)):
-        declared_in: dict[str, list[str]] = {}
+def check_overrides(layers: list[LintLayer], platforms: dict[str, tuple[str, ...]], report: LintReport) -> None:
+    """Overriding an id or scalar var is how layers combine, so it is a warning; two layers of one priority defining it differently is an error. `layers` run from lowest to highest priority."""
+    priorities = {layer.name: layer.priority for layer in layers}
+    findings: dict[str, bool] = {}
+
+    def judge(kind: str, key: str, found: list[Definition]) -> None:
+        for lower, higher in zip(found, found[1:]):
+            if lower.layer != higher.layer and priorities[lower.layer] == priorities[higher.layer] and lower.value != higher.value:
+                findings[f"{kind} '{key}' is defined differently at the same priority by {lower.layer} ({lower.file}) and {higher.layer} ({higher.file})"] = True
+        overridden = list(dict.fromkeys(d.layer for d in found if d.layer != found[-1].layer))
+        if overridden:
+            findings.setdefault(f"{kind} '{key}' from {', '.join(overridden)} is overridden by {found[-1].layer}", False)
+
+    for kind, file, attribute in (("capability", "capabilities.yml", "capabilities"), ("question", "questions.yml", "questions"), ("preset", "presets.yml", "presets")):
+        for key, found in merge_entries([(layer.name, getattr(layer, attribute)) for layer in reversed(layers)], file).items():
+            judge(kind, key, found)
+    for platform in platforms:
+        merged: dict[str, Any] = {}
+        definitions: dict[str, list[Definition]] = {}
         for layer in layers:
-            for entry_id in dict.fromkeys(str(entry["id"]) for entry in entries_of(layer) if entry.get("id") is not None):
-                declared_in.setdefault(entry_id, []).append(layer.name)
-        for entry_id, names in declared_in.items():
-            if len(names) > 1:
-                report.note(f"{kind} '{entry_id}' from {', '.join(names[:-1])} is overridden by {names[-1]}")
+            for file_name, document in layer.vars_files:
+                if file_name in ("vars.yml", f"vars/{platform}.yml") and isinstance(document, dict):
+                    merged, definitions = merge_var_file(merged, definitions, layer.name, file_name, document)
+        for key, found in definitions.items():
+            if all(isinstance(d.value, (str, int, float)) for d in found) and len({d.value for d in found}) > 1:
+                judge("var", key, found)
+    for message, is_error in findings.items():
+        if is_error:
+            report.error(message)
+        else:
+            report.warn(message)
 
 
 def check_offerable(layers: list[LintLayer], platforms: dict[str, tuple[str, ...]], order_known: bool, report: LintReport) -> None:
@@ -903,7 +969,7 @@ def check_offerable(layers: list[LintLayer], platforms: dict[str, tuple[str, ...
 
     Without a known order the winner of an id several layers declare is arbitrary, so such ids are left out of the platform check.
     """
-    winners = merge_entries([(layer.name, layer.capabilities) for layer in reversed(layers)])
+    winners = winning_entries(merge_entries([(layer.name, layer.capabilities) for layer in reversed(layers)], "capabilities.yml"))
     usable = [c for c in winners if capability_shape_problem(c) is None]
     cycle = find_requires_cycle({c["id"]: text(c.get("requires")) for c in usable})
     if cycle:
@@ -931,6 +997,7 @@ def lint(args: argparse.Namespace) -> None:
     if args.machine is not None and not args.machine.is_file():
         raise MachineError(f"No such machine file: {args.machine}")
     ordered = args.machine is not None
+    priorities = {layer.name: layer.priority for layer in load_machine(args.machine).layers} if ordered else {}
     if args.layer is not None:
         if not args.layer.is_dir():
             raise MachineError(f"No such layer directory: {args.layer}")
@@ -955,13 +1022,13 @@ def lint(args: argparse.Namespace) -> None:
     else:
         raise MachineError("lint needs --cache DIR or --layer DIR")
 
-    layers = [load_lint_layer(directory, args.schema_version, platforms, report) for directory in directories]
+    layers = [load_lint_layer(directory, args.schema_version, platforms, priorities.get(directory.name), report) for directory in directories]
     capability_ids = [str(c["id"]) for layer in layers for c in layer.capabilities if c.get("id") is not None]
     question_ids = [str(q["id"]) for layer in layers for q in layer.questions if q.get("id") is not None]
     for layer in layers:
         check_lint_layer(layer, layers, set(capability_ids), set(question_ids), platforms, report)
     if ordered and len(layers) > 1:
-        note_overrides(layers, report)
+        check_overrides(layers, platforms, report)
     check_offerable(layers, platforms, ordered, report)
 
     in_a_preset = {capability for layer in layers for preset in layer.presets for capability in strings(preset.get("capabilities"))}
@@ -1003,7 +1070,7 @@ def layer_row(layer: Layer) -> dict[str, Any]:
 
 
 def report(args: argparse.Namespace, payload: dict[str, Any], summary: str) -> None:
-    print(json.dumps({"schema": SCHEMA, **payload}) if args.json else summary)
+    print(json.dumps({"schema": SCHEMA, **payload}, default=str) if args.json else summary)
 
 
 def find_layer(machine: Machine, name: str) -> Layer:
@@ -1099,6 +1166,38 @@ def layers_remove(args: argparse.Namespace) -> None:
     report(args, {"removed": removed.name, "cache_deleted": cache_deleted,
                   "pruned": {"answers": pruned_answers, "capabilities": pruned_capabilities}},
            f"Removed layer '{removed.name}'; pruned {len(pruned_answers)} answer(s) and {len(pruned_capabilities)} selection(s).")
+
+
+def shorten(value: Any) -> str:
+    rendered = json.dumps(value, default=str)
+    return rendered if len(rendered) <= VALUE_WIDTH else rendered[:VALUE_WIDTH - 1] + "…"
+
+
+def provenance(layers: list[Path], platform: str, schema_version: int, machine_file: Path) -> list[Provenance]:
+    """Every capability, question, preset and top-level var with the definitions the merges behind apply recorded; `layers` lowest priority first."""
+    merged_vars, _, var_definitions = layer_vars(layers, platform, schema_version, machine_file)
+    entries = {
+        "capability": merge_entries(layer_entries(layers[::-1], "capabilities.yml", "capabilities", strict=True), "capabilities.yml"),
+        "question": question_registry(layers)[1],
+        "preset": merge_entries(layer_entries(layers[::-1], "presets.yml", "presets", strict=True), "presets.yml"),
+    }
+    return [Provenance("var", key, merged_vars[key], found) for key, found in var_definitions.items()] + [
+        Provenance(kind, id_, found[-1].value, found) for kind, declared in entries.items() for id_, found in declared.items()
+    ]
+
+
+def explain(args: argparse.Namespace) -> None:
+    """Show where a capability, question, preset or var came from: the winner first, then each definition it overrode."""
+    layers = [args.cache / layer.name for layer in layers_by_priority(load_machine(args.manifest).layers)]
+    matches = [p for p in provenance(layers, args.platform, args.schema_version, args.manifest) if p.key == args.key]
+    if not matches:
+        raise MachineError(f"nothing named '{args.key}': no layer declares a capability, question or preset with that id or sets that var", EXIT_USAGE)
+    lines = []
+    for match in matches:
+        lines.append(f"{match.kind} '{match.key}' = {shorten(match.value)}")
+        lines += [f"  {'*' if rank == 0 else ' '} {d.layer}  {d.file}  {d.action}  {shorten(d.value)}" for rank, d in enumerate(reversed(match.definitions))]
+    payload = [{"kind": m.kind, "value": m.value, "definitions": [asdict(d) for d in reversed(m.definitions)]} for m in matches]
+    report(args, {"key": args.key, "matches": payload}, "\n".join(lines))
 
 
 def questions(args: argparse.Namespace) -> None:
@@ -1544,6 +1643,7 @@ def main() -> None:
     command("layers-remove", [environment], layers_remove, "remove a layer, its cache and what only it declared").add_argument("name")
     command("questions", [environment], questions, "the merged questions with this machine's answers")
     command("presets", [environment], presets, "the merged presets, read-only")
+    command("explain", [environment], explain, "where a capability, question, preset or var came from, and what it overrode").add_argument("key")
     reply = command("answer", [environment], answer, "record the answer to a question")
     reply.add_argument("key")
     reply.add_argument("value")

@@ -1265,7 +1265,7 @@ fi
 echo "  ok  malformed YAML reported once"
 
 # Layer order comes from machine.yml: the higher layer's declaration of an id replaces the lower one's,
-# platforms included, and the override is noted, not warned about.
+# platforms included, and the override is a warning.
 order_out="$(./scripts/tenon-layers lint --cache "$PWD/tests/fixtures/lint-order/cache" --machine tests/fixtures/lint-order/machine.yml 2>&1)" && {
     echo "ERROR: lint accepted a capability that its winning layer leaves offerable nowhere" >&2
     exit 1
@@ -1280,7 +1280,70 @@ done
 unordered_out="$(./scripts/tenon-layers lint --cache "$PWD/tests/fixtures/lint-order/cache" 2>&1)" || true
 [[ "$unordered_out" == *"layer order is unknown"* && "$unordered_out" != *"is overridden by"* && "$unordered_out" != *"offerable on no platform"* ]] \
     || { echo "ERROR: lint without --machine did not say the order is unknown, noted overrides, or judged an ambiguous id's platforms: $unordered_out" >&2; exit 1; }
-echo "  ok  machine.yml orders the layers: winner's platforms, override notes; without it the order is reported unknown and shared ids skip the platform check"
+echo "  ok  machine.yml orders the layers: winner's platforms, override warnings; without it the order is reported unknown and shared ids skip the platform check"
+
+# `tenon explain` and the override report read what the merge recorded, here from the three merge-pin layers.
+pin_explain() {
+    "$TENON_PY" scripts/tenon_machine.py explain "$1" --manifest tests/fixtures/merge-pin/machine.yml \
+        --cache tests/fixtures/merge-pin/layers_cache --layers-script unused --schema-version 2 --platform Darwin --homebrew-prefix /unused "${@:2}"
+}
+for expect in \
+    "cap-a|capability 'cap-a'|* mid  capabilities.yml  override|low  capabilities.yml  set" \
+    "pin-choice|question 'pin-choice'|* high  questions.yml  override|low  questions.yml  set" \
+    "pin_scalar|var 'pin_scalar' = \"high\"|* high  vars.yml  override|mid  vars.yml  override|low  vars.yml  set" \
+    "pin_list|var 'pin_list'|* high  vars/Darwin.yml  append|high  vars.yml  append|mid  vars.yml  append|low  vars.yml  set"
+do
+    explain_key="${expect%%|*}"
+    explain_out="$(pin_explain "$explain_key")"
+    while IFS= read -r part; do
+        [[ "$explain_out" == *"$part"* ]] || { echo "ERROR: explain $explain_key did not show '$part': $explain_out" >&2; exit 1; }
+    done < <(tr '|' '\n' <<<"${expect#*|}")
+done
+"$TENON_PY" - "$(pin_explain pin_scalar --json)" <<'PY'
+import json, sys
+document = json.loads(sys.argv[1])
+assert document["schema"] == 1 and document["key"] == "pin_scalar", document
+(match,) = document["matches"]
+assert match["kind"] == "var" and match["value"] == "high", match
+assert [(d["layer"], d["file"], d["action"], d["value"]) for d in match["definitions"]] == [
+    ("high", "vars.yml", "override", "high"), ("mid", "vars.yml", "override", "mid"), ("low", "vars.yml", "set", "low")], match
+PY
+explain_out="$(pin_explain no-such-key 2>&1)" && { echo "ERROR: explain accepted an unknown key" >&2; exit 1; } || explain_rc=$?
+[[ "$explain_rc" -eq 64 && "$explain_out" == *"nothing named 'no-such-key'"* ]] \
+    || { echo "ERROR: explain of an unknown key exited $explain_rc: $explain_out" >&2; exit 1; }
+echo "  ok  explain shows the winner and each overridden definition (capability, question, scalar and list var; --json; unknown key exits 64)"
+
+pin_lint_out="$("$TENON_PY" scripts/tenon_machine.py lint --cache tests/fixtures/merge-pin/layers_cache \
+    --machine tests/fixtures/merge-pin/machine.yml --schema-version 2 2>&1 || true)"
+for expect in \
+    "warn:  capability 'cap-a' from low is overridden by mid" \
+    "warn:  question 'pin-choice' from low is overridden by high" \
+    "warn:  var 'pin_scalar' from low, mid is overridden by high"
+do
+    [[ "$pin_lint_out" == *"$expect"* ]] || { echo "ERROR: lint did not warn: $expect: $pin_lint_out" >&2; exit 1; }
+done
+[[ "$pin_lint_out" != *"var 'pin_list'"* && "$pin_lint_out" != *"same priority"* ]] \
+    || { echo "ERROR: lint warned about a list var or found a same-priority conflict in merge-pin: $pin_lint_out" >&2; exit 1; }
+for dated in dated_var:2026-01-31 stamped_var:"2026-01-31 10:20:30"; do
+    dated_out="$("$TENON_PY" scripts/tenon_machine.py explain "${dated%%:*}" --json --manifest tests/fixtures/lint-conflict/machine.yml \
+        --cache tests/fixtures/lint-conflict/cache --layers-script unused --schema-version 2 --platform Darwin --homebrew-prefix /unused 2>&1)" \
+        && [[ "$dated_out" == *"\"value\": \"${dated#*:}\""* ]] \
+        || { echo "ERROR: explain --json failed on a YAML date or datetime var: $dated_out" >&2; exit 1; }
+done
+conflict_out="$("$TENON_PY" scripts/tenon_machine.py lint --cache tests/fixtures/lint-conflict/cache \
+    --machine tests/fixtures/lint-conflict/machine.yml --schema-version 2 2>&1)" && {
+    echo "ERROR: lint accepted two layers of one priority defining a capability and a var differently" >&2
+    exit 1
+}
+for expect in \
+    "capability 'clash' is defined differently at the same priority by first (capabilities.yml) and second (capabilities.yml)" \
+    "var 'clash_var' is defined differently at the same priority by first (vars.yml) and second (vars.yml)"
+do
+    [[ "$conflict_out" == *"$expect"* ]] || { echo "ERROR: lint did not report: $expect: $conflict_out" >&2; exit 1; }
+done
+[[ "$conflict_out" != *"question 'same' is defined differently"* ]] \
+    || { echo "ERROR: lint reported an identical duplicate as a conflict: $conflict_out" >&2; exit 1; }
+echo "  ok  overrides of ids and scalar vars warn; a same-priority conflict is an error naming both layers and files, an identical duplicate is not"
 
 # An explicit null or false schema_version is refused, by lint and by the sync check alike.
 for version in null false; do

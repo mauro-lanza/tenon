@@ -269,6 +269,8 @@ tenon — operate this machine's configuration.
   answer KEY VALUE [--json]
                    Record the answer to a question; refuses a value its question does not allow.
   presets [--json] The layers' presets (a prefill, never stored).
+  explain KEY [--json]
+                   Where a capability, question, preset or var came from, and what it overrode.
   setup [--answers FILE | --preset ID] [--json] [--stage layers]
                    Choose the answers and capabilities (prompts on a terminal; --answers or
                    --json run headless, a partial FILE is valid). --stage layers asks for the layers.
@@ -924,6 +926,7 @@ machine_module_locked() {
 
 cmd_questions() { machine_module questions "$@"; }
 cmd_presets() { machine_module presets "$@"; }
+cmd_explain() { machine_module explain "$@"; }
 cmd_answer() { machine_module_locked answer "$@"; }
 
 # Prompting needs no lock; only the write does, so a wizard waiting on a person
@@ -972,6 +975,7 @@ case "$COMMAND" in
     capabilities)       cmd_capabilities "$@" ;;
     questions)          cmd_questions "$@" ;;
     presets)            cmd_presets "$@" ;;
+    explain)            cmd_explain "$@" ;;
     answer)             cmd_answer "$@" ;;
     setup)              cmd_setup "$@" ;;
     _scheduled-check)   run_scheduled check "$@" ;;
