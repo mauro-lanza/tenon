@@ -1,6 +1,7 @@
 ---
 presets:
   - id: shared
+    override: true
     desc: "Shared (mid)"
     answers: {pin-choice: second}
     capabilities: [cap-a, cap-c]

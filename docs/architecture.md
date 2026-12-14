@@ -143,6 +143,7 @@ keeps it separate too).
 |---|---|---|
 | `repositories` | registry | `folder` |
 | `shell_config_files` | registry | `key` |
+| `shell_snippets` | registry | `name` (the snippet filename without `.j2`) |
 | `macos_defaults` | ordered-registry | `domain` + `key` + `host` (`host` optional: ByHost entries use `currentHost`) |
 | `macos_conditional_defaults` | registry | `app` |
 | `scheduled_agents` | registry | `label` |
@@ -155,8 +156,8 @@ keeps it separate too).
 | `packages_baseline` | set-map | manager |
 | `packages_cask_adopt`, `packages_cask_upgrade_exclude`, `docker_cli_plugins_extra_dirs`, `git_global_gitignore_entries` | set | |
 
-The permission rules are layer data only; the roles read them as
-`opencode_permissions_extra` and `orchestrator_permissions_extra`. Without `order:`
+The permission rules are layer data only; the roles and templates read the merged
+`opencode_permissions` and `orchestrator_permissions` directly. Without `order:`
 they keep layer order, then declaration order. The template's own rules (catch-all
 `*` ask, the built-in allows and denies) stay in the template; opencode is
 last-match-wins (see `tenon-layer-public/templates/opencode.jsonc.j2`). An `editors`
@@ -165,7 +166,19 @@ entry carries both `git_editor` and `editor_command`.
 Capabilities, questions and presets merge by `id` as registries too, and each
 layer's files form registries keyed by filename or path ("Files and snippets").
 Capability `config:` entries belong to their capability and are overridden only by
-overriding it.
+overriding it. Two capabilities whose `config:` entries render to the same `dest`
+on one platform (`{{ home_dir }}` and `{{ homebrew_prefix }}` expanded; an entry's
+`platform:`, else the capability's platforms) cannot both deploy: only one file can
+be there. It is an error, naming both capabilities and layers, in `lint --machine`
+and in `engine-layers` when both are active on that machine and platform (selected,
+or implied by an answer or default). In a layer-only lint, with no machine to say
+what is active, it is a warning: they may be alternatives behind one question.
+Judged on the winning declaration of each id.
+
+An entry in `capabilities.yml`, `questions.yml` or `presets.yml` may carry only the
+keys the layer interface defines (`ENTRY_KEYS` in `tenon_machine.py`, the one
+allow-list) plus `override`. An unknown key is a lint error and fails `engine-layers`
+at apply, like a var shape error; a typo would otherwise be a silent no-op.
 
 ### The entry is the unit of override
 
@@ -177,11 +190,13 @@ replacement keeps the result readable from one file.
 ### Overrides, deletion and locks
 
 These rules apply to var registries (`override`, `locked`, `enabled`; `order` on
-ordered ones). Capabilities, questions and presets take none of them.
+ordered ones). Capabilities, questions and presets take `override` only.
 
 - Redefining an entry a lower layer defined needs `override: true` on the higher
-  entry; an identical entry is a no-op. Without it, lint fails naming both layers
-  and files, and the higher layer still wins at apply.
+  entry (a var registry entry, capability, question or preset); an identical entry
+  is a no-op. Without it, lint fails naming both layers and files, and the higher
+  layer still wins at apply. `override` is a merge directive: the merged output of
+  capabilities, questions and presets does not carry it.
 - `override: true` on an entry nothing lower defines is a lint error: it is stale.
 - Same priority, same key, different value is a lint error naming both files (Nix
   "defined multiple times"), for registry entries, capabilities, questions,
@@ -199,8 +214,8 @@ ordered ones). Capabilities, questions and presets take none of them.
   which reverses layer order, and VS Code
   [policy scope](https://code.visualstudio.com/docs/enterprise/policies), which
   needs an authority outside the user.
-- Overriding a capability, question, preset or scalar var of a lower layer is how
-  layers are meant to combine: a lint warning, never an error.
+- Overriding a scalar var of a lower layer is how layers are meant to combine: a
+  lint warning, never an error.
 
 Every directive is declared in the engine; an unknown key on a registry entry, a
 non-boolean flag or a non-numeric `order` is an error at apply. Kubernetes silently
@@ -213,8 +228,16 @@ ignores unknown fields, which hides typos as no-ops.
 | `files/`, `templates/` (config files) | The highest layer supplying the key wins; within one layer `templates/<key>.j2` beats `files/<key>`. Absent files are skipped, not an error. |
 | Shell snippets (`files/shell/*.zsh[.j2]`) | Keyed by filename without `.j2`; a higher layer's snippet shadows a lower one of the same name ([systemd drop-ins](https://www.freedesktop.org/software/systemd/man/latest/systemd.unit.html#Description)), so renaming one breaks shadowing. |
 
-A snippet cannot be disabled by data; shadow it with another of the same name.
-"File vs template resolution" covers the lookup.
+A snippet is disabled by data: a `shell_snippets` entry `{name: <filename without
+.j2>, enabled: false}` (a higher layer re-enables it with `override: true`). Like
+every registry it follows layer order: the entry disables a snippet whose winning
+file comes from its own or a lower layer. A lower layer's entry for a snippet a
+higher layer supplies has no effect and, like an entry naming a snippet no layer
+supplies, is a lint error. `engine-layers` lists the disabled names as
+`tenon_disabled_snippets`; the shell role keeps them as candidates that are never
+deployed, so a copy from an earlier run is removed with the other stale snippets.
+`explain snippet:<name>` shows the entry's `disable` after the files that supply it.
+Never disable by an empty file. "File vs template resolution" covers the lookup.
 
 ### Questions and answers
 

@@ -1,6 +1,7 @@
 ---
 questions:
   - id: pin-choice
+    override: true
     type: select
     desc: "Choice (high)"
     default: second

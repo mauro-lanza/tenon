@@ -13,7 +13,9 @@
 # ─── Layer-provided shell snippets ────────────────────────────────────────────
 # tenon_snippet_sources (scripts/tenon_machine.py) holds the winning
 # files/shell/*.zsh[.j2] per filename (sans .j2): the highest-priority layer's file
-# shadows lower layers' files of the same name, which are not deployed. Snippets
+# shadows lower layers' files of the same name, which are not deployed. A name in
+# tenon_disabled_snippets (a `shell_snippets` entry with `enabled: false`) is a
+# candidate that is never deployed, so a copy from an earlier run is reaped. Snippets
 # land in ~/.zsh under that filename, so load order is the NN prefix, then name.
 #
 # A snippet may opt into a capability gate with a directive on its own line:
@@ -36,8 +38,8 @@
            'src': _snippet.value.src,
            'dest': shell_zsh_config_dir ~ '/' ~ _snippet.key,
            'template': _snippet.value.template,
-           'enabled': (_cap | length == 0)
-                      or (_cap in tenon_active_capabilities)
+           'enabled': (_snippet.key not in (tenon_disabled_snippets | default([])))
+                      and ((_cap | length == 0) or (_cap in tenon_active_capabilities))
          }] }}
   loop: "{{ (tenon_snippet_sources | default({})) | dict2items }}"
   loop_control:

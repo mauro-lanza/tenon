@@ -382,7 +382,7 @@ merged = json.load(open(sys.argv[1]))["tenon_merged_vars"]
 assert merged == {
     "repositories": [{"folder": "/r/two", "remote": "git@x:two-fork.git"}, {"folder": "/r/three", "remote": "git@x:three-override.git"}],
     "zsh_env": {"A": "9", "B": "2"},
-    "opencode_permissions_extra": [
+    "opencode_permissions": [
         {"action": "shell", "resource": "git push *", "effect": "ask"},
         {"action": "shell", "resource": "rm *", "effect": "deny"},
         {"action": "shell", "resource": "make *", "effect": "allow"}],
@@ -391,9 +391,9 @@ assert merged == {
     "git_config_sections": {"pull": {"rebase": "true", "ff": "only"}},
     "scalar": "user",
 }, merged
-assert list(merged) == ["repositories", "zsh_env", "opencode_permissions_extra", "packages_baseline", "zsh_plugins", "git_config_sections", "scalar"], list(merged)
+assert list(merged) == ["repositories", "zsh_env", "opencode_permissions", "packages_baseline", "zsh_plugins", "git_config_sections", "scalar"], list(merged)
 PY
-echo "  ok  a stack merges as one model: override, tombstone, ordered permissions split back to *_extra, sets, nested maps"
+echo "  ok  a stack merges as one model: override, tombstone, ordered permissions, sets, nested maps"
 
 v3_explain() {
     v3_run "$1" explain "$2" --layers-script unused --platform Darwin --homebrew-prefix /unused
@@ -467,6 +467,124 @@ v3_text="$(v3_stack advisory "$(printf 'repositories:\n  - {folder: /r/a, remote
     || { echo "ERROR: engine-layers refused advisory-only findings (lock bypass, stale override): $v3_text" >&2; exit 1; }
 echo "  ok  engine-layers fails on each shape error and applies with only advisory findings"
 
+# Entry rules over a two-layer scratch stack (`ent_stack NAME`); the caller writes the layers' files under "$ent_dir/cache".
+ent_stack() {
+    local layer
+    ent_dir="$TENON_TMP/ent-$1"
+    mkdir -p "$ent_dir/cache/low/files/shell" "$ent_dir/cache/high"
+    printf -- '---\nlayers:\n  - {name: low, repo: "git@github.com:example/low.git", priority: 10}\n  - {name: high, repo: "git@github.com:example/high.git", priority: 20}\n' > "$ent_dir/machine.yml"
+    for layer in low high; do
+        printf 'name: %s\nschema_version: 3\n' "$layer" > "$ent_dir/cache/$layer/layer.yml"
+    done
+}
+ent_lint() {
+    "$TENON_PY" scripts/tenon_machine.py lint --cache "$ent_dir/cache" --machine "$ent_dir/machine.yml" --schema-version 3 2>&1
+}
+ent_apply() {
+    "$TENON_PY" scripts/tenon_machine.py engine-layers --manifest "$ent_dir/machine.yml" --cache "$ent_dir/cache" --platform Darwin --schema-version 3 --out "$ent_dir/layers.json" 2>&1
+}
+ent_expect() {
+    local text="$1" expect
+    shift
+    for expect in "$@"; do
+        [[ "$text" == *"$expect"* ]] || { echo "ERROR: expected '$expect' in: $text" >&2; exit 1; }
+    done
+}
+
+ent_stack override
+printf 'capabilities:\n  - {id: c1, desc: low}\n  - {id: c2, desc: low}\n' > "$ent_dir/cache/low/capabilities.yml"
+printf 'questions:\n  - {id: q1, type: text, default: low}\n' > "$ent_dir/cache/low/questions.yml"
+printf 'presets:\n  - {id: p1, desc: low}\n' > "$ent_dir/cache/low/presets.yml"
+printf 'capabilities:\n  - {id: c1, desc: high}\n  - {id: c2, desc: high, override: true}\n  - {id: c3, desc: new, override: true}\n' > "$ent_dir/cache/high/capabilities.yml"
+printf 'questions:\n  - {id: q1, type: text, default: high}\n' > "$ent_dir/cache/high/questions.yml"
+printf 'presets:\n  - {id: p1, desc: high}\n' > "$ent_dir/cache/high/presets.yml"
+ent_out="$(ent_lint)" && { echo "ERROR: lint accepted ids redefined without override: true: $ent_out" >&2; exit 1; }
+ent_expect "$ent_out" \
+    "capability 'c1' from low is overridden by high without override: true" \
+    "question 'q1' from low is overridden by high without override: true" \
+    "preset 'p1' from low is overridden by high without override: true" \
+    "[high] capabilities.yml capability 'c3' has override: true but no lower layer defines it"
+[[ "$ent_out" != *"capability 'c2'"* ]] || { echo "ERROR: lint flagged an override: true entry: $ent_out" >&2; exit 1; }
+printf 'capabilities:\n  - {id: c1, desc: high, override: true}\n' > "$ent_dir/cache/high/capabilities.yml"
+printf 'questions:\n  - {id: q1, type: text, default: high, override: true}\n' > "$ent_dir/cache/high/questions.yml"
+printf 'presets:\n  - {id: p1, desc: high, override: true}\n' > "$ent_dir/cache/high/presets.yml"
+ent_out="$(ent_lint)" || { echo "ERROR: lint rejected entries marked override: true: $ent_out" >&2; exit 1; }
+ent_apply >/dev/null
+"$TENON_PY" scripts/tenon_machine.py engine-registry --manifest "$ent_dir/machine.yml" --cache "$ent_dir/cache" --platform Darwin --out "$ent_dir/registry.json"
+"$TENON_PY" -B - "$ent_dir" <<'PY'
+import json, sys
+registry = json.load(open(f"{sys.argv[1]}/registry.json"))["tenon_capability_registry"]
+questions = json.load(open(f"{sys.argv[1]}/layers.json"))["tenon_question_registry"]
+assert registry["c1"]["desc"] == "high" and "override" not in registry["c1"], registry
+assert questions["q1"]["default"] == "high" and "override" not in questions["q1"], questions
+PY
+echo "  ok  lint: a capability, question or preset redefined without override: true, or marked with a stale one, is an error; the merged output carries no override"
+
+ent_stack unknown
+printf 'capabilities:\n  - {id: u1, desc: d, pakages: {brew: x}}\n' > "$ent_dir/cache/high/capabilities.yml"
+printf 'questions:\n  - {id: uq, type: text, defalt: x}\n' > "$ent_dir/cache/high/questions.yml"
+printf 'presets:\n  - {id: up, desc: d, capabilites: []}\n' > "$ent_dir/cache/high/presets.yml"
+ent_out="$(ent_lint)" && { echo "ERROR: lint accepted unknown entry keys: $ent_out" >&2; exit 1; }
+ent_applied="$(ent_apply)" && { echo "ERROR: engine-layers accepted unknown entry keys: $ent_applied" >&2; exit 1; }
+for ent_text in "$ent_out" "$ent_applied"; do
+    ent_expect "$ent_text" \
+        "[high] capability 'u1' has unknown key 'pakages'" \
+        "[high] question 'uq' has unknown key 'defalt'" \
+        "[high] preset 'up' has unknown key 'capabilites'"
+done
+echo "  ok  an unknown key in a capability, question or preset is a lint error and fails engine-layers"
+
+ent_stack dest
+printf 'x\n' > "$ent_dir/cache/low/files/s"
+printf 'questions:\n  - {id: q, type: select, default: first, options: [{value: first, implies: [a]}, {value: second, implies: [b]}]}\n' > "$ent_dir/cache/low/questions.yml"
+printf 'capabilities:\n  - {id: a, desc: a, config: [{src: s, dest: "{{ home_dir }}/.d/x"}]}\n' > "$ent_dir/cache/low/capabilities.yml"
+printf 'capabilities:\n  - {id: b, desc: b, config: [{src: s, dest: "{{ home_dir }}/.d/x"}]}\n' > "$ent_dir/cache/high/capabilities.yml"
+ent_expect "$("$TENON_PY" scripts/tenon_machine.py lint --cache "$ent_dir/cache" --schema-version 3 2>&1)" \
+    "both deploy config to \$HOME/.d/x on Darwin and Linux; fine if they are alternatives"
+ent_out="$(ent_lint)" || { echo "ERROR: lint rejected alternatives with only one active: $ent_out" >&2; exit 1; }
+ent_apply >/dev/null || { echo "ERROR: engine-layers rejected alternatives with only one active" >&2; exit 1; }
+printf 'selected_capabilities:\n  - a\n  - b\n' >> "$ent_dir/machine.yml"
+ent_out="$(ent_lint)" && { echo "ERROR: lint accepted two active capabilities deploying to one dest: $ent_out" >&2; exit 1; }
+ent_expect "$ent_out" "ERROR: [low] capability 'a' and [high] capability 'b' both deploy config to \$HOME/.d/x on Darwin"
+ent_applied="$(ent_apply)" && { echo "ERROR: engine-layers accepted two active capabilities deploying to one dest: $ent_applied" >&2; exit 1; }
+ent_expect "$ent_applied" "two active capabilities deploy to one file" "[low] capability 'a' and [high] capability 'b' both deploy config to \$HOME/.d/x on Darwin"
+printf 'questions: []\n' > "$ent_dir/cache/low/questions.yml"
+printf 'capabilities:\n  - {id: a, desc: a, config: [{src: s, dest: "{{ home_dir }}/.d/x", platform: Darwin}]}\n' > "$ent_dir/cache/low/capabilities.yml"
+printf 'capabilities:\n  - {id: b, desc: b, config: [{src: s, dest: "{{ home_dir }}/.d/x", platform: Linux}]}\n' > "$ent_dir/cache/high/capabilities.yml"
+ent_out="$(ent_lint)" || { echo "ERROR: lint rejected one dest on different platforms: $ent_out" >&2; exit 1; }
+echo "  ok  two capabilities deploying to one rendered dest: a warning in a layer lint, an error in lint and engine-layers only when both are active on the machine"
+
+ent_stack snippet
+printf 'alias a=b\n' > "$ent_dir/cache/low/files/shell/10-a.zsh"
+printf 'alias c=d\n' > "$ent_dir/cache/low/files/shell/20-b.zsh"
+printf 'shell_snippets:\n  - {name: 10-a.zsh, enabled: false}\n' > "$ent_dir/cache/high/vars.yml"
+ent_out="$(ent_lint)" || { echo "ERROR: lint rejected a disabled snippet: $ent_out" >&2; exit 1; }
+ent_apply >/dev/null
+"$TENON_PY" -B - "$ent_dir/layers.json" <<'PY'
+import json, sys
+disabled = json.load(open(sys.argv[1]))["tenon_disabled_snippets"]
+assert disabled == ["10-a.zsh"], disabled
+PY
+ent_explained="$("$TENON_PY" scripts/tenon_machine.py explain snippet:10-a.zsh --manifest "$ent_dir/machine.yml" --cache "$ent_dir/cache" \
+    --layers-script unused --schema-version 3 --platform Darwin --homebrew-prefix /unused)"
+ent_expect "$ent_explained" "* high  vars.yml  disable" "low  files/shell/10-a.zsh  set"
+
+ent_stack snippet-order
+mkdir -p "$ent_dir/cache/high/files/shell"
+printf 'alias e=f\n' > "$ent_dir/cache/high/files/shell/30-c.zsh"
+printf 'shell_snippets:\n  - {name: 30-c.zsh, enabled: false}\n  - {name: 99-none.zsh, enabled: false}\n' > "$ent_dir/cache/low/vars.yml"
+ent_out="$(ent_lint)" && { echo "ERROR: lint accepted a lower layer disabling a higher layer's snippet: $ent_out" >&2; exit 1; }
+ent_expect "$ent_out" \
+    "[low] vars.yml shell_snippets disables '30-c.zsh', but [high] supplies it and ranks higher" \
+    "[low] vars.yml shell_snippets disables '99-none.zsh', which no layer supplies"
+ent_apply >/dev/null
+"$TENON_PY" -B - "$ent_dir/layers.json" <<'PY'
+import json, sys
+disabled = json.load(open(sys.argv[1]))["tenon_disabled_snippets"]
+assert disabled == [], disabled
+PY
+echo "  ok  a shell_snippets tombstone disables a snippet from its own or a lower layer; a lower layer's disable of a higher snippet, or of none, is a lint error and has no effect"
+
 mg_root="$TENON_TMP/migrate"
 mkdir -p "$mg_root"
 cp -R tests/fixtures/migrate-v2/. "$mg_root/"
@@ -490,7 +608,7 @@ merged = json.load(open(sys.argv[1]))["tenon_merged_vars"]
 assert merged == {
     "repositories": [{"folder": "/r/x", "remote": "one"}],
     "zsh_env": {"A": "1", "B": "2"},
-    "opencode_permissions_extra": [
+    "opencode_permissions": [
         {"action": "shell", "resource": "z *", "effect": "allow"},
         {"action": "shell", "resource": "a *", "effect": "deny"}],
     "packages_baseline": {"brew": ["jq", "wget"]},
@@ -523,7 +641,7 @@ done
 "$TENON_PY" -B - "$op_root" <<'PY'
 import json, sys
 def rules(tag):
-    return [rule["resource"] for rule in json.load(open(f"{sys.argv[1]}/{tag}.json"))["tenon_merged_vars"]["opencode_permissions_extra"]]
+    return [rule["resource"] for rule in json.load(open(f"{sys.argv[1]}/{tag}.json"))["tenon_merged_vars"]["opencode_permissions"]]
 assert rules("v3") == ["a *", "z *", "a * --force", "b *"], rules("v3")
 assert rules("v3b") == ["b *", "a *", "z *", "a * --force"], rules("v3b")
 PY
@@ -550,7 +668,7 @@ for sh_phase in 1 2 3; do
     ANSIBLE_ROLES_PATH="$PWD/roles" run_quiet "shell snippet test failed in phase $sh_phase" \
         ansible-playbook tests/shell.yml -e shell_scratch="$sh_scratch" -e shell_phase="$sh_phase"
 done
-echo "  ok  copy, render, gate, a shadowed snippet, a deleted snippet, a missing directory and an old-format name are handled"
+echo "  ok  copy, render, gate, a shadowed snippet, a disabled snippet, a deleted snippet, a missing directory and an old-format name are handled"
 
 # Two roles declaring the SAME directory with DIFFERENT modes is invisible until
 # it ships: one role sets the mode, the other reports drift on it, forever. That
@@ -1429,7 +1547,7 @@ fi
 echo "  ok  malformed YAML reported once"
 
 # Layer order comes from machine.yml: the higher layer's declaration of an id replaces the lower one's,
-# platforms included, and the override is a warning.
+# platforms included, and an override without `override: true` is an error.
 order_out="$(./scripts/tenon-layers lint --cache "$PWD/tests/fixtures/lint-order/cache" --machine tests/fixtures/lint-order/machine.yml 2>&1)" && {
     echo "ERROR: lint accepted a capability that its winning layer leaves offerable nowhere" >&2
     exit 1
@@ -1444,7 +1562,7 @@ done
 unordered_out="$(./scripts/tenon-layers lint --cache "$PWD/tests/fixtures/lint-order/cache" 2>&1)" || true
 [[ "$unordered_out" == *"layer order is unknown"* && "$unordered_out" != *"is overridden by"* && "$unordered_out" != *"offerable on no platform"* ]] \
     || { echo "ERROR: lint without --machine did not say the order is unknown, noted overrides, or judged an ambiguous id's platforms: $unordered_out" >&2; exit 1; }
-echo "  ok  machine.yml orders the layers: winner's platforms, override warnings; without it the order is reported unknown and shared ids skip the platform check"
+echo "  ok  machine.yml orders the layers: winner's platforms, override errors; without it the order is reported unknown and shared ids skip the platform check"
 
 # `tenon explain` and the override report read what the merge recorded, here from the three merge-pin layers.
 pin_explain() {
@@ -1481,15 +1599,10 @@ echo "  ok  explain shows the winner and each overridden definition (capability,
 
 pin_lint_out="$("$TENON_PY" scripts/tenon_machine.py lint --cache tests/fixtures/merge-pin/layers_cache \
     --machine tests/fixtures/merge-pin/machine.yml --schema-version 3 2>&1 || true)"
-for expect in \
-    "warn:  capability 'cap-a' from low is overridden by mid" \
-    "warn:  question 'pin-choice' from low is overridden by high" \
-    "warn:  var 'pin_scalar' from low, mid is overridden by high"
-do
-    [[ "$pin_lint_out" == *"$expect"* ]] || { echo "ERROR: lint did not warn: $expect: $pin_lint_out" >&2; exit 1; }
-done
-[[ "$pin_lint_out" != *"var 'git_global_gitignore_entries'"* && "$pin_lint_out" != *"same priority"* ]] \
-    || { echo "ERROR: lint warned about a set var or found a same-priority conflict in merge-pin: $pin_lint_out" >&2; exit 1; }
+[[ "$pin_lint_out" == *"warn:  var 'pin_scalar' from low, mid is overridden by high"* ]] \
+    || { echo "ERROR: lint did not warn about the scalar override: $pin_lint_out" >&2; exit 1; }
+[[ "$pin_lint_out" != *"var 'git_global_gitignore_entries'"* && "$pin_lint_out" != *"same priority"* && "$pin_lint_out" != *"without override: true"* && "$pin_lint_out" != *"no lower layer"* ]] \
+    || { echo "ERROR: lint warned about a set var, found a same-priority conflict or an override problem in merge-pin: $pin_lint_out" >&2; exit 1; }
 for dated in dated_var:2026-01-31 stamped_var:"2026-01-31 10:20:30"; do
     dated_out="$("$TENON_PY" scripts/tenon_machine.py explain "${dated%%:*}" --json --manifest tests/fixtures/lint-conflict/machine.yml \
         --cache tests/fixtures/lint-conflict/cache --layers-script unused --schema-version 3 --platform Darwin --homebrew-prefix /unused 2>&1)" \
@@ -1509,7 +1622,7 @@ do
 done
 [[ "$conflict_out" != *"question 'same' is defined differently"* ]] \
     || { echo "ERROR: lint reported an identical duplicate as a conflict: $conflict_out" >&2; exit 1; }
-echo "  ok  overrides of ids and scalar vars warn; a same-priority conflict is an error naming both layers and files, an identical duplicate is not"
+echo "  ok  an override of an id without override: true is an error; overrides of scalar vars warn; a same-priority conflict is an error naming both layers and files, an identical duplicate is not"
 
 # An explicit null or false schema_version is refused, by lint and by the sync check alike.
 for version in null false '"3"'; do

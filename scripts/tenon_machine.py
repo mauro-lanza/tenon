@@ -62,6 +62,13 @@ DIRECTIVES = ("override", "locked", "enabled", "order")
 FLAG_DIRECTIVES = DIRECTIVES[:3]
 ORDER_DEFAULT = 1000
 MERGE_ONLY_DIRECTIVES = ("override", "locked", "order")
+# The keys an entry of each layer file may carry; the one allow-list behind lint and apply. `override` is the only directive they take.
+ENTRY_KEYS = {
+    "capability": ("id", "desc", "packages", "extensions", "requires", "platforms", "config", "adopt_if_present", "reminders", "override"),
+    "question": ("id", "type", "desc", "default", "set_var", "set", "validate", "options", "options_from", "override"),
+    "preset": ("id", "desc", "capabilities", "answers", "override"),
+}
+ENTRY_FILES = {"capability": ("capabilities.yml", "capabilities"), "question": ("questions.yml", "questions"), "preset": ("presets.yml", "presets")}
 # Intentionally not bootstrap.sh's old dated header: a fixed text keeps a rewrite of an unchanged declaration a no-op.
 HEADER = """---
 # This machine's declaration, written by tenon. Change it with `tenon layers`, `tenon answer` and `tenon capabilities`.
@@ -111,19 +118,19 @@ class Provenance:
 
 @dataclass(frozen=True)
 class VarType:
-    """How layers' values for one var combine; `shape` is how the roles read the merged registry, `output` the var they read when it is not the registry's own name."""
+    """How layers' values for one var combine; `shape` is how the roles read the merged registry."""
     kind: str
     key: tuple[str, ...] = ()
     fields: tuple[str, ...] = ()
     optional: tuple[str, ...] = ()
     shape: str = "list"
-    output: str = ""
 
 
 # The merge type of every list or dict var, declared once; "Merge types" in docs/architecture.md. Scalars need no entry.
 VAR_TYPES: dict[str, VarType] = {
     "repositories": VarType("registry", ("folder",), ("remote", "branch", "active", "post_clone")),
     "shell_config_files": VarType("registry", ("key",), ("dest", "backup")),
+    "shell_snippets": VarType("registry", ("name",)),
     "macos_defaults": VarType("ordered-registry", ("domain", "key", "host"), ("type", "value", "notify"), optional=("host",)),
     "macos_conditional_defaults": VarType("registry", ("app",), ("defaults",)),
     "scheduled_agents": VarType("registry", ("label",), ("program", "args", "hour", "minute", "keep_alive", "requires_capability")),
@@ -137,8 +144,8 @@ VAR_TYPES: dict[str, VarType] = {
     "git_global_gitignore_entries": VarType("set"),
     "zsh_plugins": VarType("ordered-registry", ("path",), shape="paths"),
     "zsh_path_prepend": VarType("ordered-registry", ("path",), shape="paths"),
-    "opencode_permissions": VarType("ordered-registry", ("action", "resource"), ("effect",), output="opencode_permissions_extra"),
-    "orchestrator_permissions": VarType("ordered-registry", ("action", "resource"), ("effect",), output="orchestrator_permissions_extra"),
+    "opencode_permissions": VarType("ordered-registry", ("action", "resource"), ("effect",)),
+    "orchestrator_permissions": VarType("ordered-registry", ("action", "resource"), ("effect",)),
     "zsh_env": VarType("registry", ("name",), ("value",), shape="map"),
     "git_config_sections": VarType("registry", ("section", "option"), ("value",), shape="nested"),
     "editors": VarType("registry", ("id",), ("label", "git_editor", "editor_command", "capability"), shape="editors"),
@@ -146,7 +153,7 @@ VAR_TYPES: dict[str, VarType] = {
 # Registries a question's `options_from:` may name: each enabled entry is an option (value `id`, desc `label`, implying `capability`).
 OPTION_SOURCES = ("editors",)
 # Schema 2 names of registered vars; a schema 3 file using one is a finding.
-RENAMED_VARS = {vt.output: var for var, vt in VAR_TYPES.items() if vt.output}
+RENAMED_VARS = {"opencode_permissions_extra": "opencode_permissions", "orchestrator_permissions_extra": "orchestrator_permissions"}
 # Schema 2 vars an `editors` entry now carries; a schema 3 file setting one is a finding.
 REMOVED_EDITOR_VARS = ("git_editor", "editor_command")
 
@@ -367,7 +374,26 @@ def merge_entries(layers: list[tuple[str, list[Any]]], file: str) -> dict[str, l
 
 
 def winning_entries(definitions: dict[str, list[Definition]]) -> list[dict[str, Any]]:
-    return [{**declared[-1].value, "id": id_, "layer": declared[-1].layer} for id_, declared in definitions.items()]
+    return [{**{k: v for k, v in declared[-1].value.items() if k != "override"}, "id": id_, "layer": declared[-1].layer} for id_, declared in definitions.items()]
+
+
+def unknown_entry_keys(kind: str, layer: str, entries: list[Any]) -> list[str]:
+    """One message per key of a `kind` entry that the layer interface does not define; a typo would otherwise be a silent no-op."""
+    return [
+        f"[{layer}] {kind} '{entry.get('id')}' has unknown key '{key}' (allowed: {', '.join(ENTRY_KEYS[kind])})"
+        for entry in entries if isinstance(entry, dict)
+        for key in entry if key not in ENTRY_KEYS[kind] and not (kind == "capability" and key in REMOVED_CAPABILITY_KEYS)
+    ]
+
+
+def layer_unknown_keys(layers: list[Path]) -> list[str]:
+    """`unknown_entry_keys` over the capabilities, questions and presets of every layer."""
+    return [
+        message
+        for kind, (filename, key) in ENTRY_FILES.items()
+        for name, entries in layer_entries(layers, filename, key, strict=True)
+        for message in unknown_entry_keys(kind, name, entries)
+    ]
 
 
 def layer_entries(layers: list[Path], filename: str, key: str, strict: bool) -> list[tuple[str, list[Any]]]:
@@ -817,7 +843,7 @@ def project_var(var: str, vt: VarType, fold: VarFold) -> dict[str, Any]:
         return {"git_editor": lookup("git_editor"), "editor_command": lookup("editor_command")} if entries else {}
     else:
         projected = entries
-    return {vt.output or var: projected}
+    return {var: projected}
 
 
 def var_action(current: dict[str, Any], key: str, value: Any) -> str:
@@ -948,24 +974,89 @@ def unofferable_capabilities(manifest: Path, cache: Path, platform: str) -> set[
     return unoffered(declared_capabilities(manifest, cache, platform)[1], platform)
 
 
+def config_dest_conflicts(capabilities: list[dict[str, Any]], managers: dict[str, tuple[str, ...]], platform: str | None, active: set[str] | None) -> list[str]:
+    """One message per rendered `config:` dest that two of `capabilities` deploy to on one platform (`platform`, else any): only one file can be there, so the later deploy would silently win.
+
+    `active` limits it to those ids; `capabilities` carry their winning `layer`, lowest layer first.
+    """
+    deploys: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for c in capabilities:
+        if active is not None and c["id"] not in active:
+            continue
+        for entry in mapping_entries(c, "config"):
+            if isinstance(entry.get("dest"), str):
+                rendered = HOMEBREW_PREFIX.sub("$HOMEBREW_PREFIX", HOME_DIR.sub("$HOME", entry["dest"]))
+                for where in [entry["platform"]] if isinstance(entry.get("platform"), str) and entry["platform"] in managers else capability_platforms(c, managers):
+                    if platform in (None, where):
+                        deploys.setdefault((rendered, where), []).append(c)
+    conflicts: dict[tuple[str, str], list[str]] = {}
+    for (dest, where), found in deploys.items():
+        owners = {c["id"]: c for c in found}
+        if len(owners) > 1:
+            who = " and ".join(f"[{c['layer']}] capability '{c['id']}'" for c in owners.values())
+            conflicts.setdefault((dest, who), []).append(where)
+    return [f"{who} both deploy config to {dest} on {' and '.join(where)}" for (dest, who), where in conflicts.items()]
+
+
+def implied_capabilities(questions: list[dict[str, Any]], answers: dict[str, str]) -> set[str]:
+    """The capabilities the options chosen in `questions` (options already derived) imply, by the stored answer or else the default."""
+    found: set[str] = set()
+    for q in questions:
+        if q.get("type") == "select":
+            value = text(answers.get(q["id"], q.get("default")))
+            found |= {c for o in q.get("options") or [] if isinstance(o, dict) and text(o.get("value")) == value for c in o.get("implies") or []}
+    return found
+
+
+def snippet_disables(layers: list[Path], entry_definitions: dict[str, list[Definition]]) -> tuple[list[str], list[str]]:
+    """The snippet names a `shell_snippets` tombstone disables, and a problem for each that does nothing; `layers` lowest first.
+
+    A tombstone disables a snippet whose winning file comes from its own or a lower layer; one naming a snippet no layer supplies, or one a higher layer supplies, is a problem.
+    """
+    order = [layer.name for layer in layers]
+    sources = merge_sources(layers)
+    disabled: list[str] = []
+    problems: list[str] = []
+    for key, found in sorted(entry_definitions.items()):
+        if not key.startswith("shell_snippets[") or found[-1].value.get("enabled") is not False:
+            continue
+        name, tombstone = key.removeprefix("shell_snippets[").removesuffix("]"), found[-1]
+        supplied = sources.get(f"snippet:{name}")
+        if supplied is None:
+            problems.append(f"[{tombstone.layer}] {tombstone.file} shell_snippets disables '{name}', which no layer supplies")
+        elif order.index(supplied[-1].layer) > order.index(tombstone.layer):
+            problems.append(f"[{tombstone.layer}] {tombstone.file} shell_snippets disables '{name}', but [{supplied[-1].layer}] supplies it and ranks higher")
+        else:
+            disabled.append(name)
+    return disabled, problems
+
+
 def engine_layers(args: argparse.Namespace) -> None:
     """Write the vars file the engine's core role loads: the layers in merge order, their merged vars and the question registry, Jinja untouched; print the scalar overrides."""
-    layers = layers_by_priority(load_machine(args.manifest).layers)
+    machine = load_machine(args.manifest)
+    layers = layers_by_priority(machine.layers)
     directories = [args.cache / layer.name for layer in layers]
     result = layer_vars(directories, {layer.name: layer.priority for layer in layers}, args.platform, args.schema_version, args.manifest)
-    shape_errors = [finding.message for finding in result.findings if not finding.needs_order]
+    shape_errors = [finding.message for finding in result.findings if not finding.needs_order] + layer_unknown_keys(directories)
     if shape_errors:
-        raise MachineError("a layer's vars are malformed:\n  " + "\n  ".join(shape_errors))
+        raise MachineError("a layer is malformed:\n  " + "\n  ".join(shape_errors))
     merged_vars, notes = result.merged, result.notes
     questions, question_definitions = question_registry(directories)
+    capabilities, platforms_of = declared_capabilities(args.manifest, args.cache, args.platform)
     problems = select_problems([{**q, "layer": question_definitions[id_][-1].layer} for id_, q in questions.items()], result.option_sources, result.entry_definitions,
-                               unofferable_capabilities(args.manifest, args.cache, args.platform), args.platform, load_machine(args.manifest).answers)
+                               unoffered(platforms_of, args.platform), args.platform, machine.answers)
     if problems:
         raise MachineError("a select question's default or answer is not offered:\n  " + "\n  ".join(problems))
+    derived = [derive_options(q, result.option_sources) for q in questions.values()]
+    active = set(machine.selected_capabilities) | implied_capabilities(derived, machine.answers)
+    clashes = config_dest_conflicts(sorted(capabilities, key=lambda c: directories.index(args.cache / c["layer"])), {args.platform: platform_managers()[args.platform]}, args.platform, active)
+    if clashes:
+        raise MachineError("two active capabilities deploy to one file:\n  " + "\n  ".join(clashes))
     document = {
         "tenon_active_layers": [layer_entry(layer) for layer in layers],
         "tenon_merged_vars": merged_vars,
-        "tenon_question_registry": {id_: derive_options(q, result.option_sources) for id_, q in questions.items()},
+        "tenon_disabled_snippets": sorted(snippet_disables(directories, result.entry_definitions)[0]),
+        "tenon_question_registry": dict(zip(questions, derived)),
     }
     args.out.write_text(json.dumps(document, default=str), encoding="utf-8")
     print("\n".join(notes))
@@ -1283,6 +1374,9 @@ def check_lint_layer(layer: LintLayer, layers: list[LintLayer], capability_ids: 
     def resolves(key: Any) -> bool:
         return any((other.path / "files" / str(key)).exists() or (other.path / "templates" / f"{key}.j2").exists() for other in layers)
 
+    for kind, entries in (("capability", capabilities), ("question", layer.questions), ("preset", layer.presets)):
+        for message in unknown_entry_keys(kind, name, entries):
+            report.error(message)
     for c in capabilities:
         required = c.get("requires")
         if required and not isinstance(required, str):
@@ -1359,7 +1453,7 @@ def check_lint_layer(layer: LintLayer, layers: list[LintLayer], capability_ids: 
 
 
 def check_overrides(layers: list[LintLayer], platforms: dict[str, tuple[str, ...]], report: LintReport) -> None:
-    """Overriding an id or scalar var is how layers combine, so it is a warning; two layers of one priority defining it differently is an error. `layers` run from lowest to highest priority."""
+    """Overriding a scalar var is how layers combine, so it is a warning; two layers of one priority defining it differently is an error, as is an id or registry entry redefined without `override: true` (or marked with a stale one). `layers` run from lowest to highest priority."""
     priorities = {layer.name: layer.priority for layer in layers}
     findings: dict[str, bool] = {}
 
@@ -1371,9 +1465,21 @@ def check_overrides(layers: list[LintLayer], platforms: dict[str, tuple[str, ...
         if overridden:
             findings.setdefault(f"{kind} '{key}' from {', '.join(overridden)} is overridden by {found[-1].layer}", False)
 
-    for kind, file, attribute in (("capability", "capabilities.yml", "capabilities"), ("question", "questions.yml", "questions"), ("preset", "presets.yml", "presets")):
+    def judge_entries(kind: str, key: str, found: list[Definition]) -> None:
+        for index, higher in enumerate(found):
+            lower = [d for d in found[:index] if d.layer != higher.layer]
+            if not lower:
+                if higher.value.get("override") is True:
+                    findings[f"[{higher.layer}] {higher.file} {kind} '{key}' has override: true but no lower layer defines it"] = True
+            elif {k: v for k, v in lower[-1].value.items() if k != "override"} != {k: v for k, v in higher.value.items() if k != "override"}:
+                if priorities[lower[-1].layer] == priorities[higher.layer]:
+                    findings[f"{kind} '{key}' is defined differently at the same priority by {lower[-1].layer} ({lower[-1].file}) and {higher.layer} ({higher.file})"] = True
+                elif higher.value.get("override") is not True:
+                    findings[f"{kind} '{key}' from {lower[-1].layer} is overridden by {higher.layer} without override: true"] = True
+
+    for kind, (file, attribute) in ENTRY_FILES.items():
         for key, found in merge_entries([(layer.name, getattr(layer, attribute)) for layer in reversed(layers)], file).items():
-            judge(kind, key, found)
+            judge_entries(kind, key, found)
     for platform in platforms:
         result = merge_var_files(platform_var_files(layers, platform))
         for key, found in result.definitions.items():
@@ -1429,6 +1535,30 @@ def check_offerable(layers: list[LintLayer], platforms: dict[str, tuple[str, ...
                     report.error(f"[{layer.name}] preset selects capability '{capability}', which is offerable on no platform")
 
 
+def check_config_dests(layers: list[LintLayer], platforms: dict[str, tuple[str, ...]], machine: Machine | None, report: LintReport) -> None:
+    """Two capabilities deploying config to one dest: an error when both are active on the machine (selected or implied) on a platform, else a warning, as they may be alternatives behind one question.
+
+    Judged on the winning declaration of each id, and without a machine (so no layer order) only on ids one layer declares.
+    """
+    declared_in = Counter(str(c["id"]) for layer in layers for c in layer.capabilities if c.get("id"))
+    names = [layer.name for layer in layers]
+    winners = sorted(
+        (c for c in winning_entries(merge_entries([(layer.name, layer.capabilities) for layer in reversed(layers)], "capabilities.yml"))
+         if capability_shape_problem(c) is None and (machine is not None or declared_in[c["id"]] == 1)),
+        key=lambda c: names.index(c["layer"]),
+    )
+    if machine is None:
+        for message in config_dest_conflicts(winners, platforms, None, None):
+            report.warn(f"{message}; fine if they are alternatives, an error once a machine has both active")
+        return
+    questions = winning_entries(merge_entries([(layer.name, layer.questions) for layer in reversed(layers)], "questions.yml"))
+    for platform in platforms:
+        options = merge_var_files(platform_var_files(layers, platform)).option_sources
+        active = set(machine.selected_capabilities) | implied_capabilities([derive_options(q, options) for q in questions], machine.answers)
+        for message in config_dest_conflicts(winners, platforms, platform, active):
+            report.error(message)
+
+
 def lint(args: argparse.Namespace) -> None:
     """Check that capabilities, questions and presets resolve against each other, as `tenon-layers lint` reports.
 
@@ -1473,16 +1603,22 @@ def lint(args: argparse.Namespace) -> None:
     if ordered:
         check_overrides(layers, platforms, report)
     check_offerable(layers, platforms, ordered, report)
+    check_config_dests(layers, platforms, load_machine(args.machine) if ordered else None, report)
     if ordered or args.layer is not None:
         lint_answers = load_machine(args.machine).answers if ordered else {}
         winners = winning_entries(merge_entries([(layer.name, layer.questions) for layer in reversed(layers)], "questions.yml"))
         capabilities = [c for c in winning_entries(merge_entries([(layer.name, layer.capabilities) for layer in reversed(layers)], "capabilities.yml")) if capability_shape_problem(c) is None]
         offered = narrow_by_requires({c["id"]: capability_platforms(c, platforms) for c in capabilities}, {c["id"]: c.get("requires") for c in capabilities})
+        snippet_problems: dict[str, None] = {}
         for platform in platforms:
             result = merge_var_files(platform_var_files(layers, platform))
             hidden = unoffered(offered, platform)
             for problem in dict.fromkeys(select_problems(winners, result.option_sources, result.entry_definitions, hidden, platform, lint_answers)):
                 report.error(problem)
+            for problem in snippet_disables([layer.path for layer in layers], result.entry_definitions)[1]:
+                snippet_problems[problem] = None
+        for problem in snippet_problems:
+            report.error(problem)
 
     in_a_preset = {capability for layer in layers for preset in layer.presets for capability in strings(preset.get("capabilities"))}
     uncovered = sorted(set(capability_ids) - in_a_preset)
@@ -1634,12 +1770,20 @@ def provenance(layers: list[Path], priorities: dict[str, int], platform: str, sc
         "question": question_registry(layers)[1],
         "preset": merge_entries(layer_entries(layers[::-1], "presets.yml", "presets", strict=True), "presets.yml"),
     }
+    order = {layer.name: index for index, layer in enumerate(layers)}
+
+    def snippet_definitions(key: str, found: list[Definition]) -> list[Definition]:
+        """A snippet's files and its `shell_snippets` entries together, by layer order; a layer's file comes before its own entry."""
+        entry = merged_vars.entry_definitions.get(f"shell_snippets[{key.removeprefix('snippet:')}]", []) if key.startswith("snippet:") else []
+        return sorted([*found, *entry], key=lambda definition: order[definition.layer])
+
     return [Provenance("var", key, merged_vars.values[key], found) for key, found in merged_vars.definitions.items()] + [
         Provenance("entry", key, found[-1].value, found) for key, found in merged_vars.entry_definitions.items()
     ] + [
         Provenance(kind, id_, found[-1].value, found) for kind, declared in entries.items() for id_, found in declared.items()
     ] + [
-        Provenance(key.split(":")[0], key, found[-1].value, found) for key, found in merge_sources(layers).items()
+        Provenance(key.split(":")[0], key, found[-1].value, found)
+        for key, sourced in merge_sources(layers).items() for found in [snippet_definitions(key, sourced)]
     ]
 
 

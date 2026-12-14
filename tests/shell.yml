@@ -119,6 +119,7 @@
         name: shell
       vars:
         tenon_active_capabilities: "{{ ['nope'] if shell_phase | int == 2 else [] }}"
+        tenon_disabled_snippets: "{{ ['20-tpl.zsh'] if shell_phase | int == 2 else [] }}"
 
     - name: Read back what was deployed
       ansible.builtin.find:
@@ -136,7 +137,7 @@
       ansible.builtin.slurp:
         src: "{{ _zsh }}/20-tpl.zsh"
       register: rendered
-      when: shell_phase | int < 3
+      when: shell_phase | int == 1
 
     - name: Read the shadowed snippet
       ansible.builtin.slurp:
@@ -155,14 +156,14 @@
           - (manifest.content | b64decode).splitlines() | map('basename') | sort | list == ['10-plain.zsh', '20-tpl.zsh', '40-shadow.zsh']
       when: shell_phase | int == 1
 
-    - name: Assert phase 2 (deleted snippet reaped, gate open, lower layer's snippet surfaces)
+    - name: Assert phase 2 (deleted snippet reaped, gate open, lower layer's snippet surfaces, disabled snippet reaped)
       vars:
         names: "{{ deployed.files | map(attribute='path') | map('basename') | sort | list }}"
       ansible.builtin.assert:
         that:
-          - names == ['20-tpl.zsh', '30-gated.zsh', '40-shadow.zsh', 'user.zsh']
+          - names == ['30-gated.zsh', '40-shadow.zsh', 'user.zsh']
           - (shadow.content | b64decode) == "alias s=alpha\n"
-          - (manifest.content | b64decode).splitlines() | map('basename') | sort | list == ['20-tpl.zsh', '30-gated.zsh', '40-shadow.zsh']
+          - (manifest.content | b64decode).splitlines() | map('basename') | sort | list == ['30-gated.zsh', '40-shadow.zsh']
       when: shell_phase | int == 2
 
     - name: Assert phase 3, no snippets, all reaped, empty manifest
