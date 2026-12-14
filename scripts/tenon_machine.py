@@ -6,6 +6,7 @@ Output is JSON on stdout; an error is a message on stderr and a non-zero exit (6
 """
 
 import argparse
+import difflib
 import hashlib
 import json
 import os
@@ -60,6 +61,7 @@ VALIDATABLE_TYPES = ("text", "path")
 LAYER_SCHEMA_MIN = 2
 DIRECTIVES = ("override", "locked", "enabled", "order")
 FLAG_DIRECTIVES = DIRECTIVES[:3]
+ORDER_DEFAULT = 1000
 MERGE_ONLY_DIRECTIVES = ("override", "locked", "order")
 # Intentionally not bootstrap.sh's old dated header: a fixed text keeps a rewrite of an unchanged declaration a no-op.
 HEADER = """---
@@ -626,6 +628,83 @@ def v2_to_v3_vars(data: dict[str, Any]) -> dict[str, Any]:
     return converted
 
 
+def migrate_vars(data: dict[str, Any]) -> dict[str, Any]:
+    """A schema 2 vars document as the schema 3 document that merges to the same values: keyed entries and sorted sets."""
+    converted = v2_to_v3_vars(data)
+    for var, value in converted.items():
+        vt = VAR_TYPES.get(var)
+        if vt is None:
+            continue
+        if vt.kind == "set" and isinstance(value, list) and all(isinstance(item, (str, int, float)) and not isinstance(item, bool) for item in value):
+            converted[var] = sorted(dict.fromkeys(value), key=str)
+        elif vt.kind == "set-map" and isinstance(value, dict) and all(isinstance(items, list) and all(isinstance(item, (str, int, float)) and not isinstance(item, bool) for item in items) for items in value.values()):
+            converted[var] = {manager: sorted(dict.fromkeys(items), key=str) for manager, items in value.items()}
+    return converted
+
+
+def migrate_layer(layer: Path) -> dict[Path, str]:
+    """The new text of each file a schema 2 layer needs changed to be schema 3; empty when the layer is already schema 3."""
+    manifest = layer / "layer.yml"
+    if not manifest.is_file():
+        raise MachineError(f"No layer.yml in {layer}")
+    document = read_layer_document(manifest, layer.name)
+    version = declared_schema(document)
+    if version == 3:
+        return {}
+    if version != 2:
+        raise MachineError(f"Layer '{layer.name}' has schema_version {json.dumps(version)}; migrate converts schema 2 only")
+    changed = {manifest: yaml.safe_dump({**document, "schema_version": 3}, sort_keys=False, allow_unicode=True, width=1000)}
+    for relative in ("vars.yml", *(f"vars/{path.name}" for path in sorted((layer / "vars").glob("*.yml")))):
+        path = layer / relative
+        if not path.is_file():
+            continue
+        incoming = read_layer_document(path, layer.name)
+        if incoming is None:
+            continue
+        if not isinstance(incoming, dict):
+            raise MachineError(f"Layer '{layer.name}' has a malformed {relative}: it must be a mapping of variables")
+        changed[path] = yaml.safe_dump(migrate_vars(incoming), sort_keys=False, allow_unicode=True, width=1000)
+    return changed
+
+
+def migrate(args: argparse.Namespace) -> None:
+    """Print a diff of the schema 3 rewrite of a schema 2 layer, or with --write apply it."""
+    if not args.layer.is_dir():
+        raise MachineError(f"No such layer directory: {args.layer}")
+    layer = args.layer.resolve()
+    changed = migrate_layer(layer)
+    if not changed:
+        print(f"{layer.name} is already schema 3; nothing to do")
+        return
+    if args.write:
+        relatives = [str(path.relative_to(layer)) for path in changed]
+        try:
+            dirty = subprocess.run(["git", "status", "--porcelain", "--", *relatives], cwd=layer, capture_output=True, text=True)
+        except FileNotFoundError:
+            dirty = None
+        if dirty is not None and dirty.returncode == 0 and dirty.stdout.strip():
+            raise MachineError(f"{layer} has uncommitted changes in files migrate would rewrite; commit or stash them first:\n{dirty.stdout.rstrip()}")
+    lossy: list[str] = []
+    rewrites: list[tuple[Path, str]] = []
+    for path, text in changed.items():
+        old = path.read_text(encoding="utf-8")
+        if text == old:
+            continue
+        if re.search(r"(^|\s)#", old, re.MULTILINE):
+            lossy.append(str(path.relative_to(layer)))
+        if args.write:
+            rewrites.append((path, text))
+        else:
+            sys.stdout.writelines(difflib.unified_diff(old.splitlines(True), text.splitlines(True), f"a/{path.relative_to(layer)}", f"b/{path.relative_to(layer)}"))
+    # layer.yml goes last: a failure part-way leaves it at schema 2, so a rerun redoes the migration.
+    for path, text in sorted(rewrites, key=lambda item: item[0].name == "layer.yml"):
+        temporary = path.with_name(f".{path.name}.migrate")
+        temporary.write_text(text, encoding="utf-8")
+        os.replace(temporary, path)
+    if lossy:
+        print(f"{'Rewrote' if args.write else 'Writing would rewrite'} these files without their comments: {', '.join(lossy)}")
+
+
 def entry_display(vt: VarType, entry: dict[str, Any]) -> str:
     return ":".join(str(entry[field_name]) for field_name in vt.key if entry.get(field_name) is not None)
 
@@ -727,8 +806,8 @@ def project_var(var: str, vt: VarType, fold: VarFold) -> dict[str, Any]:
 
     def order_of(slot: VarSlot) -> tuple[Any, ...]:
         order = slot.entry.get("order")
-        number = 0 if isinstance(order, bool) or not isinstance(order, (int, float)) else order
-        return (number, (0, slot.position) if slot.file.schema < 3 else (1, slot.display))
+        number = ORDER_DEFAULT if isinstance(order, bool) or not isinstance(order, (int, float)) else order
+        return (number, slot.position)
 
     live = [slot for slot in fold.slots.values() if slot.entry.get("enabled") is not False]
     if vt.kind == "ordered-registry":
@@ -1955,6 +2034,10 @@ def main() -> None:
     check.add_argument("--machine", type=Path, help="machine.yml: orders the cache's layers and has its selections checked")
     check.add_argument("--schema-version", type=int, required=True)
     check.set_defaults(run=lint)
+    migrating = commands.add_parser("migrate", help="rewrite a schema 2 layer as schema 3 (diff without --write)")
+    migrating.add_argument("--layer", type=Path, required=True)
+    migrating.add_argument("--write", action="store_true")
+    migrating.set_defaults(run=migrate)
 
     environment = ArgumentParser(add_help=False, parents=[manifest_only])
     environment.add_argument("--cache", type=Path, required=True)

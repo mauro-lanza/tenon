@@ -383,9 +383,9 @@ assert merged == {
     "repositories": [{"folder": "/r/two", "remote": "git@x:two-fork.git"}, {"folder": "/r/three", "remote": "git@x:three-legacy.git"}],
     "zsh_env": {"A": "9", "B": "2"},
     "opencode_permissions_extra": [
-        {"action": "shell", "resource": "make *", "effect": "allow"},
         {"action": "shell", "resource": "git push *", "effect": "ask"},
-        {"action": "shell", "resource": "rm *", "effect": "deny"}],
+        {"action": "shell", "resource": "rm *", "effect": "deny"},
+        {"action": "shell", "resource": "make *", "effect": "allow"}],
     "packages_baseline": {"brew": ["wget", "jq", "curl"]},
     "zsh_plugins": ["/p/first.zsh", "/p/auto.zsh", "/p/syntax.zsh"],
     "git_config_sections": {"pull": {"rebase": "true", "ff": "only"}},
@@ -471,6 +471,80 @@ v2_dup_out="$("$TENON_PY" scripts/tenon_machine.py lint --layer tests/fixtures/m
 [[ "$v2_dup_out" == *"warn:  [dup-v2] vars.yml repositories '/r/x' is declared twice in this file"* && "$v2_dup_out" == *"macos_defaults 'NSGlobalDomain:K'"* ]] \
     || { echo "ERROR: lint did not warn about v2 duplicate keys: $v2_dup_out" >&2; exit 1; }
 echo "  ok  a duplicate registry key in one v2 file warns, naming both entries"
+
+mg_root="$TENON_TMP/migrate"
+mkdir -p "$mg_root/v2" "$mg_root/v3"
+cp -R tests/fixtures/merge-pin/layers_cache/. "$mg_root/v2/"
+# The fixture's deliberately unregistered and null vars are schema 3 errors that no migration can fix; drop them from the scratch copy.
+"$TENON_PY" -B - "$mg_root/v2" <<'PY'
+import sys
+from pathlib import Path
+import yaml
+sys.path.insert(0, "scripts")
+from tenon_machine import RENAMED_VARS, VAR_TYPES
+for path in Path(sys.argv[1]).glob("*/vars*/*.yml"), Path(sys.argv[1]).glob("*/vars.yml"):
+    for file in path:
+        data = yaml.safe_load(file.read_text()) or {}
+        kept = {k: v for k, v in data.items() if v is not None and (k in VAR_TYPES or k in RENAMED_VARS or not isinstance(v, (list, dict)))}
+        file.write_text(yaml.safe_dump(kept, sort_keys=False))
+PY
+cp -R "$mg_root/v2/." "$mg_root/v3/"
+for mg_layer in "$mg_root"/v3/*/; do
+    ./scripts/tenon-layers migrate --layer "$mg_layer" --write >/dev/null
+    mg_again="$(./scripts/tenon-layers migrate --layer "$mg_layer" --write)"
+    [[ "$mg_again" == *"already schema 3"* ]] || { echo "ERROR: migrate is not idempotent on $mg_layer: $mg_again" >&2; exit 1; }
+done
+for mg_platform in Darwin Linux; do
+    for mg_tag in v2 v3; do
+        "$TENON_PY" scripts/tenon_machine.py engine-layers --manifest tests/fixtures/merge-pin/machine.yml --cache "$mg_root/$mg_tag" \
+            --platform "$mg_platform" --schema-version 3 --out "$mg_root/$mg_tag-$mg_platform.json" >/dev/null
+    done
+done
+"$TENON_PY" -B - "$mg_root" <<'PY'
+import json, sys
+sys.path.insert(0, "scripts")
+from tenon_machine import VAR_TYPES
+for platform in ("Darwin", "Linux"):
+    v2, v3 = (json.load(open(f"{sys.argv[1]}/{tag}-{platform}.json")) for tag in ("v2", "v3"))
+    for document in (v2, v3):
+        for var, value in document["tenon_merged_vars"].items():
+            kind = VAR_TYPES[var].kind if var in VAR_TYPES else ""
+            if kind == "set":
+                document["tenon_merged_vars"][var] = sorted(value, key=str)
+            elif kind == "set-map":
+                document["tenon_merged_vars"][var] = {name: sorted(items, key=str) for name, items in value.items()}
+    assert v2 == v3, platform
+PY
+echo "  ok  migrate turns the merge-pin layers into schema 3: same merged vars (sets sorted), a second run changes nothing"
+
+# Ordered registries sort by (order, declaration across layers); migrate adds no order, and `order: 500` places an entry first.
+op_root="$TENON_TMP/order"
+mkdir -p "$op_root/v2/pub" "$op_root/v2/wk"
+printf -- '---\nlayers:\n  - {name: pub, repo: "git@github.com:e/pub.git", priority: 10}\n  - {name: wk, repo: "git@github.com:e/wk.git", priority: 30}\n' > "$op_root/machine.yml"
+printf 'name: pub\nschema_version: 2\n' > "$op_root/v2/pub/layer.yml"
+printf 'name: wk\nschema_version: 2\n' > "$op_root/v2/wk/layer.yml"
+printf 'opencode_permissions_extra:\n  - {action: shell, resource: "a *", effect: allow}\n  - {action: shell, resource: "z *", effect: allow}\n' > "$op_root/v2/pub/vars.yml"
+printf 'opencode_permissions_extra:\n  - {action: shell, resource: "a * --force", effect: deny}\n  - {action: shell, resource: "b *", effect: deny}\n' > "$op_root/v2/wk/vars.yml"
+cp -R "$op_root/v2" "$op_root/v3"
+for op_layer in pub wk; do ./scripts/tenon-layers migrate --layer "$op_root/v3/$op_layer" --write >/dev/null; done
+mkdir -p "$op_root/v3b"
+cp -R "$op_root/v3/." "$op_root/v3b/"
+printf 'schema_version: 3\nname: wk\n' > "$op_root/v3b/wk/layer.yml"
+printf 'opencode_permissions:\n  - {action: shell, resource: "a * --force", effect: deny}\n  - {action: shell, resource: "b *", effect: deny, order: 500}\n' > "$op_root/v3b/wk/vars.yml"
+for op_tag in v2 v3 v3b; do
+    "$TENON_PY" scripts/tenon_machine.py engine-layers --manifest "$op_root/machine.yml" --cache "$op_root/$op_tag" \
+        --platform Darwin --schema-version 3 --out "$op_root/$op_tag.json" >/dev/null
+done
+"$TENON_PY" -B - "$op_root" <<'PY'
+import json, sys
+def rules(tag):
+    return [rule["resource"] for rule in json.load(open(f"{sys.argv[1]}/{tag}.json"))["tenon_merged_vars"]["opencode_permissions_extra"]]
+before = ["a *", "z *", "a * --force", "b *"]
+assert rules("v2") == before, rules("v2")
+assert rules("v3") == before, rules("v3")
+assert rules("v3b") == ["b *", "a *", "z *", "a * --force"], rules("v3b")
+PY
+echo "  ok  unordered entries keep the v2 append order across migrate; order: 500 in a higher layer sorts first"
 }
 
 section_contract() {
