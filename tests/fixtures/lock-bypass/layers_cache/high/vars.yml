@@ -1,0 +1,2 @@
+repositories:
+  - {folder: /r/a, remote: a2, override: true}

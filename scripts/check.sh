@@ -364,6 +364,28 @@ if ! mp_diff="$(diff -u tests/fixtures/merge-pin/expected.json "$mp_root/got.jso
     return 1
 fi
 echo "  ok  merge output matches tests/fixtures/merge-pin/expected.json"
+
+lb_dir="$(mktemp -d "$TENON_TMP/lock-bypass.XXXXXX")"
+ANSIBLE_ROLES_PATH="$PWD/roles" TENON_RUN_MODE=check TENON_RUN_PARTIAL=0 TENON_RUN_ID=lock-bypass-1 \
+    TENON_STATE_FILE="$lb_dir/last-run.json" TENON_HISTORY_FILE="$lb_dir/history.jsonl" \
+    ansible-playbook tests/lock-bypass.yml --check -e lock_home="$lb_dir/home" > "$lb_dir/play.txt" 2>&1 || {
+    cat "$lb_dir/play.txt" >&2
+    echo "ERROR: the --check play over a lock bypass failed" >&2
+    return 1
+}
+"$TENON_PY" scripts/tenon_runstate.py status --last-run "$lb_dir/last-run.json" --manifest "$lb_dir/none" --progress "$lb_dir/none" --lock "$lb_dir/none" \
+    --last-success "$lb_dir/none" --upgrade-success "$lb_dir/none" --stale-after-days 3 > "$lb_dir/status.txt"
+cs_py "$lb_dir" <<'PYEOF'
+play = open(os.path.join(d, "play.txt")).read()
+report = play.split("Report locks a higher layer or an answer bypassed", 1)[1].split("TASK [", 1)[0].split("\n", 1)[1]
+assert report.startswith("ok: [localhost]") and "changed:" not in report, report
+assert "repositories[/r/a]" in report and "low locked" in report, report
+last = load("last-run.json")
+assert last["mode"] == "check" and last["merge"]["lock_bypass"] == ["repositories[/r/a]"], last
+assert all("Report locks" not in e["task"] for e in last["changed"]), last["changed"]
+assert "Locks bypassed: 1" in open(os.path.join(d, "status.txt")).read()
+print("  ok  --check play over a lock bypass: report task ok, last-run.json merge.lock_bypass, status shows Locks bypassed: 1")
+PYEOF
 }
 
 # Schema 3 semantics over tests/fixtures/merge-v3: `ok` is a stack that merges cleanly, `bad` trips every lint rule.
@@ -470,7 +492,7 @@ echo "  ok  engine-layers fails on each shape error and applies with only adviso
 # Lock bypasses reach the history summary and status: a higher layer's override, and an answer that changes a locked var.
 v3_stack bypass "$(printf 'ai_model: m')" >/dev/null
 bypass_question() {
-    printf -- 'questions:\n  - id: q\n    type: select\n    default: %s\n    options:\n      - {value: same, set: {repositories: [{folder: /r/a, remote: a}]}}\n      - {value: diff, set: {repositories: []}}\n' "$1" > "$TENON_TMP/v3-bypass/cache/low/questions.yml"
+    printf -- 'questions:\n  - id: q\n    type: select\n    default: %s\n    options:\n      - {value: same, set: {repositories: [{folder: /r/a, remote: a}]}}\n      - {value: add, set: {repositories: [{folder: /r/a, remote: a}, {folder: /r/b, remote: b}]}}\n      - {value: change, set: {repositories: [{folder: /r/a, remote: other}, {folder: /r/b, remote: b}]}}\n      - {value: diff, set: {repositories: []}}\n' "$1" > "$TENON_TMP/v3-bypass/cache/low/questions.yml"
 }
 bypass_question same
 v3_stack bypass "$(printf 'ai_model: m')" >/dev/null
@@ -478,6 +500,20 @@ v3_stack bypass "$(printf 'ai_model: m')" >/dev/null
 import json, sys
 doc = json.load(open(sys.argv[1]))
 assert doc["tenon_merge_summary"]["lock_bypass"] == [] and doc["tenon_lock_findings"] == [], doc
+PYEOF
+bypass_question add
+v3_stack bypass "$(printf 'ai_model: m')" >/dev/null
+"$TENON_PY" - "$TENON_TMP/v3-bypass/out.json" <<'PYEOF'
+import json, sys
+doc = json.load(open(sys.argv[1]))
+assert doc["tenon_merge_summary"]["lock_bypass"] == [] and doc["tenon_lock_findings"] == [], doc
+PYEOF
+bypass_question change
+v3_stack bypass "$(printf 'ai_model: m')" >/dev/null
+"$TENON_PY" - "$TENON_TMP/v3-bypass/out.json" <<'PYEOF'
+import json, sys
+doc = json.load(open(sys.argv[1]))
+assert doc["tenon_merge_summary"]["lock_bypass"] == ["answer:repositories"], doc["tenon_merge_summary"]
 PYEOF
 bypass_question diff
 v3_stack bypass "$(printf 'ai_model: m')" >/dev/null

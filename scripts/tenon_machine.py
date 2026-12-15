@@ -1044,8 +1044,11 @@ def answer_vars(questions: list[dict[str, Any]], answers: dict[str, str]) -> dic
     return values
 
 
-def lock_bypasses(entry_definitions: dict[str, list[Definition]], answered: dict[str, Any], merged: dict[str, Any]) -> dict[str, str]:
-    """Each locked entry a higher layer overrode or disabled (`<var>[<key>]`), and each var an answer sets to something other than its merged value while it holds a locked entry (`answer:<var>`), with who bypassed it."""
+def lock_bypasses(entry_definitions: dict[str, list[Definition]], answered: dict[str, Any]) -> dict[str, str]:
+    """Each locked entry a higher layer overrode or disabled (`<var>[<key>]`), and each var (`answer:<var>`) whose answer drops a locked entry or sets it to something other than its merged value, with who bypassed it."""
+    def comparable(entry: dict[str, Any]) -> dict[str, Any]:
+        return {name: value for name, value in entry.items() if name not in MERGE_ONLY_DIRECTIVES}
+
     bypasses: dict[str, str] = {}
     for key, found in sorted(entry_definitions.items()):
         locker = next((d.layer for d in found if d.value.get("locked") is True), None)
@@ -1054,8 +1057,11 @@ def lock_bypasses(entry_definitions: dict[str, list[Definition]], answered: dict
         for d in found:
             if d.action == "lock-bypass":
                 bypasses[key] = f"[{d.layer}] {d.file} {'disables' if d.value.get('enabled') is False else 'overrides'} {key}, which {locker} locked"
-        var = key.split("[", 1)[0]
-        if var in answered and answered[var] != merged.get(var):
+        var, display = key.removesuffix("]").split("[", 1)
+        if var not in answered:
+            continue
+        answer_entries = {entry_display(VAR_TYPES[var], entry): comparable(entry) for entry in answered[var] if isinstance(entry, dict)} if isinstance(answered[var], list) else {}
+        if answer_entries.get(display) != comparable(found[-1].value):
             bypasses.setdefault(f"answer:{var}", f"an answer sets {var} to something other than the merged value, replacing {key}, which {locker} locked")
     return bypasses
 
@@ -1099,7 +1105,7 @@ def engine_layers(args: argparse.Namespace) -> None:
     clashes = config_dest_conflicts(sorted(capabilities, key=lambda c: directories.index(args.cache / c["layer"])), {args.platform: platform_managers()[args.platform]}, args.platform, active)
     if clashes:
         raise MachineError("two active capabilities deploy to one file:\n  " + "\n  ".join(clashes))
-    bypasses = lock_bypasses(result.entry_definitions, answer_vars(derived, machine.answers), merged_vars)
+    bypasses = lock_bypasses(result.entry_definitions, answer_vars(derived, machine.answers))
     document = {
         "tenon_active_layers": [layer_entry(layer) for layer in layers],
         "tenon_lock_findings": list(bypasses.values()),

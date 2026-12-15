@@ -1,0 +1,2 @@
+repositories:
+  - {folder: /r/a, remote: a, locked: true}

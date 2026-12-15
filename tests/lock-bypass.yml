@@ -1,0 +1,26 @@
+---
+# Runs the core role's layer merge under --check over fixtures/lock-bypass, where `high` overrides an entry `low`
+# locked. check.sh runs it with the tenon_state callback enabled and asserts on last-run.json and `tenon status`.
+- name: Merge a stack with a lock bypass
+  hosts: localhost
+  connection: local
+  gather_facts: true
+  vars:
+    home_dir: "{{ lock_home }}"
+    tenon_layer_cache: "{{ playbook_dir }}/fixtures/lock-bypass/layers_cache"
+    tenon_machine_file: "{{ playbook_dir }}/fixtures/lock-bypass/machine.yml"
+    tenon_schema_version: 3
+    tenon_package_manager_probes:
+      brew: "{{ playbook_dir }}/lock-bypass.yml"
+      pacman: /nonexistent/pacman
+  pre_tasks:
+    - name: Initialize tenon orchestration
+      ansible.builtin.import_role:
+        name: core
+      tags: [always]
+  tasks:
+    - name: The merge named the bypassed lock
+      ansible.builtin.assert:
+        that:
+          - tenon_merge_summary.lock_bypass == ['repositories[/r/a]']
+          - tenon_lock_findings | length == 1
