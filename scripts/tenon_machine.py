@@ -1031,6 +1031,53 @@ def snippet_disables(layers: list[Path], entry_definitions: dict[str, list[Defin
     return disabled, problems
 
 
+def answer_vars(questions: list[dict[str, Any]], answers: dict[str, str]) -> dict[str, Any]:
+    """The vars the answers (stored, else default) set to play scope, by `set_var` and the chosen option's `set`; `questions` have their options derived."""
+    values: dict[str, Any] = {}
+    for q in questions:
+        chosen = text(answers.get(q["id"], q.get("default")))
+        if "set_var" in q:
+            values[str(q["set_var"])] = answers.get(q["id"], q.get("default"))
+        for option in q.get("options") or []:
+            if isinstance(option, dict) and text(option.get("value")) == chosen and isinstance(option.get("set"), dict):
+                values |= {str(name): value for name, value in option["set"].items()}
+    return values
+
+
+def lock_bypasses(entry_definitions: dict[str, list[Definition]], answered: dict[str, Any], merged: dict[str, Any]) -> dict[str, str]:
+    """Each locked entry a higher layer overrode or disabled (`<var>[<key>]`), and each var an answer sets to something other than its merged value while it holds a locked entry (`answer:<var>`), with who bypassed it."""
+    bypasses: dict[str, str] = {}
+    for key, found in sorted(entry_definitions.items()):
+        locker = next((d.layer for d in found if d.value.get("locked") is True), None)
+        if locker is None:
+            continue
+        for d in found:
+            if d.action == "lock-bypass":
+                bypasses[key] = f"[{d.layer}] {d.file} {'disables' if d.value.get('enabled') is False else 'overrides'} {key}, which {locker} locked"
+        var = key.split("[", 1)[0]
+        if var in answered and answered[var] != merged.get(var):
+            bypasses.setdefault(f"answer:{var}", f"an answer sets {var} to something other than the merged value, replacing {key}, which {locker} locked")
+    return bypasses
+
+
+def merge_summary(directories: list[Path], entry_definitions: dict[str, list[Definition]], bypassed: list[str]) -> dict[str, Any]:
+    """The history row's provenance of this merge: each layer's commit, how many registry entries layers overrode or disabled, and the bypassed locks."""
+    def commit(directory: Path) -> str:
+        try:
+            done = subprocess.run(["git", "-C", str(directory), "rev-parse", "--short=12", "HEAD"], capture_output=True, text=True, timeout=10)
+        except (OSError, subprocess.SubprocessError):
+            return ""
+        return done.stdout.strip() if done.returncode == 0 else ""
+
+    actions = [d.action for found in entry_definitions.values() for d in found]
+    return {
+        "layers": [{"name": directory.name, "sha": commit(directory)} for directory in directories],
+        "overrides": actions.count("override"),
+        "disabled": actions.count("disable"),
+        "lock_bypass": bypassed,
+    }
+
+
 def engine_layers(args: argparse.Namespace) -> None:
     """Write the vars file the engine's core role loads: the layers in merge order, their merged vars and the question registry, Jinja untouched; print the scalar overrides."""
     machine = load_machine(args.manifest)
@@ -1052,8 +1099,11 @@ def engine_layers(args: argparse.Namespace) -> None:
     clashes = config_dest_conflicts(sorted(capabilities, key=lambda c: directories.index(args.cache / c["layer"])), {args.platform: platform_managers()[args.platform]}, args.platform, active)
     if clashes:
         raise MachineError("two active capabilities deploy to one file:\n  " + "\n  ".join(clashes))
+    bypasses = lock_bypasses(result.entry_definitions, answer_vars(derived, machine.answers), merged_vars)
     document = {
         "tenon_active_layers": [layer_entry(layer) for layer in layers],
+        "tenon_lock_findings": list(bypasses.values()),
+        "tenon_merge_summary": merge_summary(directories, result.entry_definitions, list(bypasses)),
         "tenon_merged_vars": merged_vars,
         "tenon_disabled_snippets": sorted(snippet_disables(directories, result.entry_definitions)[0]),
         "tenon_question_registry": dict(zip(questions, derived)),

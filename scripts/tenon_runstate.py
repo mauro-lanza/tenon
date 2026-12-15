@@ -242,6 +242,10 @@ def last_run_lines(last: Row) -> list[str]:
     else:
         lines.append("Drift:     none")
 
+    merge = last.get("merge")
+    bypassed = merge.get("lock_bypass") if isinstance(merge, dict) else None
+    if isinstance(bypassed, list) and bypassed:
+        lines.append(f"Locks bypassed: {len(bypassed)} (`tenon explain {shown(bypassed[0]).removeprefix('answer:')}`)")
     totals = last.get("totals")
     failed_count = totals.get("failed") if isinstance(totals, dict) else None
     if isinstance(failed_count, int) and failed_count > 0:

@@ -450,7 +450,7 @@ directory is internal.
 | `days_since_upgrade_success` | days since the last scheduled upgrade, `null` if none |
 | `orphans` | count of stored orphans (files, packages, installed packages of unselected capabilities as of the last complete run), `0` if none; never runs `brew list`, so a package removed by hand counts until the next run |
 | `schedule` | `{"upgrade": "HH:MM", "check": "HH:MM"}`, or `null` |
-| `last_run` | the `last-run.json` contents, `null` if none or unreadable |
+| `last_run` | the `last-run.json` contents, `null` if none or unreadable; its optional `merge` object is the history row's (`lock_bypass` lists the locks bypassed in that run; text mode prints `Locks bypassed: N (tenon explain <key>)`, which clears on the next run without them) |
 | `warnings` | present only when something is wrong: a list of messages, e.g. that `last-run.json` exists but is unreadable (text mode prints the first as `Warning: …`) |
 
 `current_run` is non-null only while `run.lock` is held by a live process:
@@ -519,7 +519,10 @@ Files in `~/.local/state/tenon/` (see [architecture.md](architecture.md)):
   run. Use `status --json` to know whether a run is live.
 - `history.jsonl`: one line per run, oldest trimmed past 500. Fields: `schema_version`
   (1), `finished`, `mode`, `partial`, `result` (`ok`|`failed`), `duration_seconds`,
-  `changed`, `failed`, `ok`, `tasks`, `log`, `run_id`.
+  `changed`, `failed`, `ok`, `tasks`, `log`, `run_id`, `merge` (the layer merge:
+  `layers` as `{name, sha}` in merge order, `overrides` and `disabled` counting
+  registry entries a higher layer redefined or tombstoned (lock bypasses excluded: they
+  are listed in `lock_bypass`, as `<var>[<key>]` or `answer:<var>`; absent when the merge did not run).
 
 ### Exit codes
 

@@ -136,6 +136,12 @@
           ansible.builtin.debug:
             msg: "{{ item }}"
           loop: "{{ _cs_layers_merge.stdout_lines }}"
+
+        - name: Report locks a higher layer or an answer bypassed
+          # Advisory, never drift: `tenon status` shows them from the run's `merge` summary.
+          ansible.builtin.debug:
+            msg: "{{ item }}"
+          loop: "{{ tenon_lock_findings }}"
       always:
         - name: Remove the scratch file
           ansible.builtin.file:

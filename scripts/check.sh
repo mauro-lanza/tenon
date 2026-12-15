@@ -467,6 +467,38 @@ v3_text="$(v3_stack advisory "$(printf 'repositories:\n  - {folder: /r/a, remote
     || { echo "ERROR: engine-layers refused advisory-only findings (lock bypass, stale override): $v3_text" >&2; exit 1; }
 echo "  ok  engine-layers fails on each shape error and applies with only advisory findings"
 
+# Lock bypasses reach the history summary and status: a higher layer's override, and an answer that changes a locked var.
+v3_stack bypass "$(printf 'ai_model: m')" >/dev/null
+bypass_question() {
+    printf -- 'questions:\n  - id: q\n    type: select\n    default: %s\n    options:\n      - {value: same, set: {repositories: [{folder: /r/a, remote: a}]}}\n      - {value: diff, set: {repositories: []}}\n' "$1" > "$TENON_TMP/v3-bypass/cache/low/questions.yml"
+}
+bypass_question same
+v3_stack bypass "$(printf 'ai_model: m')" >/dev/null
+"$TENON_PY" - "$TENON_TMP/v3-bypass/out.json" <<'PYEOF'
+import json, sys
+doc = json.load(open(sys.argv[1]))
+assert doc["tenon_merge_summary"]["lock_bypass"] == [] and doc["tenon_lock_findings"] == [], doc
+PYEOF
+bypass_question diff
+v3_stack bypass "$(printf 'ai_model: m')" >/dev/null
+"$TENON_PY" - "$TENON_TMP/v3-bypass/out.json" <<'PYEOF'
+import json, sys
+doc = json.load(open(sys.argv[1]))
+summary = doc["tenon_merge_summary"]
+assert [l["name"] for l in summary["layers"]] == ["low", "high"], summary
+assert summary["lock_bypass"] == ["answer:repositories"], summary
+assert len(doc["tenon_lock_findings"]) == 1 and "low locked" in doc["tenon_lock_findings"][0], doc["tenon_lock_findings"]
+PYEOF
+v3_stack bypass "$(printf 'repositories:\n  - {folder: /r/a, remote: a2, override: true}')" >/dev/null
+"$TENON_PY" - "$TENON_TMP/v3-bypass/out.json" <<'PYEOF'
+import json, sys
+doc = json.load(open(sys.argv[1]))
+assert doc["tenon_merge_summary"]["lock_bypass"] == ["repositories[/r/a]", "answer:repositories"], doc["tenon_merge_summary"]
+assert doc["tenon_merge_summary"]["overrides"] == 0, doc["tenon_merge_summary"]
+assert any(m.startswith("[high] vars.yml overrides repositories[/r/a], which low locked") for m in doc["tenon_lock_findings"]), doc["tenon_lock_findings"]
+PYEOF
+echo "  ok  engine-layers reports lock bypasses (layer override, answer) as findings and in the merge summary"
+
 # Entry rules over a two-layer scratch stack (`ent_stack NAME`); the caller writes the layers' files under "$ent_dir/cache".
 ent_stack() {
     local layer
@@ -815,7 +847,7 @@ section_run_state() {
 echo "==> Run state contract"
 cs_sscratch="$(mktemp -d "$TENON_TMP/state-scratch.XXXXXX")/cs-state-contract"
 cs_state="$(mktemp -d "$TENON_TMP/state.XXXXXX")/last-run.json"
-TENON_STATE_FILE="$cs_state" TENON_RUN_MODE=check \
+TENON_STATE_FILE="$cs_state" TENON_HISTORY_FILE="${cs_state%/*}/history.jsonl" TENON_RUN_MODE=check \
     ansible-playbook tests/state.yml -e "state_scratch=$cs_sscratch" --check --diff >/dev/null
 if [[ ! -f "$cs_state" ]]; then
     echo "ERROR: the callback plugin wrote no state file" >&2
@@ -838,6 +870,8 @@ assert d["mode"] == "check", d["mode"]
 assert d["result"] == "ok", d["result"]
 assert d["truncated"] is False
 assert d["partial"] is False, "a full run must not be marked partial"
+assert "merge" not in d, "a run with no merge fact wrote one"
+assert "merge" not in json.loads(open(os.path.join(os.path.dirname(path), "history.jsonl")).read().splitlines()[-1]), "a history row has a merge without a merge fact"
 
 # Ansible's temp render dir. A template's diff `after_header` points here, so
 # recording it yields a path that does not survive the run. Shipped once.
@@ -964,8 +998,9 @@ for key in ("schema_version", "finished", "mode", "result", "changed", "failed",
 # apart can legitimately differ in shape because old ones are never rewritten.
 assert last["schema_version"] == 1, last["schema_version"]
 assert last["partial"] is True, last
+assert last["merge"] == {"layers": [{"name": "base", "sha": "abc123"}], "overrides": 1, "disabled": 0, "lock_bypass": ["repositories[/r/a]"]}, last
 mode0600(os.path.join(d, "history.jsonl"))
-print("  ok  inventory, omissions, backups, partial flag, and one line per run")
+print("  ok  inventory, omissions, backups, partial flag, merge summary, and one line per run")
 PY
 
 # Phase 1b: the SAME playbook under --check against a directory that does not

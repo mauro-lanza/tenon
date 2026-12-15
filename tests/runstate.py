@@ -101,6 +101,11 @@ with tempfile.TemporaryDirectory() as scratch:
     check("stale at the threshold", (True, False, False), (status(14, 14).stale, status(13, 14).stale, status(None, 14).stale))
 
     last_run = root / "last-run.json"
+    bypassed = {"mode": "apply", "result": "ok", "merge": {"lock_bypass": ["repositories[/r/a]", "answer:x"]}}
+    check("status shows the bypassed locks of the last run", "Locks bypassed: 2 (`tenon explain repositories[/r/a]`)",
+          r.last_run_lines(bypassed)[-1])
+    check("no bypassed locks, no line", False, any("Locks bypassed" in line for line in r.last_run_lines({**bypassed, "merge": {"lock_bypass": []}})))
+    check("a run with no merge summary shows none", False, any("Locks bypassed" in line for line in r.last_run_lines({"mode": "apply", "result": "ok"})))
     unread = lambda: r.read_status(last_run, root / "absent", success, root / "absent", 14, now)
     check("no last-run.json is no warning", (), unread().warnings)
     last_run.write_text('{"mode": "check", "resu')

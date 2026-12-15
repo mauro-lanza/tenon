@@ -209,7 +209,12 @@ ordered ones). Capabilities, questions and presets take `override` only.
   error, and `explain` shows the action `lock-bypass`. Locks are advisory: the user
   owns layer order ("Trust"), so a lock states an organization's intent and does
   not enforce it; hard enforcement is MDM. An answer outranks a lock like any
-  layer var. Not adopted: CSS
+  layer var. `engine-layers` lists every bypass (a higher layer's override or
+  disable, or an answer that sets a var holding a locked entry to something other
+  than its merged value) as `tenon_lock_findings`; the core role logs each and the
+  keys go to the `merge` field of the run summary and history row. Bypasses are
+  advisory, not drift: apply proceeds, `tenon check` counts nothing, and
+  `tenon status` shows `Locks bypassed: N` from the last run until a run has none. Not adopted: CSS
   [`!important`](https://developer.mozilla.org/en-US/docs/Web/CSS/Guides/Cascade/Introduction#cascading_order),
   which reverses layer order, and VS Code
   [policy scope](https://code.visualstudio.com/docs/enterprise/policies), which
@@ -259,7 +264,8 @@ dict var over a lower one), `append` (a list var over a lower one), `disable` an
 definition it overrode; tenon-ui consumes the JSON. Lint and `explain` read the
 record the merge functions produce (`merge_entries`, `merge_var_files`); neither
 recomputes a merge. Layers are hard-reset on sync, so earlier inputs cannot be
-recomputed after the fact.
+recomputed after the fact; each history row therefore carries a `merge` summary
+(layer commits, override and tombstone counts, bypassed locks; "Run history").
 
 ### Schema evolution
 
@@ -1030,6 +1036,9 @@ JSON Lines, not a JSON array: appending to an array means rewriting the whole
 file, and a run that dies mid-write leaves invalid JSON. A truncated last line
 costs one record.
 
+The row's `merge` field is the run's merge provenance, written by the same callback
+from the `tenon_merge_summary` fact `engine-layers` produces; the field is additive,
+so `schema_version` stays 1 and readers ignore keys they do not know.
 One line per **invocation**, not per play. `ansible-pull` can reach the
 callback's final hook more than once, and since this file is appended rather
 than overwritten, each line is keyed on `TENON_RUN_ID` and a repeat of the same id

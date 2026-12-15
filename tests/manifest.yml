@@ -116,3 +116,8 @@
     - name: A file created by a command
       ansible.builtin.command: "touch {{ m }}/invisible.txt"
       changed_when: false
+
+    # The layer merge reports this fact; the callback copies it into the history row.
+    - name: Report a layer merge summary
+      ansible.builtin.set_fact:
+        tenon_merge_summary: {layers: [{name: base, sha: abc123}], overrides: 1, disabled: 0, lock_bypass: ["repositories[/r/a]"]}
