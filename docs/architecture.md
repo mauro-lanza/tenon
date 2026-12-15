@@ -18,27 +18,29 @@ files/            # optional static files resolved by roles
 templates/        # optional templates resolved by roles
 ```
 
-Merge `priority` is declared in the *manifest*
-(the `layers:` block of `~/.config/tenon/machine.yml`), not in
-`layer.yml` — one source of
+Merge order is the order of the `layers:` list in the *manifest*
+(`~/.config/tenon/machine.yml`), not anything in `layer.yml` — one source of
 truth, so a layer cannot disagree with the machine about its own ordering.
 
 The public API is the role variable interface plus this `schema_version`. A
 layer must declare exactly the version the orchestrator supports, so a breaking
-change (3: vars merge by registered type; 2: `packages:` mappings replace `homebrew_baseline_*`) rejects old layers
-instead of silently ignoring their vars. Bump it in all three places that state it —
+change (4: layer order is the `layers:` list, no `priority:`, `override` or `locked`; 3: vars merge by registered type) rejects old layers
+instead of silently ignoring their vars. There is no migration tooling: a breaking
+bump means updating the layers and re-provisioning. Bump it in all three places that state it —
 `tenon_schema_version` in `local.yml`, `SCHEMA_VERSION_MAX` in
 `bootstrap.sh`, and the default in `scripts/tenon-layers` — when
 changing that contract in a breaking way. They cannot import from each other, so
 `check.sh` asserts they agree instead.
 
-A layer that disagrees with the engine is repaired, not just rejected: core's
-pre-tasks compare each cached layer's version with the engine's and, on a
-mismatch, re-run the engine's own `scripts/tenon-layers sync` with the
-engine's version. The installed runner bakes the version in at deploy time, so
-after an engine update it still syncs with the old one; this step is what lets
-the first run after the update succeed. A layer whose origin has not moved to
-the new schema still fails, with `engine-layers` (`tenon_machine.py`) naming the layer.
+A layer that disagrees with the engine is rejected: the runner's sync and
+`resolve` (`tenon_machine.py`) name the layer and its version. Schema bumps are
+breaking; update the layer, then `tenon layers sync`.
+
+Anything that changes the machine (a package, a file, a scheduled agent, a login
+check, a repository clone) belongs to a capability, so it is selectable; `vars.yml`
+holds defaults and the values capabilities read. Lint warns on a var registry no
+capability consumes. Deselecting a capability turns a whole thing off; `enabled:
+false` removes one entry an earlier layer contributed.
 
 Not to be confused with the `schema_version` on the state files below, which
 are a separate contract.
@@ -72,10 +74,10 @@ is always a detached checkout, so unpinning returns it to the branch
 
 `scripts/tenon_machine.py` reads and writes `machine.yml`; nothing else does.
 `load_machine` rejects, naming the key, a layer-entry key other than `name`,
-`repo`, `priority`, `ref` and a top-level key other than `layers`, `answers`,
+`repo`, `ref` and a top-level key other than `layers`, `answers`,
 `selected_capabilities`; it also holds the only definition of a valid entry
 (`check_layer`: a name that becomes a path segment, a `repo` and `ref` that may
-not start with `-` because they reach `git`, a numeric priority, no duplicate
+not start with `-` because they reach `git`, no duplicate
 names). `tenon-layers sync` calls it (`tenon_machine.py validate`) before any git
 call, as do `layers add|pin`, so the rules exist once.
 
@@ -106,15 +108,17 @@ declares, on any platform); ids that were already undeclared are left for lint.
 
 ## Merge rules
 
-Layers form a deterministic total order: `priority`, then manifest order in
-`machine.yml` (on a tie the later entry is higher). The merge is a pure function of
+Layers form one total order: the order of `layers:` in `machine.yml`, the last
+winning: a *later* layer overrides an *earlier* one, and nothing else sorts layers.
+The recommended order is org, team, then personal; `tenon layers add`
+appends and `tenon layers move NAME --before|--after OTHER` reorders. The merge is a pure function of
 the layers and `machine.yml`; rendered files, the layer cache and provenance are
 derived from it. It has one implementation, `scripts/tenon_machine.py`; Ansible
 receives the merged result and never merges layers itself, so lint, `tenon explain`,
 tenon-ui and apply see the same values.
 
 This is not last-writer-wins. Nothing writes concurrently, so there are no true
-conflicts, only deliberate overrides by a layer the user ranked higher: a fold over
+conflicts, only deliberate overrides by a layer the user placed later: a fold over
 an ordered log of inputs, with state derived from it
 ([Kleppmann and Beresford](https://arxiv.org/abs/1608.03960),
 [Kleppmann on Samza](https://www.confluent.io/blog/turning-the-database-inside-out-with-apache-samza/)).
@@ -124,7 +128,7 @@ an ordered log of inputs, with state derived from it
 Every list or dict var has exactly one merge type, declared once in `VAR_TYPES`;
 layers never choose it ([Nix option types](https://github.com/NixOS/nixpkgs/blob/master/lib/types.nix)).
 A list or dict var with no entry is an error at apply and in lint. A scalar var is
-won by the highest layer, and apply prints each such override. A var set to null,
+won by the last layer that sets it, and apply prints each such override. A var set to null,
 or an entry field set to null, is an error: null never deletes
 ([RFC 7386](https://datatracker.ietf.org/doc/html/rfc7386) deletes on null, a trap
 Helm inherits); use `enabled: false`.
@@ -132,8 +136,8 @@ Helm inherits); use `enabled: false`.
 | Type | Rule |
 |---|---|
 | `set`, and `set-map` (a map of package manager to a set) | Union across layers, sorted, no duplicates. No per-item deletion: disable or override the entry that contributes the item. |
-| `registry` | Entries keyed by declared fields; a higher layer replaces a whole entry. |
-| `ordered-registry` | `registry` plus an optional numeric `order:` (default 1000, as Nix `mkOrder`); sorted by `order`, then by the position the key was first declared (lowest layer first, then file order). An override keeps that position. |
+| `registry` | Entries keyed by declared fields; a later layer replaces a whole entry. |
+| `ordered-registry` | `registry` plus an optional numeric `order:` (default 1000, as Nix `mkOrder`); sorted by `order`, then by the position the key was first declared (earliest layer first, then file order). An override keeps that position. |
 
 Ordering is its own axis, not part of the key
 ([Kubernetes `$setElementOrder`](https://github.com/kubernetes/community/blob/master/contributors/devel/sig-api-machinery/strategic-merge-patch.md)
@@ -170,57 +174,44 @@ overriding it. Two capabilities whose `config:` entries render to the same `dest
 on one platform (`{{ home_dir }}` and `{{ homebrew_prefix }}` expanded; an entry's
 `platform:`, else the capability's platforms) cannot both deploy: only one file can
 be there. It is an error, naming both capabilities and layers, in `lint --machine`
-and in `engine-layers` when both are active on that machine and platform (selected,
+and in `resolve` when both are active on that machine and platform (selected,
 or implied by an answer or default). In a layer-only lint, with no machine to say
 what is active, it is a warning: they may be alternatives behind one question.
 Judged on the winning declaration of each id.
 
 An entry in `capabilities.yml`, `questions.yml` or `presets.yml` may carry only the
 keys the layer interface defines (`ENTRY_KEYS` in `tenon_machine.py`, the one
-allow-list) plus `override`. An unknown key is a lint error and fails `engine-layers`
+allow-list). An unknown key is a lint error and fails `resolve`
 at apply, like a var shape error; a typo would otherwise be a silent no-op.
 
 ### The entry is the unit of override
 
-A higher layer replaces the whole entry; fields are never merged. Field merge needs
+A later layer replaces the whole entry; fields are never merged. Field merge needs
 a typed field set per entry, which Nix has and a YAML layer does not; Kubernetes needs
 `$patch: replace` and `$retainKeys` to get whole-entry semantics back. Whole-entry
 replacement keeps the result readable from one file.
 
-### Overrides, deletion and locks
+### Overrides and deletion
 
-These rules apply to var registries (`override`, `locked`, `enabled`; `order` on
-ordered ones). Capabilities, questions and presets take `override` only.
+These rules apply to var registries (`enabled`; `order` on ordered ones).
+Capabilities, questions and presets take no directive.
 
-- Redefining an entry a lower layer defined needs `override: true` on the higher
-  entry (a var registry entry, capability, question or preset); an identical entry
-  is a no-op. Without it, lint fails naming both layers and files, and the higher
-  layer still wins at apply. `override` is a merge directive: the merged output of
-  capabilities, questions and presets does not carry it.
-- `override: true` on an entry nothing lower defines is a lint error: it is stale.
-- Same priority, same key, different value is a lint error naming both files (Nix
-  "defined multiple times"), for registry entries, capabilities, questions,
-  presets and scalar vars. Within one layer, a key declared twice in one file
-  with different values is an error at apply.
+- A later layer's entry (a var registry entry, question or preset)
+  replaces an earlier layer's entry of the same key; an identical entry is a no-op.
+  Lint notes each override (an info note); `tenon explain` labels it `override`.
+  There is no enforcement:
+  the user owns layer order ("Trust"), and hard enforcement is MDM.
+- A capability id is unique across layers: two layers declaring one is a lint
+  error naming both. Replacing a capability by id would freeze the earlier layer's
+  later changes (new files, package names) in a silent copy, and one id would mean
+  different things on different machines. Customising another layer's capability
+  means deselecting it and selecting your own id (`opencode-org`, `opencode-mine`),
+  so the original stays visible and re-selectable. Apply does not refuse it; the last
+  layer's entry wins. Layer-qualified selection is not supported. Within one layer,
+  a key declared twice in one file with different values is an error at apply.
 - `enabled: false` is the only tombstone ([systemd masking](https://www.freedesktop.org/software/systemd/man/latest/systemctl.html#mask%20UNIT%E2%80%A6));
   absence means enabled. Tombstones stay in the merge, so `explain` shows who
   disabled what.
-- A lower layer may set `locked: true`. Overriding or disabling the entry is a lint
-  error, and `explain` shows the action `lock-bypass`. Locks are advisory: the user
-  owns layer order ("Trust"), so a lock states an organization's intent and does
-  not enforce it; hard enforcement is MDM. An answer outranks a lock like any
-  layer var. `engine-layers` lists every bypass (a higher layer's override or
-  disable, or an answer that sets a var holding a locked entry to something other
-  than its merged value) as `tenon_lock_findings`; the core role logs each and the
-  keys go to the `merge` field of the run summary and history row. Bypasses are
-  advisory, not drift: apply proceeds, `tenon check` counts nothing, and
-  `tenon status` shows `Locks bypassed: N` from the last run until a run has none. Not adopted: CSS
-  [`!important`](https://developer.mozilla.org/en-US/docs/Web/CSS/Guides/Cascade/Introduction#cascading_order),
-  which reverses layer order, and VS Code
-  [policy scope](https://code.visualstudio.com/docs/enterprise/policies), which
-  needs an authority outside the user.
-- Overriding a scalar var of a lower layer is how layers are meant to combine: a
-  lint warning, never an error.
 
 Every directive is declared in the engine; an unknown key on a registry entry, a
 non-boolean flag or a non-numeric `order` is an error at apply. Kubernetes silently
@@ -230,15 +221,16 @@ ignores unknown fields, which hides typos as no-ops.
 
 | Input | Resolution |
 |---|---|
-| `files/`, `templates/` (config files) | The highest layer supplying the key wins; within one layer `templates/<key>.j2` beats `files/<key>`. Absent files are skipped, not an error. |
-| Shell snippets (`files/shell/*.zsh[.j2]`) | Keyed by filename without `.j2`; a higher layer's snippet shadows a lower one of the same name ([systemd drop-ins](https://www.freedesktop.org/software/systemd/man/latest/systemd.unit.html#Description)), so renaming one breaks shadowing. |
+| `files/`, `templates/` (config files) | The last layer supplying the key wins; within one layer `templates/<key>.j2` beats `files/<key>`. Absent files are skipped, not an error. |
+| Shell snippets (`files/shell/*.zsh[.j2]`) | Keyed by filename without `.j2`; a later layer's snippet shadows an earlier one of the same name ([systemd drop-ins](https://www.freedesktop.org/software/systemd/man/latest/systemd.unit.html#Description)), so renaming one breaks shadowing. |
 
 A snippet is disabled by data: a `shell_snippets` entry `{name: <filename without
-.j2>, enabled: false}` (a higher layer re-enables it with `override: true`). Like
+.j2>, enabled: false}` (a later layer re-enables it with an entry without
+`enabled: false`). Like
 every registry it follows layer order: the entry disables a snippet whose winning
-file comes from its own or a lower layer. A lower layer's entry for a snippet a
-higher layer supplies has no effect and, like an entry naming a snippet no layer
-supplies, is a lint error. `engine-layers` lists the disabled names as
+file comes from its own or an earlier layer. An earlier layer's entry for a snippet a
+later layer supplies has no effect and, like an entry naming a snippet no layer
+supplies, is a lint error. `resolve` lists the disabled names as
 `tenon_disabled_snippets`; the shell role keeps them as candidates that are never
 deployed, so a copy from an earlier run is removed with the other stale snippets.
 `explain snippet:<name>` shows the entry's `disable` after the files that supply it.
@@ -257,34 +249,25 @@ capability it implies, is an error at apply and in lint.
 
 For every merged capability, question, preset, top-level var, registry entry
 (`<var>[<key>]`, key fields joined with `:`), config file (`file:<key>`) and snippet
-(`snippet:<filename>`) the merge records each layer's `Definition`, lowest first:
-layer, file, `action` and value supplied. Actions are `set`, `override`, `merge` (a
-dict var over a lower one), `append` (a list var over a lower one), `disable` and
-`lock-bypass`. `tenon explain <key> [--json]` prints the winner first, then each
+(`snippet:<filename>`) the merge records each layer's `Definition`, earliest first:
+layer, file, `action` and value supplied. Actions are `set`, `override` (a later
+layer replacing a value), `merge` (a
+typed list or dict var combined with an earlier one) and `disable`. `tenon explain
+<key> [--json]` prints the winner first, then each
 definition it overrode; tenon-ui consumes the JSON. Lint and `explain` read the
 record the merge functions produce (`merge_entries`, `merge_var_files`); neither
-recomputes a merge. Layers are hard-reset on sync, so earlier inputs cannot be
-recomputed after the fact; each history row therefore carries a `merge` summary
-(layer commits, override and tombstone counts, bypassed locks; "Run history").
+recomputes a merge.
 
 ### Schema evolution
 
-- The engine accepts exactly its own `schema_version` (3). A layer on another
-  version is refused naming `tenon-layers migrate`.
-- `tenon-layers migrate --layer DIR [--write]` rewrites a schema 2 layer
-  mechanically (renamed vars, keyed entries, sorted sets, new version), printing a
-  diff unless `--write`. It preserves unknown keys ([Protobuf](https://protobuf.dev/programming-guides/proto3/#unknowns)),
-  not comments, and refuses to rewrite files with uncommitted changes.
-- A retired var or capability key (`opencode_permissions_extra`, `git_editor`,
-  `homebrew_baseline_*`, `type:`) is reserved: using it fails with a rename or
-  removal message (Nix `mkRenamedOptionModule`;
-  [Protobuf `reserved`](https://protobuf.dev/programming-guides/proto3/#fieldreserved)).
+- The engine accepts exactly its own `schema_version` (4). A layer on another
+  version is refused.
 
 ### Not adopted
 
 | Feature | Reason |
 |---|---|
-| Extra priority levels (Ansible's 22 variable levels, Nix `mkForce`) | One total order is explainable; more levels need a second table to read. |
+| Precedence levels or numeric layer ranks (Ansible's 22 variable levels, Nix `mkForce`) | One total order, the list, is explainable; more levels need a second table to read. |
 | Field-level merge | Needs typed fields per entry. |
 | Before/after ordering | Numeric `order:` is enough and cannot cycle. |
 | Global merge switches (Ansible `hash_behaviour`) | One setting changes every layer's meaning. |
@@ -383,7 +366,7 @@ Bootstrap's layer prompts and `tenon setup` (menu, preset entries, question opti
 merge module), `capabilities
 select` (exit 64) and `lint` (a capability offerable nowhere, or a preset naming
 one) all use it; apply only warns about a selected capability that is not
-offerable (`tenon_unofferable_selections`), the backstop for a hand-edited
+offerable (a `tenon_notices` line), the backstop for a hand-edited
 `machine.yml` or an `--answers` file. Lint judges the winning layer's declaration
 of each id too, not a union across layers.
 
@@ -465,36 +448,38 @@ capability that installs it.
 
 `options_from: editors` makes each enabled `editors` entry (`id`, `label`,
 `git_editor`, `editor_command`, optional `capability`) an option: value `id`,
-desc `label`, implying `capability`. A higher layer adds an editor with an
+desc `label`, implying `capability`. A later layer adds an editor with an
 `editors` entry and disables one with `enabled: false`, without redefining the
 question. The question's own options (such as `none`) follow the derived ones;
 answers are validated against the derived list. A `select` whose `default` is not
 among its options (a layer disabled the entry) is an error in `tenon-layers lint`
-and `engine-layers`; the layer that removes it must declare the question again
+and `resolve`; the layer that removes it must declare the question again
 with its own default.
 
 `validate` is a Python regex everywhere: `tenon setup` and `tenon answer` check
-it with `re.match` and apply checks it again with Ansible's `is match` (so a
-hand-edited machine.yml or an `--answers` file is held to it too); no bash
+it with `re.match` and `resolve` checks it again (so a hand-edited machine.yml or
+an `--answers` file is held to it too); no bash
 evaluates it, so a pattern needs no common subset and may use `\s`, `\d` or `\w`.
 It is `re.match`, anchored at the start only, with no POSIX classes such as
 `[[:space:]]`: the same rule at the prompt and on apply.
-A value containing `{{ … }}` is not checked at the prompt, because the engine
+A value containing `{{ … }}` is not checked, because the engine
 renders it later and the pattern would reject the braces.
 
-Resolution order, all in `pre_tasks`:
+Resolution order, all in `resolve`:
 
 1. answers = declared defaults, overridden by stored answers
 2. an answer to a question no layer declares any more is **dropped**, not
    carried into play scope as a phantom var
-3. every `select` answer is validated against its options, and every answer to
-   a question declaring `validate` is checked against that pattern; a stale or
-   malformed one fails loudly rather than silently falling back
-4. `set_var` / `set` payloads become play-scope facts
-5. `implies` folds into `selected_capabilities`
+3. every `select` answer and default is validated against its offered options, and
+   every answer to a question declaring `validate` is checked against that
+   pattern; a stale or malformed one fails loudly rather than silently falling back
+4. `set_var` / `set` payloads replace layer vars of the same name in `tenon_vars`
+5. `implies` folds into `tenon_selected_capabilities`
 
-This runs **after** the layer var merge, so an answer outranks a layer var: the
-machine is more specific than the layer that proposed the question.
+An answer outranks a layer var: the machine is more specific than the layer that
+proposed the question. Answer vars come first in `tenon_vars`, and core binds each
+var with `set_fact` in that order, so a layer var templated on an answer var renders
+after it.
 
 ### The machine tier
 
@@ -532,7 +517,7 @@ not be added to it. Widening the tier is a security decision, which is why it is
 an enumeration rather than a prefix.
 
 Both halves are asserted: `tests/contract.yml` proves a question *can* set a
-tier key, and `tests/fixtures/negative/machine-tier/` proves a layer's `vars.yml`
+tier key, and the `machine-tier` row of the negative table in `scripts/check.sh` proves a layer's `vars.yml`
 naming the same key is still rejected. A door, not a hole.
 
 ### Questions are an escalation path, and are guarded as one
@@ -546,7 +531,7 @@ question whose only option sets it, and redirect the unattended morning
 `check_layer_questions` (`tenon_machine.py`) therefore applies the **same**
 reserved-key and reserved-prefix guard to every `set:` payload that `layer_vars`
 applies to `vars.yml`. A question cannot reach further than the layer's own vars
-can. `tests/fixtures/negative/question/` asserts this rejects, for the right
+can. The `question-set` row of the negative table in `scripts/check.sh` asserts this rejects, for the right
 reason.
 
 ## Presets
@@ -573,24 +558,25 @@ no engine role reads them.
 and its callers read that one result. `merged` prints the menus (`capabilities`,
 `questions`, `presets`, each item carrying its winning `layer`, and `presets_dropped`)
 that `tenon setup|questions|presets|answer` read; `registry` prints the
-`tenon capabilities --json` shape; `engine-registry` writes the winning capabilities as
-written (Jinja untouched), the ids the platform cannot offer and the winning source of
-each file and snippet to a temporary vars file, which the core role loads with
-`include_vars` (trusted, so a `{{ home_dir }}` in a config `dest` still renders; `-e`
-would outrank the `selected_capabilities` fold, and command output is untrusted).
-`engine-layers` writes the layers in merge order (`tenon_active_layers`), the merged vars
-(`tenon_merged_vars`) and the question registry (`tenon_question_registry`) the same way,
-and prints each scalar a higher layer overrides. Jinja strings pass through untouched.
-Ansible renders `adopt_if_present`, package strings and config paths itself; what stays
-in Ansible is what needs its templating: exposing the merged vars as play scope, answers
-and their `set`/`set_var` payloads, and deploying the resolved file or template. The
+`tenon capabilities --json` shape; `resolve` writes the final state to one temporary
+vars file, which the core role loads with `include_vars` (trusted, so a `{{ home_dir }}`
+in a config `dest` still renders; `-e` would outrank every later fact, and command output
+is untrusted): the layers in merge order (`tenon_active_layers`), the final vars with the
+answers applied (`tenon_vars`), the answers (`tenon_answers`), the question registry, the
+winning capabilities as written, the selection with implied ids
+(`tenon_selected_capabilities`), the disabled snippets, the winning source of each file
+and snippet, and `tenon_notices` (each scalar a later layer overrides, and selections
+that are unknown or not offerable), which core prints. Jinja strings pass through
+untouched. What stays in Ansible is what needs its templating or the machine: binding
+`tenon_vars` as play scope, probing `adopt_if_present`, folding package strings and
+config paths, and deploying the resolved file or template. The
 module runs with the runtime's Python, which has PyYAML because ansible-core depends on
 it. Bootstrap runs the script from its engine clone and the CLI from `~/.local/bin`,
 where it is deployed next to the other helpers with the `cli` tag.
 
 It filters for display only: capabilities the platform cannot offer are dropped,
 options implying one are hidden; a default on one is an error in `tenon questions`,
-setup, `engine-layers` and lint, and so is a stored answer in `engine-layers` and
+setup, `resolve` and lint, and so is a stored answer in `resolve` and
 `lint --machine`; each message names the question and platform. Presets lose such capabilities. Which capabilities those are comes
 from the registry ("Capability platforms"). Capabilities are ordered so one follows the capability it
 `requires`, because the prompt gate is a single forward pass; a requirement no
@@ -615,9 +601,17 @@ values that YAML 1.1 reads as a bool or number are a note. `--layer DIR` judges 
 layer alone (unresolved ids are then notes). `--cache DIR --machine FILE` judges the
 layers machine.yml lists in merge order and also checks its `selected_capabilities`; a
 layer in the cache but not in machine.yml is not read. Without `--machine`, `--cache`
-reads the layers by name, which fixes which declaration wins but is not a priority
-order, so it says so once and checks no overrides. The override, lock and
-same-priority findings are those of "Merge rules"; apply does not refuse on them.
+reads the layers by name, which fixes which declaration wins but is not the machine's
+order, so it says so once and checks no overrides. The override and
+duplicate-capability findings are those of "Merge rules"; apply does not refuse on them.
+
+Runtime refuses only what would break the machine or escape its bounds: invalid
+YAML, a schema version other than the engine's, reserved or machine-tier keys set by
+a layer, an answer failing `validate`, two active capabilities writing one dest, a
+`requires` cycle, path-escaping names. Everything else is lint. Errors: unknown
+keys, wrong entry shape, a duplicate capability id, `enabled: false` on a key no
+earlier layer defines, a non-numeric `order`. Warning: a var registry no capability
+consumes. Info: each override.
 
 `tenon setup --answers <file>` (which `bootstrap.sh --answers <file>` passes
 through) skips every prompt and takes the whole preference set from a file with
@@ -981,6 +975,8 @@ precondition.
 Each complete run diffs the previous manifest against its own and records what
 fell out, in `orphans` (files) and `package_orphans` (brew and cask).
 `tenon orphans` lists them with a `safe` verdict and `status` counts them.
+Switching a tool's base capability (deselect one, select another) overwrites
+files at shared dests; files only the old one wrote show up here.
 
 **Removal only on request, and reversible.** Nothing is removed during `apply`,
 `check` or a scheduled run: `tenon orphans remove ID...` acts only on ids the user
@@ -1036,9 +1032,6 @@ JSON Lines, not a JSON array: appending to an array means rewriting the whole
 file, and a run that dies mid-write leaves invalid JSON. A truncated last line
 costs one record.
 
-The row's `merge` field is the run's merge provenance, written by the same callback
-from the `tenon_merge_summary` fact `engine-layers` produces; the field is additive,
-so `schema_version` stays 1 and readers ignore keys they do not know.
 One line per **invocation**, not per play. `ansible-pull` can reach the
 callback's final hook more than once, and since this file is appended rather
 than overwritten, each line is keyed on `TENON_RUN_ID` and a repeat of the same id
@@ -1120,8 +1113,7 @@ would keep the lock, so tenon's `GIT_SSH_COMMAND` sets `ControlPath=none`: an ss
 run. tenon starts no other long-lived children (no `brew services`; launchd-started
 agents are not its children). Failing to take the lock for any reason but busy
 (unopenable file, broken runtime Python) is a hard error with its message, exit 1,
-never a skip. A pre-flock `run.lock/` directory is removed on first use when its
-pid is dead or absent and it holds nothing else. A re-bootstrap takes the same
+never a skip. A re-bootstrap takes the same
 lock before touching the engine checkout (see "Bootstrap internals").
 
 ## Orchestrator primitives
@@ -1140,7 +1132,7 @@ plus a library of primitives the real roles call via `tasks_from`.
 
 For a lookup key `<key>`, `scripts/tenon_machine.py` resolves one source and
 `deploy_layer_file` deploys it (`tenon_file_sources`, written with the capability
-registry). The highest-priority layer supplying the key wins; within that layer
+registry). The last layer supplying the key wins; within that layer
 `templates/<key>.j2` (rendered) beats `files/<key>` (copied verbatim).
 
 A layer promotes a config file to a template by renaming it and moving it under
@@ -1148,8 +1140,8 @@ A layer promotes a config file to a template by renaming it and moving it under
 what lets one value reach several config files; verbatim `files/` cannot, and a
 layer var cannot reference another layer var (see below), so duplication was
 otherwise the only option. Templates render late, after the layer merge, so they
-*can* read merged layer vars. A template in a lower layer does not beat a plain
-file in a higher one.
+*can* read merged layer vars. A template in an earlier layer does not beat a plain
+file in a later one.
 
 A lookup key is always written **without** the `.j2` suffix — whether a layer
 supplies the key as a template is the layer's business, not the caller's. This
@@ -1245,7 +1237,7 @@ enumerated, and that list should essentially never grow.
 (`ansible_connection`, `ansible_python_interpreter`, …), which left
 `ansible_become_password` and `ansible_ssh_common_args` reachable by a layer —
 an enumeration nobody had remembered to extend.
-`tests/fixtures/negative/ansible-prefix/` asserts that hole is closed.
+The `ansible-prefix` row of the negative table in `scripts/check.sh` asserts that hole is closed.
 
 This is the security boundary. Layer vars land in play scope via `set_fact`,
 which outranks both role defaults and play vars — so without it, a compromised
@@ -1254,7 +1246,7 @@ playbook. `tests/negative.yml` asserts these guards actually *reject*, rather
 than silently degrading into no-ops.
 
 The sync helper separately validates manifest entries before use: names must be
-unique and path-safe, required fields present, priorities numeric, and
+unique and path-safe, required fields present, no unknown keys, and
 `layer.yml`'s `name` must match the manifest.
 
 ## A layer var cannot reference another layer var

@@ -1,2 +1,0 @@
-capabilities:
-  - {id: scalar, desc: "platforms as a scalar", platforms: Darwin}

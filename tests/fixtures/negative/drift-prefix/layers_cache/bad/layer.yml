@@ -1,3 +1,0 @@
-name: bad
-schema_version: 3
-description: Layer that illegally claims a reserved key

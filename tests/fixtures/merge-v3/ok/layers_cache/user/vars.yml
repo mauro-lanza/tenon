@@ -1,4 +1,0 @@
----
-zsh_env:
-  - {name: C, enabled: false, override: true}
-scalar: user

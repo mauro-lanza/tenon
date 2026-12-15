@@ -148,7 +148,7 @@ try:
 except BlockingIOError:
     print("held")' "$LOCK_FILE"
 }
-printf -- '---\nlayers:\n  - name: "lay"\n    repo: "r"\n    priority: 10\n' > "$LK/machine.yml"
+printf -- '---\nlayers:\n  - name: "lay"\n    repo: "r"\n' > "$LK/machine.yml"
 (
     STATE_DIR="$LK/state"; LOCK_FILE="$STATE_DIR/run.lock"; RUNTIME_PY="$TENON_PY"; MACHINE_FILE="$LK/machine.yml"
     PULL_DIR="$REPO_ROOT"; LAYER_CACHE="$LK/cache"; ANSWERS_FILE=""
@@ -159,11 +159,11 @@ printf -- '---\nlayers:\n  - name: "lay"\n    repo: "r"\n    priority: 10\n' > "
             setup)
                 echo "prompt:$(lock_state)" >> "$LK/states"
                 digest="$("$TENON_PY" -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$MACHINE_FILE")"
-                printf '{"stage":"layers","digest":"%s","layers":[{"name":"new","repo":"r2","priority":20,"ref":null}]}' "$digest" > "$plan" ;;
+                printf '{"stage":"layers","digest":"%s","layers":[{"name":"new","repo":"r2","ref":null}]}' "$digest" > "$plan" ;;
             setup-commit)
                 echo "commit:$(lock_state)" >> "$LK/states"
                 "$TENON_PY" "$REPO_ROOT/scripts/tenon_machine.py" setup-commit --manifest "$MACHINE_FILE" --cache "$LK/cache" \
-                    --layers-script x --schema-version 3 --platform Darwin --homebrew-prefix x --plan "$plan" ;;
+                    --layers-script x --schema-version 4 --platform Darwin --homebrew-prefix x --plan "$plan" ;;
         esac
     }
     choose_layers
@@ -644,7 +644,7 @@ git init -q -b main --bare "$FX/fork.git"
 fx_commit one
 git -C "$FX/seed" tag v1; git -C "$FX/seed" push -q "$FX/fork.git" v1
 git init -q -b main "$FX/layer-seed"
-printf 'name: lay\nschema_version: 3\n' > "$FX/layer-seed/layer.yml"
+printf 'name: lay\nschema_version: 4\n' > "$FX/layer-seed/layer.yml"
 git -C "$FX/layer-seed" add -A; git -C "$FX/layer-seed" -c user.email=t@t -c user.name=t commit -qm layer
 git clone -q --bare "$FX/layer-seed" "$FX/layer.git"
 # Stubs for everything that would touch the network, the system or the real machine.
@@ -676,7 +676,7 @@ fx_run() {
     # shellcheck disable=SC2016
     [[ -x "$FX_HOME/.local/bin/tenon" ]] || printf '#!/bin/bash\necho "tenon $*" >> "$FX_LOG"\n' > "$FX_HOME/.local/bin/tenon"
     chmod +x "$FX_HOME/.local/bin/tenon"
-    [[ -f "$FX_HOME/.config/tenon/machine.yml" ]] || printf -- '---\nlayers:\n  - name: "lay"\n    repo: "%s"\n    priority: 10\n' "$FX/layer.git" > "$FX_HOME/.config/tenon/machine.yml"
+    [[ -f "$FX_HOME/.config/tenon/machine.yml" ]] || printf -- '---\nlayers:\n  - name: "lay"\n    repo: "%s"\n' "$FX/layer.git" > "$FX_HOME/.config/tenon/machine.yml"
     fx_rc=0
     # shellcheck disable=SC2016 # the single-quoted program is for the inner bash, which expands it
     env HOME="$FX_HOME" PATH="$FX/bin:$PATH" FX_LOG="$FX_HOME/fx.log" HTTPS_PROXY=http://127.0.0.1:9 HTTP_PROXY=http://127.0.0.1:9 \

@@ -192,23 +192,6 @@ run apply >/dev/null 2>&1 && fail "a failing pull did not fail the run"
 cp "$T/ansible-pull.ok" "$T/bin/ansible-pull"
 echo "  ok  pre-run failure writes a failed end, a run's own end is kept"
 
-# 6. A leftover old-format run.lock/ directory is migrated once: refused while its
-#    pid is alive, removed when the pid is dead or absent, and left alone when it
-#    holds anything else.
-rm -f "$T/state/run.lock"
-mkdir "$T/state/run.lock"; sleep 30 & holder=$!; echo "$holder" > "$T/state/run.lock/pid"
-rc=0; out="$(run apply 2>&1)" || rc=$?
-[[ "$rc" == 75 && "$out" == *"pid $holder"* && -d "$T/state/run.lock" ]] || fail "a live old-format lock was not respected (rc=$rc): $out"
-kill "$holder"; wait "$holder" 2>/dev/null || true
-run apply >/dev/null 2>&1 || fail "a dead old-format lock directory was not cleaned up"
-[[ -f "$T/state/run.lock" ]] || fail "the old lock directory was not replaced by a lock file"
-rm -f "$T/state/run.lock"; mkdir "$T/state/run.lock"
-run apply >/dev/null 2>&1 || fail "a pid-less old-format lock directory was not cleaned up"
-rm -f "$T/state/run.lock"; mkdir "$T/state/run.lock"; touch "$T/state/run.lock/other"
-rc=0; run apply >/dev/null 2>&1 || rc=$?
-[[ "$rc" == 75 && -e "$T/state/run.lock/other" ]] || fail "a foreign directory at run.lock was removed (rc=$rc)"
-rm -rf "$T/state/run.lock"
-echo "  ok  old-format lock directory: live respected, dead or empty migrated, foreign content kept"
 
 # 7. The play must be told which repo and ref this runner follows, or it re-renders
 #    the runner from local.yml's defaults and silently un-forks it.
@@ -546,7 +529,7 @@ golden version <<<"$js"
 [[ "$(yq -p json -r '.runtime.python.pinned + " " + .runtime.ansible_core.pinned + " " + .runtime.mitogen.pinned' <<<"$js")" == "3.14 2.21.5 0.3.54" ]] || fail "version pins wrong: $js"
 [[ "$(yq -p json -r '.runtime.behind' <<<"$js")" == true && "$(yq -p json -r '.runtime.python.installed' <<<"$js")" == null ]] || fail "missing runtime not behind: $js"
 [[ "$(yq -p json -r '.engine.owner + " " + .engine.branch' <<<"$js")" == "o main" ]] || fail "version engine fields wrong: $js"
-[[ "$(yq -p json -r '(.layer_schema_version | tostring) + " " + (.state_schemas | to_entries | map(.key + "=" + (.value | tostring)) | join(","))' <<<"$js")" == "3 last_run=1,manifest=1,history=1,progress=1" ]] || fail "version schemas wrong: $js"
+[[ "$(yq -p json -r '(.layer_schema_version | tostring) + " " + (.state_schemas | to_entries | map(.key + "=" + (.value | tostring)) | join(","))' <<<"$js")" == "4 last_run=1,manifest=1,history=1,progress=1" ]] || fail "version schemas wrong: $js"
 # shellcheck disable=SC2016  # the stub's $1/$* expand when it runs
 printf '#!/bin/bash\n[[ "$1" == *tenon_runstate.py ]] && exec "%s" "$@"\nif [[ "$*" == *mitogen* ]]; then echo 0.3.54; else echo 3.14.2; fi\n' "$RT_PY" > "$T/tools/ansible-core/bin/python"
 printf '#!/bin/bash\necho "ansible [core 2.21.5]"\n' > "$T/bin/ansible"
@@ -807,7 +790,7 @@ chmod +x "$T/tools/ansible-core/bin/python"
 js="$(runc capabilities --json)"
 golden capabilities <<<"$js"
 [[ "$(yq -p json -r '.capabilities | length' <<<"$js")" == 3 ]] || fail "capabilities list wrong: $js"
-[[ "$(yq -p json -r '.capabilities[] | select(.id == "x") | .layer + " " + .desc + " " + (.selected | tostring)' <<<"$js")" == "b override x true" ]] || fail "highest-priority layer did not win: $js"
+[[ "$(yq -p json -r '.capabilities[] | select(.id == "x") | .layer + " " + .desc + " " + (.selected | tostring)' <<<"$js")" == "b override x true" ]] || fail "the last layer did not win: $js"
 [[ "$(yq -p json -r '.capabilities[] | select(.id == "y") | .requires + " " + (.active | tostring) + " " + (.selected | tostring)' <<<"$js")" == "x true false" ]] || fail "requires/adopt wrong: $js"
 runc capabilities select flag y --platform Linux >/dev/null || fail "select failed"
 [[ "$(yq -o=json -I0 '.selected_capabilities' "$T/none.yml")" == '["x","flag","y"]' ]] || fail "select wrong: $(cat "$T/none.yml")"
@@ -816,7 +799,7 @@ runc capabilities select flag y --platform Linux >/dev/null || fail "select fail
 before="$(cat "$T/none.yml")"
 rc=0; err="$(runc capabilities select y --platform Darwin 2>&1)" || rc=$?
 [[ "$rc" == 64 && "$err" == *"'y' is not offerable on Darwin"* && "$err" == *"Linux"* && "$(cat "$T/none.yml")" == "$before" ]] || fail "non-offerable select: rc=$rc $err"
-[[ "$(yq -r '[.layers[].name] | join(",")' "$T/none.yml")" == "b,a" ]] || fail "select dropped the layers: $(cat "$T/none.yml")"
+[[ "$(yq -r '[.layers[].name] | join(",")' "$T/none.yml")" == "a,b" ]] || fail "select dropped the layers: $(cat "$T/none.yml")"
 out="$(runc capabilities deselect x flag)" || fail "deselect failed"
 [[ "$out" == *"Nothing is uninstalled"* ]] || fail "deselect did not say it removes nothing: $out"
 [[ "$(yq -o=json -I0 '.selected_capabilities' "$T/none.yml")" == '["y"]' ]] || fail "deselect wrong: $(cat "$T/none.yml")"

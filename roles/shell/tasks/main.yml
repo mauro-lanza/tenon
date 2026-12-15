@@ -12,8 +12,8 @@
 
 # ─── Layer-provided shell snippets ────────────────────────────────────────────
 # tenon_snippet_sources (scripts/tenon_machine.py) holds the winning
-# files/shell/*.zsh[.j2] per filename (sans .j2): the highest-priority layer's file
-# shadows lower layers' files of the same name, which are not deployed. A name in
+# files/shell/*.zsh[.j2] per filename (sans .j2): the last layer's file
+# shadows earlier layers' files of the same name, which are not deployed. A name in
 # tenon_disabled_snippets (a `shell_snippets` entry with `enabled: false`) is a
 # candidate that is never deployed, so a copy from an earlier run is reaped. Snippets
 # land in ~/.zsh under that filename, so load order is the NN prefix, then name.
@@ -112,7 +112,7 @@
     _dests: "{{ shell_snippet_map | map(attribute='dest') | list }}"
 
 # ─── Whole-file shell configs (layer content) ─────────────────────────────────
-# Resolved across layer files/ and templates/ dirs (highest priority wins), each
+# Resolved across layer files/ and templates/ dirs (the last layer wins), each
 # skipped if no layer provides it. The orchestrator ships none of its own — a
 # layer must provide ~/.zshrc, or no shell config is deployed at all.
 #

@@ -1,14 +1,11 @@
 ---
 layers:
-  - name: high
-    repo: git@github.com:example/high.git
-    priority: 30
   - name: low
     repo: git@github.com:example/low.git
-    priority: 10
   - name: mid
     repo: git@github.com:example/mid.git
-    priority: 20
+  - name: high
+    repo: git@github.com:example/high.git
 
 answers:
   pin-choice: second

@@ -156,8 +156,6 @@ class CallbackModule(CallbackBase):
         self.desired_packages = None
         # Installed packages that only unselected capabilities declare.
         self.unselected_packages = None
-        # Reported by the layer merge as a task result; None when it did not run.
-        self.merge_summary = None
         # The plugin is constructed as the play starts, so this is the run's
         # start within a second. Recorded because "the 10:00 check now takes
         # four minutes" is a thing worth being able to see, and it cannot be
@@ -436,8 +434,6 @@ class CallbackModule(CallbackBase):
             facts = result._result.get("ansible_facts")
             if isinstance(facts, dict) and "tenon_desired_packages" in facts:
                 self.desired_packages = self._valid_packages(facts["tenon_desired_packages"])
-            if isinstance(facts, dict) and isinstance(facts.get("tenon_merge_summary"), dict):
-                self.merge_summary = facts["tenon_merge_summary"]
             if isinstance(facts, dict) and "tenon_unselected_packages" in facts:
                 self.unselected_packages = self._valid_packages(facts["tenon_unselected_packages"])
         except Exception:
@@ -490,8 +486,6 @@ class CallbackModule(CallbackBase):
                 "failed": self.failed,
                 "truncated": self.truncated,
             }
-            if self.merge_summary is not None:
-                payload["merge"] = self.merge_summary
             if self.state_file:
                 self._write(self.state_file, payload)
         except Exception:
@@ -665,8 +659,6 @@ class CallbackModule(CallbackBase):
             record["log"] = self.log_file
         if self.run_id:
             record["run_id"] = self.run_id
-        if self.merge_summary is not None:
-            record["merge"] = self.merge_summary
 
         directory = os.path.dirname(self.history_file) or "."
         try:

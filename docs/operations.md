@@ -70,7 +70,7 @@ tenon capabilities select ID...  # edits selected_capabilities only; run `tenon 
 tenon capabilities deselect ID...
 ```
 
-`layer` is the highest-priority layer declaring the id; `active` is selected or
+`layer` is the last layer in `machine.yml` declaring the id; `active` is selected or
 adopted (`adopt_if_present` path exists); `platforms` is where it applies (see
 "Capability platforms" in `architecture.md`) and `offerable` is whether this
 machine's platform is one of them (`--platform Darwin|Linux` overrides it, for
@@ -81,8 +81,9 @@ orphans in `tenon orphans`.
 The layers, their questions and the answers, all in `machine.yml`:
 
 ```bash
-tenon layers list --json                 # {"schema": 1, "layers": [{name, repo, priority, ref, synced}]}, lowest priority first
-tenon layers add NAME REPO [--priority N] [--ref REF] [--json]
+tenon layers list --json                 # {"schema": 1, "layers": [{name, repo, ref, synced}]}, in merge order (the last wins)
+tenon layers add NAME REPO [--ref REF] [--json]
+tenon layers move NAME --before|--after OTHER [--json]   # {"schema": 1, "layers": [...]}
 tenon layers pin NAME REF [--json]       # or: tenon layers pin NAME --unpin
 tenon layers remove NAME [--json]
 tenon questions --json                   # {"schema": 1, "questions": [{id, type, desc, default, options, validate, layer, answer}]}
@@ -113,8 +114,9 @@ is never stored. `--answers` drops answers to undeclared questions and checks no
 its `layer.yml` is checked too) and record it only if that succeeds; on failure
 nothing is recorded and the cache is put back (an added layer's directory is
 deleted; a pinned one is synced again at its previous ref, which is the previous
-ref's current commit, not necessarily the commit it was on). `add` defaults the
-priority to the highest present plus 10 and stores `REPO` as typed. `remove`
+ref's current commit, not necessarily the commit it was on). `add` appends the
+layer last (it wins over the others) and stores `REPO` as typed; `move` reorders
+without syncing (recommended order: org, team, then personal). `remove`
 deletes the layer's cache directory and drops the answers and selections whose
 questions and capabilities no remaining layer declares (`"pruned": {"answers":
 [...], "capabilities": [...]}`); ids that were already undeclared are left alone,
@@ -133,31 +135,31 @@ read-only prefill and is never stored. Without `--json` each prints one line per
 
 `tenon layers lint` checks that every id reference in the layers resolves (see "Lint"
 in `architecture.md`). It reads the cache and `machine.yml` the CLI passes, so layers
-are taken in priority order and an id or scalar var one layer overrides in another is
-warned about; two layers of one priority defining the same id or scalar var differently
-is an error naming both layers and files (an identical duplicate is not).
+are taken in `machine.yml` order, a capability id that more than one layer declares is an error naming them, and a later layer replacing an
+earlier layer's id or scalar var is noted (an info line, never a failure).
 `--layer DIR` lints one directory alone, `--cache DIR` without `--machine FILE` reads
 the layers by name and says the order is unknown. It exits 1 when it finds an error
 (notes and warnings never fail it).
 
 `tenon explain KEY` names where a capability or question or preset id, or a top-level var,
 came from: one block per kind that has the key, each listing the winner (`*`) first
-and then every definition it overrode, highest priority first, with the layer, the file
-in it, the action (`set` for the lowest definition, `override` for a replaced one,
-`append` for a list var, `merge` for a dict var) and the value that layer supplied.
+and then every definition it replaced, latest layer first, with the layer, the file
+in it, the action (`set` for the earliest definition, `override` for a later layer
+replacing a value, `merge` for a typed list or dict var combined across layers, `disable`
+for a tombstone) and the value that layer supplied.
 The definitions are recorded by the merges apply uses, not recomputed. An unknown key
 exits 64.
 
-`add`, `pin`, `remove`, `answer` and `capabilities select|deselect` write
+`add`, `move`, `pin`, `remove`, `answer` and `capabilities select|deselect` write
 `machine.yml` and take `run.lock` (busy: 75); the others do not. A write replaces
 the file atomically (mode 0600; a symlinked `machine.yml` is written through, the
 link kept) in the canonical layout, so hand-written comments and spacing are
 dropped; the data is kept. It refuses values with control characters. A layer entry
-with a key other than `name`, `repo`, `priority` and `ref` (and a `machine.yml`
+with a key other than `name`, `repo` and `ref` (and a `machine.yml`
 with a top-level key other than `layers`, `answers` and `selected_capabilities`) is
 an error that names the key and the file and says to remove it, for every command
 that reads the file, `tenon-layers sync` and the scheduled runs included (their log
-carries the message). A numeric `ref` and a digit-only `priority` string are read
+carries the message). A numeric `ref` is read
 as the old reader did.
 
 Ask what this system owns:
@@ -450,7 +452,7 @@ directory is internal.
 | `days_since_upgrade_success` | days since the last scheduled upgrade, `null` if none |
 | `orphans` | count of stored orphans (files, packages, installed packages of unselected capabilities as of the last complete run), `0` if none; never runs `brew list`, so a package removed by hand counts until the next run |
 | `schedule` | `{"upgrade": "HH:MM", "check": "HH:MM"}`, or `null` |
-| `last_run` | the `last-run.json` contents, `null` if none or unreadable; its optional `merge` object is the history row's (`lock_bypass` lists the locks bypassed in that run; text mode prints `Locks bypassed: N (tenon explain <key>)`, which clears on the next run without them) |
+| `last_run` | the `last-run.json` contents, `null` if none or unreadable |
 | `warnings` | present only when something is wrong: a list of messages, e.g. that `last-run.json` exists but is unreadable (text mode prints the first as `Warning: …`) |
 
 `current_run` is non-null only while `run.lock` is held by a live process:
@@ -519,10 +521,7 @@ Files in `~/.local/state/tenon/` (see [architecture.md](architecture.md)):
   run. Use `status --json` to know whether a run is live.
 - `history.jsonl`: one line per run, oldest trimmed past 500. Fields: `schema_version`
   (1), `finished`, `mode`, `partial`, `result` (`ok`|`failed`), `duration_seconds`,
-  `changed`, `failed`, `ok`, `tasks`, `log`, `run_id`, `merge` (the layer merge:
-  `layers` as `{name, sha}` in merge order, `overrides` and `disabled` counting
-  registry entries a higher layer redefined or tombstoned (lock bypasses excluded: they
-  are listed in `lock_bypass`, as `<var>[<key>]` or `answer:<var>`; absent when the merge did not run).
+  `changed`, `failed`, `ok`, `tasks`, `log`, `run_id`.
 
 ### Exit codes
 
@@ -532,7 +531,7 @@ Files in `~/.local/state/tenon/` (see [architecture.md](architecture.md)):
 | 1 | failure (a failed run returns ansible-pull's code; an unreachable repo, a missing terminal, a missing path; `orphans remove` skipped or failed an item) |
 | 64 | usage error: bad arguments, unknown capability, orphan, layer or question id, a value its question refuses, an invalid layer entry, `apply --check`, a flag the platform does not use |
 | 65 | `--password-stdin` got a wrong sudo password; nothing ran |
-| 75 | `apply`, `check`, `upgrade`, `orphans remove|forget`, `layers add|pin|remove`, `answer`, `setup` or `capabilities select|deselect` refused because another run holds `run.lock` (stderr names its pid) |
+| 75 | `apply`, `check`, `upgrade`, `orphans remove|forget`, `layers add|move|pin|remove`, `answer`, `setup` or `capabilities select|deselect` refused because another run holds `run.lock` (stderr names its pid) |
 
 ### Log directory
 

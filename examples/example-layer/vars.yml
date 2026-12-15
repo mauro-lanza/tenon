@@ -1,12 +1,9 @@
 ---
 # vars.yml — variable values fed to the orchestrator's roles.
 #
-# These keys are the orchestrator's public "variable interface". List and map
-# vars hold entries keyed by a declared field; a higher layer replaces a whole
-# entry only with `override: true`, and `enabled: false` disables one. Sets
-# (packages_baseline, ...) are unioned. Scalars are overridden by the
-# highest-priority layer (with an info message printed on overlap). Only set
-# what you need.
+# These keys are the orchestrator's public "variable interface". Each list or
+# map var has a merge type and entry key; merge rules are in docs/architecture.md
+# ("Merge rules"). Only set what you need.
 #
 # vars/<platform>.yml (Darwin, Linux) has the same shape and is merged after
 # this file, only on that platform. Put platform-only values there (Homebrew

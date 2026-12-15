@@ -2,7 +2,7 @@
 contract_scalar: override
 git_global_gitignore_entries: [high, both]
 zsh_env:
-  - {name: b, value: override, override: true}
+  - {name: b, value: override}
   - {name: c, value: override}
 # A layer var colliding with an answer's payload. The answer must win (the
 # second, post-merge application), because the machine is more specific than

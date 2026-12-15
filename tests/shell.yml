@@ -2,7 +2,7 @@
 # The shell role's snippet resolution, gating and reaping. State lives in a scratch
 # dir across processes, because the role's facts persist within one play: check.sh
 # runs this once per phase (-e shell_phase=1..3 -e shell_scratch=DIR).
-# Snippets are keyed by filename across layers (beta, the higher priority, shadows
+# Snippets are keyed by filename across layers (beta, listed later, shadows
 # alpha's 40-shadow.zsh) and deploy under that filename.
 - name: Shell snippet resolution and reaping
   hosts: localhost
@@ -35,14 +35,14 @@
             content: "{{ item.content }}"
             mode: "0644"
           loop:
-            - {dest: "{{ tenon_layer_cache }}/alpha/layer.yml", content: "name: alpha\nschema_version: 3\n"}
-            - {dest: "{{ tenon_layer_cache }}/beta/layer.yml", content: "name: beta\nschema_version: 3\n"}
+            - {dest: "{{ tenon_layer_cache }}/alpha/layer.yml", content: "name: alpha\nschema_version: 4\n"}
+            - {dest: "{{ tenon_layer_cache }}/beta/layer.yml", content: "name: beta\nschema_version: 4\n"}
             - dest: "{{ shell_scratch }}/machine.yml"
               content: |
                 ---
                 layers:
-                  - {name: alpha, repo: "git@example.com:a.git", priority: 10}
-                  - {name: beta, repo: "git@example.com:b.git", priority: 20}
+                  - {name: alpha, repo: "git@example.com:a.git"}
+                  - {name: beta, repo: "git@example.com:b.git"}
         - name: Write the snippets
           ansible.builtin.copy:
             dest: "{{ item.dir }}/{{ item.name }}"
@@ -59,7 +59,7 @@
             dest: "{{ _zsh }}/user.zsh"
             content: "alias u=v\n"
             mode: "0644"
-        - name: Leave a previous run's priority-prefixed snippet and its manifest
+        - name: Leave a previous run's order-prefixed snippet and its manifest
           ansible.builtin.copy:
             dest: "{{ item.dest }}"
             content: "{{ item.content }}"
@@ -97,22 +97,29 @@
         argv:
           - "{{ ansible_playbook_python }}"
           - "{{ playbook_dir }}/../scripts/tenon_machine.py"
-          - engine-registry
+          - resolve
           - --manifest
           - "{{ shell_scratch }}/machine.yml"
           - --cache
           - "{{ tenon_layer_cache }}"
           - --platform
           - Darwin
+          - --schema-version
+          - "4"
           - --out
           - "{{ registry_file.path }}"
       changed_when: false
       environment:
         TENON_PLATFORM_DIR: "{{ playbook_dir }}/../roles/core/vars/platform"
 
-    - name: Read the registry as vars
-      ansible.builtin.include_vars:
-        file: "{{ registry_file.path }}"
+    - name: Read the registry
+      ansible.builtin.slurp:
+        src: "{{ registry_file.path }}"
+      register: registry_read
+
+    - name: Keep only the snippet sources, so the phases below set the rest
+      ansible.builtin.set_fact:
+        tenon_snippet_sources: "{{ (registry_read.content | b64decode | from_json).tenon_snippet_sources }}"
 
     - name: Run the shell role
       ansible.builtin.include_role:
@@ -145,7 +152,7 @@
       register: shadow
       when: shell_phase | int < 3
 
-    - name: Assert phase 1 (copy, render, gate closed, higher layer shadows, old name reaped)
+    - name: Assert phase 1 (copy, render, gate closed, later layer shadows, old name reaped)
       vars:
         names: "{{ deployed.files | map(attribute='path') | map('basename') | sort | list }}"
       ansible.builtin.assert:
@@ -156,7 +163,7 @@
           - (manifest.content | b64decode).splitlines() | map('basename') | sort | list == ['10-plain.zsh', '20-tpl.zsh', '40-shadow.zsh']
       when: shell_phase | int == 1
 
-    - name: Assert phase 2 (deleted snippet reaped, gate open, lower layer's snippet surfaces, disabled snippet reaped)
+    - name: Assert phase 2 (deleted snippet reaped, gate open, an earlier layer's snippet surfaces, disabled snippet reaped)
       vars:
         names: "{{ deployed.files | map(attribute='path') | map('basename') | sort | list }}"
       ansible.builtin.assert:

@@ -1,4 +1,0 @@
----
-name: bad
-schema_version: 99
-description: "Layer requiring a newer schema than this orchestrator supports"

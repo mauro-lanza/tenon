@@ -1,3 +1,0 @@
----
-repositories:
-  - {folder: /r/b, remote: "git@x:b3.git", override: true}

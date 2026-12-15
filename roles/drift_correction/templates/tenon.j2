@@ -149,14 +149,6 @@ os.write(9, (sys.argv[1] + "\n").encode())'
 # Returns 0 with the lock held, 1 with the holder's pid in LOCK_HOLDER.
 acquire_lock() {
     mkdir -p "$STATE_DIR" 2>/dev/null || true
-    # Old format: a directory with a pid file. Removed only when it holds nothing
-    # else and its holder is gone; rmdir refuses a non-empty directory.
-    if [[ -d "$LOCK_FILE" ]]; then
-        LOCK_HOLDER="$(cat "$LOCK_FILE/pid" 2>/dev/null || true)"
-        [[ -n "$LOCK_HOLDER" ]] && kill -0 "$LOCK_HOLDER" 2>/dev/null && return 1
-        rm -f -- "$LOCK_FILE/pid"
-        rmdir -- "$LOCK_FILE" 2>/dev/null || [[ ! -d "$LOCK_FILE" ]] || return 1
-    fi
     exec 9>>"$LOCK_FILE" || { printf '%s\n' "tenon: cannot open the run lock ${LOCK_FILE}" >&2; exit 1; }
     local rc=0
     "$RUNTIME_PY" -c "$LOCK_TAKE" "$$" || rc=$?
@@ -258,9 +250,11 @@ tenon — operate this machine's configuration.
 {% endif %}
   layers sync      Refresh the content-layer cache.
   layers list [--json]
-                   The layers of this machine's declaration, lowest priority first.
-  layers add NAME REPO [--priority N] [--ref REF] [--json]
-                   Sync a layer, then add it (priority defaults to the highest + 10).
+                   The layers of this machine's declaration in merge order; the last wins.
+  layers add NAME REPO [--ref REF] [--json]
+                   Sync a layer, then add it last (it wins over the others).
+  layers move NAME --before|--after OTHER [--json]
+                   Reorder a layer; the recommended order is org, team, then personal.
   layers pin NAME REF|--unpin [--json]
                    Hold a layer at a tag, branch or sha, or return it to its branch.
   layers remove NAME [--json]
@@ -874,7 +868,7 @@ cmd_layers() {
     [[ "$sub" == "new" ]] && { cmd_layers_new "$@"; return; }
     case "$sub" in
         list) machine_module layers-list "$@"; return ;;
-        add|pin|remove) machine_module_locked "layers-${sub}" "$@"; return ;;
+        add|move|pin|remove) machine_module_locked "layers-${sub}" "$@"; return ;;
     esac
     local -a args=("$@")
 

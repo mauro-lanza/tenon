@@ -89,8 +89,8 @@ your-layer/
 
 Add it during `bootstrap.sh` Phase 1, or edit
 the `layers:` block of `~/.config/tenon/machine.yml` directly (see
-[machine.example.yml](machine.example.yml)), which is also where merge `priority`
-is declared.
+[machine.example.yml](machine.example.yml)). The list order is the merge order:
+the last layer wins.
 
 The **variable interface** plus `schema_version` is the public API. Merge rules,
 the capability model, and reserved keys are all specified in

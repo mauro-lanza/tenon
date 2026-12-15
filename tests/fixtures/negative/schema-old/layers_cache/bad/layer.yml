@@ -1,4 +1,0 @@
----
-name: bad
-schema_version: 1
-description: "Layer on the pre-packages: schema, which this orchestrator no longer loads"

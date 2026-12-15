@@ -7,14 +7,13 @@
 # so half of this file restores nothing.
 #
 # ── layers ───────────────────────────────────────────────────────────────────
-# Cloned into ~/.local/share/tenon/layers/<name>/ and merged in
-# ascending priority order — higher priority wins on scalar conflicts; lists
-# append.
+# Cloned into ~/.local/share/tenon/layers/<name>/ and merged in list order:
+# a later layer wins on conflicts. Recommended order: org, then team, then
+# personal (most specific last). Reorder with `tenon layers move`.
 #   name:     unique layer name; also the layer-cache directory name
 #   repo:     git URL. Bootstrap authenticates GitHub over SSH, so prefer
 #             git@github.com:owner/repo.git — a bare `github.com:owner/repo`
 #             is completed to that form.
-#   priority: merge order (higher wins scalars)
 #   ref:      optional. A tag, branch or commit sha to hold the layer at. Without
 #             it the layer follows the repo's default branch, so every push to it
 #             reaches this machine at the next sync (the 09:00 agent included).
@@ -22,19 +21,16 @@
 layers:
   - name: public
     repo: git@github.com:your-org/tenon-layer-public.git
-    priority: 10
 
   - name: personal
     repo: git@github.com:your-org/tenon-layer-personal.git
-    priority: 20
 
   - name: work
     repo: git@github.com:your-org/tenon-layer-work.git
-    priority: 30
 
 # ── answers ──────────────────────────────────────────────────────────────────
 # Keyed by QUESTION ID, flat — not grouped by layer. Question ids merge into one
-# registry across layers and a higher-priority layer can win the same id, so an
+# registry across layers and a later layer can win the same id, so an
 # answer belongs to the machine, not to whichever layer happened to declare it.
 answers:
   git-name: "your-name"

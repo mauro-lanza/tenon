@@ -1,7 +1,6 @@
 ---
 capabilities:
   - id: cap-a
-    override: true
     desc: "A (mid)"
     packages:
       brew: mid-a

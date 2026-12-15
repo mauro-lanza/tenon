@@ -1,6 +1,6 @@
 ---
 # capabilities.yml — selectable capabilities offered in bootstrap's menu and
-# merged into the engine's capability registry (by id; the higher layer's entry replaces a lower one).
+# merged into the engine's capability registry by id. An id must be unique across layers (lint error); to customise another layer's capability, deselect it and select your own id.
 #
 # The `id` IS the capability token. Schema per item:
 #   id:               stable primary key (never rename; remembers prior answers)
@@ -34,7 +34,7 @@
 #                     `uv` and `extensions` apply everywhere). Set it for a
 #                     config-only capability that makes sense on one platform.
 #   config:           (optional) files/templates deployed when the capability is
-#                     active (highest-priority layer supplies the file):
+#                     active (the last layer supplying the file wins):
 #                       - { src: <lookup key>, dest: <path>, executable: bool,
 #                           platform: Darwin|Linux }
 #                     `platform` (optional) deploys the entry on that platform

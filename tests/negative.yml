@@ -2,11 +2,9 @@
 # Negative-path harness. Loads ONLY the orchestration role, so a run either
 # initializes cleanly or fails on a guard. Point it at a fixture set with -e:
 #
-#   ansible-playbook tests/negative.yml \
-#     -e tenon_layer_cache=tests/fixtures/negative/reserved/layers_cache \
-#     -e tenon_machine_file=tests/fixtures/negative/reserved/machine.yml
+#   ansible-playbook tests/negative.yml -e tenon_layer_cache=DIR -e tenon_machine_file=FILE
 #
-# scripts/check.sh asserts these FAIL. Reserved-key enforcement and
+# scripts/check.sh asserts these FAIL; its negative table holds the cases. Reserved-key enforcement and
 # schema_version rejection are both documented as guarantees and both had zero
 # coverage — a silently-degraded guard (an expression that always evaluates
 # false) would have looked exactly like a passing test suite.
@@ -20,7 +18,7 @@
     repositories_base_dir: "{{ ansible_facts['env']['HOME'] }}/Projects"
     homebrew_prefix: /opt/homebrew
     tenon_machine_file: "{{ playbook_dir }}/fixtures/machine.yml"
-    tenon_schema_version: 3
+    tenon_schema_version: 4
   tasks:
     - name: Initialize tenon orchestration
       ansible.builtin.import_role:

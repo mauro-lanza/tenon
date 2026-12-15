@@ -1,3 +1,0 @@
-capabilities:
-  - {id: multi, desc: "requires a list", requires: [a, b]}
-  - {id: scalar, desc: "platforms as a scalar", platforms: Darwin}

@@ -10,7 +10,7 @@
     home_dir: "{{ pin_home_root }}/home"
     tenon_layer_cache: "{{ pin_fixture }}/layers_cache"
     tenon_machine_file: "{{ pin_fixture }}/machine.yml"
-    tenon_schema_version: 3
+    tenon_schema_version: 4
     tenon_package_manager_probes:
       brew: "{{ playbook_dir }}/merge-pin.yml"
       pacman: /nonexistent/pacman
@@ -50,27 +50,29 @@
       loop_control:
         label: "{{ item.path | basename }}"
 
-    - name: Write the raw registry with the real module
+    - name: Write the raw resolved state with the real module
       ansible.builtin.command:
         argv:
           - "{{ ansible_playbook_python }}"
           - "{{ playbook_dir }}/../scripts/tenon_machine.py"
-          - engine-registry
+          - resolve
           - --manifest
           - "{{ tenon_machine_file }}"
           - --cache
           - "{{ tenon_layer_cache }}"
           - --platform
           - "{{ tenon_platform.name }}"
+          - --schema-version
+          - "{{ tenon_schema_version }}"
           - --out
-          - "{{ pin_home_root }}/engine-registry.json"
+          - "{{ pin_home_root }}/resolved.json"
       changed_when: false
       environment:
         TENON_PLATFORM_DIR: "{{ playbook_dir }}/../roles/core/vars/platform"
 
-    - name: Read the raw registry
+    - name: Read the raw resolved state
       ansible.builtin.slurp:
-        src: "{{ pin_home_root }}/engine-registry.json"
+        src: "{{ pin_home_root }}/resolved.json"
       register: pin_engine_registry
 
     - name: Merge the menus (presets) with the real module
@@ -113,7 +115,7 @@
       vars:
         document:
           active_layers: "{{ tenon_active_layers }}"
-          merged_vars: "{{ tenon_merged_vars }}"
+          vars: "{{ tenon_vars }}"
           exposed_vars:
             pin_scalar: "{{ pin_scalar }}"
             zsh_env: "{{ zsh_env }}"
@@ -127,12 +129,10 @@
           lazy_probe: "{{ pin_lazy_probe }}"
           questions: "{{ tenon_question_registry }}"
           answers: "{{ tenon_answers }}"
-          answer_vars: "{{ tenon_answer_vars }}"
-          selected_capabilities: "{{ selected_capabilities }}"
-          unknown_selections: "{{ tenon_unknown_selections }}"
+          selected_capabilities: "{{ tenon_selected_capabilities }}"
+          notices: "{{ tenon_notices }}"
           active_capabilities: "{{ tenon_active_capabilities }}"
           capability_registry: "{{ tenon_capability_registry }}"
-          unofferable: "{{ tenon_unofferable_capabilities }}"
           packages_optional: "{{ tenon_packages_optional }}"
           packages: "{{ tenon_packages }}"
           config_deploys: "{{ tenon_config_deploys }}"
@@ -141,5 +141,8 @@
           snippets: >-
             {{ dict(pin_snippet_reads.results | map(attribute='item.path') | map('basename')
                | zip(pin_snippet_reads.results | map(attribute='content') | map('b64decode'))) }}
-          registry_raw: "{{ pin_engine_registry.content | b64decode | from_json }}"
+          registry_raw: >-
+            {{ pin_engine_registry.content | b64decode | from_json
+               | dict2items | selectattr('key', 'in', ['tenon_capability_registry', 'tenon_file_sources', 'tenon_snippet_sources'])
+               | items2dict }}
           menus: "{{ pin_menus.stdout | from_json }}"

@@ -1,9 +1,0 @@
----
-layers:
-  - name: old
-    repo: git@github.com:example/old.git
-    priority: 10
-
-answers: {}
-
-selected_capabilities: []

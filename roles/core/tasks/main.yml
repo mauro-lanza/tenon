@@ -38,285 +38,65 @@
     path: "{{ tenon_machine_file }}"
   register: machine_file
 
-# Unnamed, so `answers`, `selected_capabilities` and `layers` land in play scope
-# when the playbook is run directly (every test entry point). Extra-vars from
-# the runner outrank it. A malformed file aborts here.
-- name: Read the machine declaration
-  ansible.builtin.include_vars:
-    file: "{{ tenon_machine_file }}"
-  when: machine_file.stat.exists
-
-- name: Load and merge content layers
+- name: Resolve the layers, answers and capability selection
+  # tenon_machine.py owns the merge and resolution (docs/architecture.md, "Layer merge"). Its output is
+  # loaded with include_vars, not -e (extra vars would outrank everything) and not from command output
+  # (untrusted, so a `{{ home_dir }}` in a config `dest` would not render).
   when: machine_file.stat.exists
   block:
-    # An engine update can land before the layers move to its schema: the runner that
-    # started this run synced with the old version. Re-sync here with the engine's own
-    # script and version, so the next run self-heals; see docs/architecture.md (layer schema_version).
-    - name: Read each layer's schema_version
-      ansible.builtin.slurp:
-        src: "{{ tenon_layer_cache }}/{{ item.name }}/layer.yml"
-      register: _cs_layer_manifests
-      loop: "{{ layers | default([], true) }}"
-      loop_control:
-        label: "{{ item.name }}"
-
-    - name: Check the layers are git checkouts
-      # The sync script replaces a non-git directory outright, so only a real cache is re-synced.
-      ansible.builtin.stat:
-        path: "{{ tenon_layer_cache }}/{{ item.name }}/.git"
-      register: _cs_layer_git
-      loop: "{{ layers | default([], true) }}"
-      loop_control:
-        label: "{{ item.name }}"
-
-    - name: Re-sync layers that are on another schema_version
-      ansible.builtin.command:
-        argv:
-          - "{{ role_path }}/../../scripts/tenon-layers"
-          - sync
-          - --manifest
-          - "{{ tenon_machine_file }}"
-          - --cache
-          - "{{ tenon_layer_cache }}"
-          - --schema-version
-          - "{{ tenon_schema_version }}"
-      changed_when: true
-      failed_when: false
-      check_mode: false
-      environment:
-        TENON_RUNTIME_PY: "{{ ansible_playbook_python }}"
-      when:
-        - _cs_layer_git.results | rejectattr('stat.exists') | list | length == 0
-        - >-
-          _cs_layer_manifests.results
-          | map(attribute='content') | map('b64decode') | map('from_yaml')
-          | map(attribute='schema_version', default=1)
-          | reject('eq', tenon_schema_version | int) | list | length > 0
-
-
-    # tenon_machine.py owns the layer merge (docs/architecture.md, "Layer merge"); its output is loaded
-    # with include_vars for the same reasons as the capability registry below.
-    # Answers are applied twice, before and after the layer var merge; see
-    # "Resolution order" in docs/architecture.md.
-    - name: Merge the layers' vars and questions
-      block:
-        - name: Make a scratch file for the layer merge
-          ansible.builtin.tempfile:
-            state: file
-            suffix: .json
-          register: _cs_layers_file
-          changed_when: false
-          check_mode: false
-
-        - name: Merge each layer's vars.yml and questions.yml in priority order
-          ansible.builtin.command:
-            argv:
-              - "{{ ansible_playbook_python }}"
-              - "{{ role_path }}/../../scripts/tenon_machine.py"
-              - engine-layers
-              - --manifest
-              - "{{ tenon_machine_file }}"
-              - --cache
-              - "{{ tenon_layer_cache }}"
-              - --platform
-              - "{{ tenon_platform.name }}"
-              - --schema-version
-              - "{{ tenon_schema_version }}"
-              - --out
-              - "{{ _cs_layers_file.path }}"
-          register: _cs_layers_merge
-          changed_when: false
-          check_mode: false
-
-        - name: Read the layer merge as vars
-          ansible.builtin.include_vars:
-            file: "{{ _cs_layers_file.path }}"
-
-        - name: Report scalar vars a higher-priority layer overrides
-          ansible.builtin.debug:
-            msg: "{{ item }}"
-          loop: "{{ _cs_layers_merge.stdout_lines }}"
-
-        - name: Report locks a higher layer or an answer bypassed
-          # Advisory, never drift: `tenon status` shows them from the run's `merge` summary.
-          ansible.builtin.debug:
-            msg: "{{ item }}"
-          loop: "{{ tenon_lock_findings }}"
-      always:
-        - name: Remove the scratch file
-          ansible.builtin.file:
-            path: "{{ _cs_layers_file.path }}"
-            state: absent
-          changed_when: false
-          check_mode: false
-          when: _cs_layers_file.path is defined
-
-    - name: Resolve the answer to every registered question
-      # Unanswered falls back to the declared default; answers to undeclared questions are dropped.
-      ansible.builtin.set_fact:
-        tenon_answers: "{{ _defaults | combine(_given_known) }}"
-      vars:
-        _reg: "{{ tenon_question_registry }}"
-        _defaults: >-
-          {{ dict(_reg.keys() | zip(_reg.values() | map(attribute='default', default=''))) }}
-        _given_known: >-
-          {{ (answers | default({}, true)) | dict2items
-             | selectattr('key', 'in', _reg.keys() | list) | list | items2dict }}
-
-    - name: Assert every select answer is one of its declared options
-      ansible.builtin.assert:
-        that:
-          - tenon_answers[item.key] in (item.value.options | map(attribute='value') | list)
-        fail_msg: >-
-          Answer '{{ tenon_answers[item.key] }}' for question
-          '{{ item.key }}' is not one of its options
-          ({{ item.value.options | map(attribute='value') | join(', ') }}).
-          Fix `answers.{{ item.key }}` in {{ tenon_machine_file }}, or re-run
-          bootstrap.sh.
-        quiet: true
-      loop: >-
-        {{ tenon_question_registry | dict2items
-           | selectattr('value.type', 'eq', 'select') | list }}
-      loop_control:
-        label: "{{ item.key }}"
-
-    - name: Assert every answer satisfies its question's validate pattern
-      # Bootstrap checks at the prompt; machine.yml and --answers files are not.
-      ansible.builtin.assert:
-        that:
-          - tenon_answers[item.key] | string is match(item.value.validate)
-        fail_msg: >-
-          Answer '{{ tenon_answers[item.key] }}' for question
-          '{{ item.key }}' does not match the pattern its layer declares
-          ({{ item.value.validate }}).
-          Fix `answers.{{ item.key }}` in {{ tenon_machine_file }}, or
-          re-run bootstrap.sh.
-        quiet: true
-      loop: >-
-        {{ tenon_question_registry | dict2items
-           | selectattr('value.validate', 'defined') | list }}
-      loop_control:
-        label: "{{ item.key }}"
-
-    - name: Accumulate the answers' variable payloads
-      # Two forms, both optional:
-      #   question-level `set_var: <name>`  -> <name> = the raw answer
-      #   option-level   `set: {k: v}`      -> literal vars, when that option is chosen
-      ansible.builtin.set_fact:
-        tenon_answer_vars: >-
-          {{ (tenon_answer_vars | default({}))
-             | combine(_from_question) | combine(_from_option) }}
-      loop: "{{ tenon_question_registry | dict2items }}"
-      loop_control:
-        label: "{{ item.key }}"
-      vars:
-        _a: "{{ tenon_answers[item.key] }}"
-        _from_question: >-
-          {{ {item.value.set_var: _a} if item.value.set_var is defined else {} }}
-        _chosen: >-
-          {{ (item.value.options | default([]) | selectattr('value', 'eq', _a) | list) }}
-        _from_option: >-
-          {{ (_chosen | first).set | default({}) if _chosen | length > 0 else {} }}
-
-    - name: Expose the answers' variable payloads as play scope
-      # First application, before the layer var merge; re-applied after it.
-      ansible.builtin.set_fact:
-        "{{ item.key }}": "{{ item.value }}"
-      loop: "{{ tenon_answer_vars | default({}) | dict2items }}"
-      loop_control:
-        label: "{{ item.key }}"
-
-    - name: Expose merged layer vars as the role interface
-      ansible.builtin.set_fact:
-        "{{ item.key }}": "{{ item.value }}"
-      loop: "{{ tenon_merged_vars | dict2items }}"
-      loop_control:
-        label: "{{ item.key }}"
-
-    - name: Re-apply the answers over the merged layer vars
-      # Second application: makes the answer win over a layer var of the same name.
-      ansible.builtin.set_fact:
-        "{{ item.key }}": "{{ item.value }}"
-      loop: "{{ tenon_answer_vars | default({}) | dict2items }}"
-      loop_control:
-        label: "{{ item.key }}"
-
-- name: Load the capability registry
-  # tenon_machine.py owns the capability merge (docs/architecture.md, "Layer merge"). It is loaded with
-  # include_vars, not -e (extra vars would outrank the `selected_capabilities` fold) and not from command
-  # output (untrusted, so a `{{ home_dir }}` in a config `dest` would not render).
-  when: machine_file.stat.exists
-  block:
-    - name: Make a scratch file for the registry
+    - name: Make a scratch file for the resolved state
       ansible.builtin.tempfile:
         state: file
         suffix: .json
-      register: _cs_registry_file
+      register: _cs_resolved_file
       changed_when: false
       check_mode: false
 
-    - name: Merge each layer's capabilities.yml, the highest-priority layer winning each id
+    - name: Resolve machine.yml against the layers
       ansible.builtin.command:
         argv:
           - "{{ ansible_playbook_python }}"
           - "{{ role_path }}/../../scripts/tenon_machine.py"
-          - engine-registry
+          - resolve
           - --manifest
           - "{{ tenon_machine_file }}"
           - --cache
           - "{{ tenon_layer_cache }}"
           - --platform
           - "{{ tenon_platform.name }}"
+          - --schema-version
+          - "{{ tenon_schema_version }}"
           - --out
-          - "{{ _cs_registry_file.path }}"
+          - "{{ _cs_resolved_file.path }}"
       changed_when: false
       check_mode: false
       environment:
         TENON_PLATFORM_DIR: "{{ role_path }}/vars/platform"
 
-    - name: Read the registry as vars
+    - name: Read the resolved state as vars
       ansible.builtin.include_vars:
-        file: "{{ _cs_registry_file.path }}"
+        file: "{{ _cs_resolved_file.path }}"
+
+    - name: Report overrides and selections that are ignored
+      # A warning, not a failure: a layer that briefly failed to load must not stop the run.
+      ansible.builtin.debug:
+        msg: "{{ item }}"
+      loop: "{{ tenon_notices }}"
+
+    - name: Expose the final vars as the role interface
+      # set_fact binds each value when set, in order, so a layer var templated on an answer var
+      # renders after it; see "Resolution order" in docs/architecture.md.
+      ansible.builtin.set_fact:
+        "{{ item }}": "{{ tenon_vars[item] }}"
+      loop: "{{ tenon_vars.keys() | list }}"
   always:
     - name: Remove the scratch file
       ansible.builtin.file:
-        path: "{{ _cs_registry_file.path }}"
+        path: "{{ _cs_resolved_file.path }}"
         state: absent
       changed_when: false
       check_mode: false
-      when: _cs_registry_file.path is defined
-
-- name: Find selected capabilities no layer declares
-  # Dropped by the registry lookups below, so a removed or renamed capability would silently stop installing. A fact so a test can read it.
-  ansible.builtin.set_fact:
-    tenon_unknown_selections: >-
-      {{ (selected_capabilities | default([], true))
-         | reject('in', tenon_capability_registry) | list }}
-
-- name: Warn about them
-  # A warning: a layer that briefly failed to load must not stop the run.
-  ansible.builtin.debug:
-    msg: >-
-      machine.yml selects capability id(s) no layer declares, so they are
-      ignored: {{ tenon_unknown_selections | join(', ') }}. Check the
-      id, or whether the layer that provided it is still listed.
-      `tenon layers lint` reports the same.
-  when: tenon_unknown_selections | length > 0
-
-- name: Fold capability implications from the answers into the selection
-  # A `select` option may declare `implies: [id, ...]`, the generic dependency
-  # edge: choosing an editor selects the capability that installs it.
-  ansible.builtin.set_fact:
-    selected_capabilities: "{{ (_selected + _implied) | unique | list }}"
-  vars:
-    _selected: "{{ selected_capabilities | default([], true) }}"
-    _implied: >-
-      {{ tenon_question_registry | dict2items
-         | map(attribute='value') | selectattr('options', 'defined')
-         | map(attribute='options') | flatten
-         | selectattr('value', 'in', (tenon_answers | default({})).values() | list)
-         | selectattr('implies', 'defined') | map(attribute='implies')
-         | flatten | unique | list }}
+      when: _cs_resolved_file.path is defined
 
 - name: Probe for adoptable capabilities already present
   # `adopt_if_present: <path>` makes a capability active when that path exists,
@@ -332,9 +112,8 @@
 
 - name: Resolve active capabilities (selected + adoptable-present)
   ansible.builtin.set_fact:
-    tenon_active_capabilities: "{{ (_selected + _present) | unique | list }}"
+    tenon_active_capabilities: "{{ (tenon_selected_capabilities + _present) | unique | list }}"
   vars:
-    _selected: "{{ selected_capabilities | default([], true) }}"
     _present: >-
       {{ _adopt_probe.results
          | selectattr('stat.exists') | map(attribute='item.key') | list }}
@@ -376,13 +155,11 @@
       {{ _active_entries | selectattr('reminders', 'defined')
          | map(attribute='reminders') | flatten | list }}
   vars:
-    _selected: "{{ selected_capabilities | default([], true) }}"
-    _active: "{{ tenon_active_capabilities }}"
     _selected_entries: >-
-      {{ _selected | select('in', tenon_capability_registry)
+      {{ tenon_selected_capabilities | select('in', tenon_capability_registry)
          | map('extract', tenon_capability_registry) | list }}
     _active_entries: >-
-      {{ _active | select('in', tenon_capability_registry)
+      {{ tenon_active_capabilities | select('in', tenon_capability_registry)
          | map('extract', tenon_capability_registry) | list }}
 
 # What the packages role installs: the layers' `packages_baseline` plus the
@@ -398,21 +175,3 @@
       {{ ns.out }}
   vars:
     _baseline: "{{ packages_baseline | default({}, true) }}"
-
-- name: Find selected capabilities this platform cannot offer
-  # Selecting one is still allowed here (machine.yml may be shared or hand-edited); it only warns.
-  # `offerable` is derived once, in tenon_machine.py (docs/architecture.md, "Capability platforms").
-  ansible.builtin.set_fact:
-    tenon_unofferable_selections: >-
-      {{ tenon_unofferable_capabilities
-         | select('in', selected_capabilities | default([], true)) | list }}
-
-- name: Warn about them
-  ansible.builtin.debug:
-    msg: >-
-      Selected capability id(s) cannot be offered on {{ tenon_platform.name }}
-      (their platforms or a requirement's exclude it), so their packages are
-      not installed: {{ tenon_unofferable_selections | join(', ') }}.
-      Config entries for this platform still deploy.
-      `tenon capabilities --json` shows each one's platforms.
-  when: tenon_unofferable_selections | length > 0

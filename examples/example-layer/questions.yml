@@ -1,6 +1,6 @@
 ---
 # Questions this layer offers. Optional — a layer with no questions.yml simply
-# contributes none. Merged by id as a registry, like capabilities: the higher layer's entry wins whole.
+# contributes none. Merge rules: docs/architecture.md ("Merge rules").
 #
 # WHEN TO USE A QUESTION RATHER THAN A CAPABILITY
 #

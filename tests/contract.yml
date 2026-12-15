@@ -7,7 +7,7 @@
     home_dir: "{{ ansible_facts['env']['HOME'] }}"
     tenon_layer_cache: "{{ playbook_dir }}/fixtures/layers_cache"
     tenon_machine_file: "{{ playbook_dir }}/fixtures/machine.yml"
-    tenon_schema_version: 3
+    tenon_schema_version: 4
     # Deterministic on any host: brew "present", pacman absent.
     tenon_package_manager_probes:
       brew: "{{ playbook_dir }}/contract.yml"
@@ -31,9 +31,9 @@
         tenon_lookup_key: contract.txt
         tenon_deploy_dest: "{{ contract_scratch.path }}/nested/contract.txt"
 
-    - name: Deploy a key supplied as a file by the higher layer and a template by the lower
-      # `promoted.conf` is files/promoted.conf in the HIGHER-priority layer and
-      # templates/promoted.conf.j2 in the LOWER one. Priority decides first, so the
+    - name: Deploy a key supplied as a file by the later layer and a template by the earlier
+      # `promoted.conf` is files/promoted.conf in the LATER layer and
+      # templates/promoted.conf.j2 in the EARLIER one. Layer order decides first, so the
       # file wins; a template beats a file only within one layer.
       ansible.builtin.include_role:
         name: core
@@ -44,7 +44,7 @@
 
     - name: Deploy fixture template via the engine primitive
       # The key never carries the .j2 suffix: `contract.out` resolves
-      # templates/contract.out.j2 by the one two-step rule, highest layer first.
+      # templates/contract.out.j2 by the one two-step rule, latest layer first.
       ansible.builtin.include_role:
         name: core
         tasks_from: deploy_layer_file
@@ -126,7 +126,7 @@
           - "zsh_env == {'a': 'base', 'b': 'override', 'c': 'override'}"
           # vars/<platform>.yml merges after vars.yml, and only this platform's.
           - contract_platform == ansible_facts['system']
-          # Union-by-id: `nvm` exists in both layers; the higher-priority one
+          # Union-by-id: `nvm` exists in both layers; the later one
           # replaces it wholesale, so the package is override's, not base's.
           - tenon_capability_registry['nvm'].packages.brew == 'nvm-from-override'
           - "'override wins' in tenon_capability_registry['nvm'].desc"
@@ -148,10 +148,7 @@
           # A selection this platform cannot offer is named, not silently dropped.
           - "'brew' in tenon_package_managers"
           - "'pacman' not in tenon_package_managers"
-          - "'pacman-only' in tenon_unofferable_selections"
-          - "'ripgrep' not in tenon_unofferable_selections"
-          - "'nvm' not in tenon_unofferable_selections"
-          - "'dbt' not in tenon_unofferable_selections"
+          - "'packages are not installed: pacman-only. ' in tenon_notices[-1]"
           # `extensions:` is keyed by extension manager, not package manager.
           # The engine names no editor; 'vscode' here is the layer's manager id.
           - extension_optional.keys() | list == ['vscode']
@@ -186,15 +183,15 @@
           # 'adopted' contributes despite never being selected.
           - "'Sign into VS Code settings sync' in tenon_reminders"
           - "'Adopted capability reminder' in tenon_reminders"
-          # deploy_layer_file: highest-priority layer wins, parent dir is created
+          # deploy_layer_file: the last layer wins, parent dir is created
           - (contract_deployed_file.content | b64decode | trim) == 'override file'
           - (contract_deployed_template.content | b64decode | trim) == 'override template'
-          # The higher layer's files/<key> beats a lower layer's template.
+          # The later layer's files/<key> beats an earlier layer's template.
           - >-
             (contract_promoted.content | b64decode | trim)
-            == 'verbatim from override (higher priority)'
+            == 'verbatim from override (later layer)'
           # ── Questions and answers ──────────────────────────────────────
-          # The higher-priority layer's entry for a shared id wins outright.
+          # The later layer's entry for a shared id wins outright.
           - tenon_question_registry['editor'].desc == 'Default editor (override)'
           # A stored answer is used...
           - tenon_answers['editor'] == 'picked'
@@ -208,9 +205,9 @@
           # A question-level `set_var:` assigns the raw answer.
           - contract_unanswered_var == 'fallback-value'
           # `implies:` is the generic dependency edge, replacing requires_vscode.
-          - "'implied-cap' in selected_capabilities"
+          - "'implied-cap' in tenon_selected_capabilities"
           # A selection no layer declares is reported.
-          - tenon_unknown_selections == ['ghost']
+          - "'are ignored: ghost. ' in tenon_notices[-2]"
           - "'implied-cap' in tenon_active_capabilities"
           # ORDERING, both directions. A layer var templates against an answer
           # (answers applied BEFORE the merge)...
@@ -219,7 +216,7 @@
           # again AFTER the merge). override/vars.yml sets contract_editor_cmd.
           - contract_editor_cmd == 'from-override-option'
           # Machine tier: a question MAY set keys a layer's vars.yml may not.
-          # tests/fixtures/negative/machine-tier asserts the other half — that a
+          # The check.sh negative table (reserved-key row) asserts the other half — that a
           # layer var naming the same key is still rejected.
           - repositories_base_dir == '/tmp/contract-repos'
           - drift_correction_enabled | bool

@@ -64,7 +64,7 @@ REPO_BRANCH="${BOOTSTRAP_BRANCH:-main}"
 # Layer schema_version accepted (exactly). Duplicates local.yml and
 # scripts/tenon-layers, which cannot import from each other;
 # check.sh asserts all three agree.
-SCHEMA_VERSION_MAX=3
+SCHEMA_VERSION_MAX=4
 
 export HOMEBREW_NO_ANALYTICS=1
 # One ssh for every git call. ControlPath=none: a ControlPersist master would inherit
@@ -485,15 +485,8 @@ take_run_lock() {
         info "First install: no runtime and no scheduled runs yet, so no run lock (docs/architecture.md, \"Run lock\")."
         return 0
     fi
-    local holder rc=0
+    local rc=0
     mkdir -p "$STATE_DIR"
-    # A directory is the pre-flock lock: busy while its holder lives, otherwise removed.
-    if [[ -d "$LOCK_FILE" ]]; then
-        holder="$(cat "$LOCK_FILE/pid" 2>/dev/null || true)"
-        if [[ -n "$holder" ]] && kill -0 "$holder" 2>/dev/null; then refuse_if_busy 75; fi
-        rm -f -- "$LOCK_FILE/pid"
-        rmdir -- "$LOCK_FILE" || { error "Cannot remove the old run lock directory ${LOCK_FILE}."; exit 1; }
-    fi
     exec 9>>"$LOCK_FILE" || { error "Cannot open the run lock ${LOCK_FILE}."; exit 1; }
     "$RUNTIME_PY" -c "$LOCK_TAKE" "$$" || rc=$?
     if [[ "$rc" -eq 75 ]]; then

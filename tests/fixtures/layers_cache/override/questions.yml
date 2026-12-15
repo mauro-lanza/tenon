@@ -1,5 +1,5 @@
 ---
-# Same id as base: the higher-priority layer's entry wins outright.
+# Same id as base: the later layer's entry wins outright.
 questions:
   - id: editor
     type: select

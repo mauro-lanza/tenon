@@ -1,7 +1,6 @@
 ---
 capabilities:
   - id: cap-b
-    override: true
     desc: "B (high)"
     packages:
       brew: high-b

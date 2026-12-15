@@ -2,7 +2,6 @@ pin_scalar: mid
 zsh_env:
 - name: B
   value: mid
-  override: true
 - name: C
   value: mid
 git_global_gitignore_entries:
@@ -17,3 +16,14 @@ packages_baseline:
   - wget
   pacman:
   - base-devel
+repositories:
+- {folder: /r/two, remote: 'git@x:two-fork.git'}
+- {folder: /r/three, remote: 'git@x:three.git'}
+- {folder: /r/one, enabled: false}
+opencode_permissions:
+- {action: shell, resource: 'git push *', effect: ask, order: 5}
+- {action: shell, resource: 'rm *', effect: deny, order: 100}
+zsh_plugins:
+- {path: /p/first.zsh, order: -1}
+git_config_sections:
+- {section: pull, option: ff, value: only}

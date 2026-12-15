@@ -1,4 +1,4 @@
 layers:
-  - {name: b, priority: 20, repo: r}
-  - {name: a, priority: 10, repo: r}
+  - {name: a, repo: r}
+  - {name: b, repo: r}
 selected_capabilities: [x]

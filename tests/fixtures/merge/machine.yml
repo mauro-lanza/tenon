@@ -1,8 +1,8 @@
 ---
 layers:
-  - {name: high, priority: 30, repo: r}
-  - {name: low, priority: 10, repo: r}
-  - {name: emptyvars, priority: 25, repo: r}
-  - {name: mid, priority: 20, repo: r}
-  - {name: bare, priority: 5, repo: r}
+  - {name: bare, repo: r}
+  - {name: low, repo: r}
+  - {name: mid, repo: r}
+  - {name: emptyvars, repo: r}
+  - {name: high, repo: r}
 selected_capabilities: []

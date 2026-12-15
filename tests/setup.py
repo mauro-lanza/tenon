@@ -71,15 +71,15 @@ class Lab:
         for directory in (self.home, self.brew, self.cache / "lay"):
             directory.mkdir(parents=True, exist_ok=True)
         layer = self.cache / "lay"
-        (layer / "layer.yml").write_text("name: lay\nschema_version: 3\n")
+        (layer / "layer.yml").write_text("name: lay\nschema_version: 4\n")
         for filename, key, rows in (("capabilities.yml", "capabilities", caps), ("questions.yml", "questions", questions), ("presets.yml", "presets", list(presets))):
             if rows:
                 (layer / filename).write_text(yaml.safe_dump({key: rows}))
         if with_manifest:
-            m.write_machine(self.manifest, m.Machine((m.Layer("lay", "r", 10),), {}, ()))
+            m.write_machine(self.manifest, m.Machine((m.Layer("lay", "r"),), {}, ()))
 
     def seed(self, answers=None, selected=()):
-        m.write_machine(self.manifest, m.Machine((m.Layer("lay", "r", 10),), dict(answers or {}), tuple(selected)))
+        m.write_machine(self.manifest, m.Machine((m.Layer("lay", "r"),), dict(answers or {}), tuple(selected)))
 
     def machine(self) -> m.Machine:
         return m.load_machine(self.manifest)
@@ -104,7 +104,7 @@ def run(lab: Lab, *args: str, command="setup", inputs=(), tty=True, target="Darw
             raise EOFError from None
 
     argv = ["tenon_machine.py", command, "--manifest", str(lab.manifest), "--cache", str(lab.cache), "--layers-script", str(LAYERS_SCRIPT),
-            "--schema-version", "3", "--platform", target, "--homebrew-prefix", str(lab.brew), *args]
+            "--schema-version", "4", "--platform", target, "--homebrew-prefix", str(lab.brew), *args]
     out, err = io.StringIO(), io.StringIO()
     saved = (builtins.input, m.has_terminal, sys.argv, os.environ.get("HOME"))
     builtins.input, m.has_terminal, sys.argv = fake_input, (lambda: tty), argv
@@ -266,7 +266,7 @@ with tempfile.TemporaryDirectory() as scratch:
     result = run(one, tty=False)
     check("no terminal and no --answers or --json exits 64 and changes nothing", (64, True, before), (result.code, "needs a terminal" in result.err, one.fingerprint()))
     proc = subprocess.run([sys.executable, str(ROOT / "scripts" / "tenon_machine.py"), "setup", "--manifest", str(one.manifest), "--cache", str(one.cache),
-                           "--layers-script", str(LAYERS_SCRIPT), "--schema-version", "3", "--platform", HOST, "--homebrew-prefix", str(one.brew)],
+                           "--layers-script", str(LAYERS_SCRIPT), "--schema-version", "4", "--platform", HOST, "--homebrew-prefix", str(one.brew)],
                           stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
     check("  the real stdin check agrees (no tty: 64)", 64, proc.returncode)
     result = run(one, "--answers", str(base / "no-such.yml"), tty=False)
@@ -309,28 +309,28 @@ with tempfile.TemporaryDirectory() as scratch:
     run(one, "--stage", "layers", inputs=["n"])
     check("declining every layer still writes a manifest with none", ((), True), (one.machine().layers, is_canonical(one)))
     one = lab(with_manifest=False)
-    run(one, "--stage", "layers", inputs=["y", "pub", "git@github.com:o/r.git", "", "n"])
-    check("one layer is written with the default priority", [("pub", 10)], [(layer.name, layer.priority) for layer in one.machine().layers])
+    run(one, "--stage", "layers", inputs=["y", "pub", "git@github.com:o/r.git", "n"])
+    check("one layer is written", ["pub"], [layer.name for layer in one.machine().layers])
     one = lab(with_manifest=False)
-    run(one, "--stage", "layers", inputs=["y", "a", "r1", "", "y", "b", "r2", "", "n"])
-    check("the default priority steps by 10", [("a", 10), ("b", 20)], [(layer.name, layer.priority) for layer in one.machine().layers])
+    run(one, "--stage", "layers", inputs=["y", "a", "r1", "y", "b", "r2", "n"])
+    check("layers are written in the order given", ["a", "b"], [layer.name for layer in one.machine().layers])
     one = lab()
     one.seed({"editor": "zed"}, ("alpha",))
     before = one.fingerprint()
     result = run(one, "--stage", "layers", inputs=["n"])
-    check("an existing manifest is shown and kept on `Reconfigure layers? n`", (before, True), (one.fingerprint(), "Keeping existing layer manifest" in result.out and "• lay (priority 10)" in result.out))
-    run(one, "--stage", "layers", inputs=["y", "y", "x", "rx", "5", "n"])
-    check("reconfiguring replaces the layers and keeps the answers and selections", ([("x", 5)], {"editor": "zed"}, ["alpha"]),
-          ([(layer.name, layer.priority) for layer in one.machine().layers], one.machine().answers, selected(one)))
+    check("an existing manifest is shown and kept on `Reconfigure layers? n`", (before, True), (one.fingerprint(), "Keeping existing layer manifest" in result.out and "1. lay → r" in result.out))
+    run(one, "--stage", "layers", inputs=["y", "y", "x", "rx", "n"])
+    check("reconfiguring replaces the layers and keeps the answers and selections", (["x"], {"editor": "zed"}, ["alpha"]),
+          ([layer.name for layer in one.machine().layers], one.machine().answers, selected(one)))
     one = lab()
-    m.write_machine(one.manifest, m.Machine((m.Layer("lay", "r", 10, "v1"), m.Layer("old", "ro", 20, "v2")), {"editor": "zed"}, ("alpha",)))
-    run(one, "--stage", "layers", inputs=["y", "y", "lay", "r2", "30", "y", "new", "rn", "", "n"])
+    m.write_machine(one.manifest, m.Machine((m.Layer("lay", "r", "v1"), m.Layer("old", "ro", "v2")), {"editor": "zed"}, ("alpha",)))
+    run(one, "--stage", "layers", inputs=["y", "y", "lay", "r2", "y", "new", "rn", "n"])
     check("reconfiguring keeps the answers and selections, and the ref of a layer that stays (by name); a new layer has none",
-          ([("lay", 30, "v1"), ("new", 20, "")], {"editor": "zed"}, ["alpha"]),
-          ([(layer.name, layer.priority, layer.ref) for layer in one.machine().layers], one.machine().answers, selected(one)))
+          ([("lay", "v1"), ("new", "")], {"editor": "zed"}, ["alpha"]),
+          ([(layer.name, layer.ref) for layer in one.machine().layers], one.machine().answers, selected(one)))
     one = lab(with_manifest=False)
-    result = run(one, "--stage", "layers", inputs=["y", "../bad", "r", "", "x", "r", "abc", "x", "r", "", "n"])
-    check("an invalid layer name or priority is re-prompted, not written", ([("x", 10)], True), ([(layer.name, layer.priority) for layer in one.machine().layers], "invalid" in result.out and "whole number" in result.out))
+    result = run(one, "--stage", "layers", inputs=["y", "../bad", "r", "x", "r", "n"])
+    check("an invalid layer name is re-prompted, not written", (["x"], True), ([layer.name for layer in one.machine().layers], "invalid" in result.out))
     one = lab(with_manifest=False)
     result = run(one, "--stage", "layers", "--answers", str(answers_file), tty=False)
     check("--answers without an existing manifest fails, telling the user how to configure layers", (1, True, "absent"),
@@ -345,11 +345,11 @@ with tempfile.TemporaryDirectory() as scratch:
     one = lab()
     before = one.fingerprint()
     plan = base / "layers-plan.json"
-    run(one, "--stage", "layers", "--plan-out", str(plan), inputs=["y", "y", "x", "rx", "5", "n"])
+    run(one, "--stage", "layers", "--plan-out", str(plan), inputs=["y", "y", "x", "rx", "n"])
     check("the layer prompts with --plan-out write a plan and leave machine.yml alone", (True, before), (plan.exists(), one.fingerprint()))
     run(one, "--plan", str(plan), command="setup-commit")
-    check("  setup-commit records the layers, keeping answers", [("x", 5)], [(layer.name, layer.priority) for layer in one.machine().layers])
-    run(one, "--stage", "layers", "--plan-out", str(plan), inputs=["y", "y", "y", "ry", "7", "n"])
+    check("  setup-commit records the layers, keeping answers", ["x"], [layer.name for layer in one.machine().layers])
+    run(one, "--stage", "layers", "--plan-out", str(plan), inputs=["y", "y", "y", "ry", "n"])
     m.write_machine(one.manifest, m.Machine(one.machine().layers, {"scratch": "/concurrent"}, ()))
     changed = one.fingerprint()
     result = run(one, "--plan", str(plan), command="setup-commit")
@@ -367,7 +367,7 @@ with tempfile.TemporaryDirectory() as scratch:
     one = lab(presets=PRESETS)
     master, slave = pty.openpty()
     child = subprocess.Popen([sys.executable, str(ROOT / "scripts" / "tenon_machine.py"), "setup", "--manifest", str(one.manifest), "--cache", str(one.cache),
-                              "--layers-script", str(LAYERS_SCRIPT), "--schema-version", "3", "--platform", HOST, "--homebrew-prefix", str(one.brew)],
+                              "--layers-script", str(LAYERS_SCRIPT), "--schema-version", "4", "--platform", HOST, "--homebrew-prefix", str(one.brew)],
                              stdin=slave, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True, text=True)
     before = one.fingerprint()
     time.sleep(1.5)
@@ -399,7 +399,7 @@ with tempfile.TemporaryDirectory() as scratch:
           (one.machine().answers["scratch"], is_canonical(one)))
 
     first = lab(presets=PRESETS)
-    first.manifest.write_text('---\nlayers:\n  - name: "lay"\n    repo: "r"\n    priority: 10\nanswers:\nselected_capabilities:\n')
+    first.manifest.write_text('---\nlayers:\n  - name: "lay"\n    repo: "r"\nanswers:\nselected_capabilities:\n')
     result = run(first, inputs=["3"] + [""] * 10)
     check("a layers-only or null-answers machine.yml is not an existing machine", (False, True), ("Found existing machine declaration" in result.out, "the defaults" in result.out))
 
@@ -411,7 +411,7 @@ with tempfile.TemporaryDirectory() as scratch:
 
     print("==> setup: the merged menus")
     fixtures = argparse.Namespace(manifest=ROOT / "tests/fixtures/machine.yml", cache=ROOT / "tests/fixtures/layers_cache", layers_script=LAYERS_SCRIPT,
-                                  homebrew_prefix="/opt/homebrew", platform="Darwin", schema_version=3)
+                                  homebrew_prefix="/opt/homebrew", platform="Darwin", schema_version=4)
 
     def menus(target: str) -> dict:
         fixtures.platform = target
@@ -419,11 +419,11 @@ with tempfile.TemporaryDirectory() as scratch:
         return m.merged(fixtures)
 
     darwin, linux = menus("Darwin"), menus("Linux")
-    check("layers merge highest-priority-first, deduped by id; Linux keeps config-only, pacman and flatpak items",
+    check("layers merge last-listed-first, deduped by id; Linux keeps config-only, pacman and flatpak items",
           ("nvm vscode dbt vscode-peacock ripgrep opencode zed adopted", "dbt vscode-peacock ripgrep pacman-only"),
           (" ".join(c["id"] for c in darwin["capabilities"]), " ".join(c["id"] for c in linux["capabilities"])))
-    check("  the higher-priority layer's definition wins", "Node Version Manager (override wins)", next(c["desc"] for c in darwin["capabilities"] if c["id"] == "nvm"))
-    check("questions merge deduped by id, the higher layer's winning", ("editor unanswered repositories-dir drift-agents git-email", "Default editor (override)"),
+    check("  the later layer's definition wins", "Node Version Manager (override wins)", next(c["desc"] for c in darwin["capabilities"] if c["id"] == "nvm"))
+    check("questions merge deduped by id, the later layer's winning", ("editor unanswered repositories-dir drift-agents git-email", "Default editor (override)"),
           (" ".join(q["id"] for q in darwin["questions"]), next(q["desc"] for q in darwin["questions"] if q["id"] == "editor")))
     check("presets load from the layers with their capabilities and answers", ("everything nothing", ["alpha", "zzz-last"], "picked"),
           (" ".join(p["id"] for p in darwin["presets"]), next(p["capabilities"] for p in darwin["presets"] if p["id"] == "everything"), next(p["answers"]["editor"] for p in darwin["presets"] if p["id"] == "everything")))
@@ -445,7 +445,7 @@ with tempfile.TemporaryDirectory() as scratch:
     derived = lab(caps=[{"id": "zed", "desc": "Zed", "packages": {"cask": "zed"}}, {"id": "code", "desc": "Code", "packages": {"cask": "vscode"}}],
                   questions=[{"id": "editor", "type": "select", "desc": "Editor", "default": "zed", "options_from": "editors", "options": [{"value": "none"}]}])
     layer_dir = derived.cache / "lay"
-    (layer_dir / "layer.yml").write_text("name: lay\nschema_version: 3\n")
+    (layer_dir / "layer.yml").write_text("name: lay\nschema_version: 4\n")
     editor_entries = [{"id": "zed", "label": "Zed", "capability": "zed"}, {"id": "vscode", "label": "VS Code", "capability": "code"}]
 
     def derived_menu(entries: list) -> list:
@@ -460,17 +460,17 @@ with tempfile.TemporaryDirectory() as scratch:
         root = base / f"layered{next(counter)}"
         editor_question = {"id": "editor", "type": "select", "desc": "Editor", "options_from": "editors", "options": [{"value": "none"}]}
         layers = {"base": {"questions": [{**editor_question, "default": "zed"}], "vars": {"editors": editor_entries}},
-                  "over": {"vars": {"editors": [{"id": "zed", "enabled": False, "override": True}]}}}
+                  "over": {"vars": {"editors": [{"id": "zed", "enabled": False}]}}}
         if over_questions:
             layers["over"]["questions"] = [{**editor_question, "default": "vscode"}]
         for name, files in layers.items():
             (root / "cache" / name).mkdir(parents=True)
-            (root / "cache" / name / "layer.yml").write_text(f"name: {name}\nschema_version: 3\n")
+            (root / "cache" / name / "layer.yml").write_text(f"name: {name}\nschema_version: 4\n")
             for key, document in files.items():
                 (root / "cache" / name / f"{key}.yml").write_text(yaml.safe_dump({"questions": document} if key == "questions" else document))
-        m.write_machine(root / "machine.yml", m.Machine((m.Layer("base", "r", 10), m.Layer("over", "r", 20)), dict(answers or {}), ()))
+        m.write_machine(root / "machine.yml", m.Machine((m.Layer("base", "r"), m.Layer("over", "r")), dict(answers or {}), ()))
         try:
-            m.engine_layers(argparse.Namespace(manifest=root / "machine.yml", cache=root / "cache", platform="Darwin", schema_version=3, out=root / "out.json"))
+            m.resolve(argparse.Namespace(manifest=root / "machine.yml", cache=root / "cache", platform="Darwin", schema_version=4, out=root / "out.json"))
         except m.MachineError as error:
             return str(error).splitlines()[1:]
         return []
@@ -495,7 +495,7 @@ with tempfile.TemporaryDirectory() as scratch:
     hidden_answer.seed(answers={"pick": "gui"})
     for target, expected in (("Linux", True), ("Darwin", False)):
         try:
-            m.engine_layers(argparse.Namespace(manifest=hidden_answer.manifest, cache=hidden_answer.cache, platform=target, schema_version=3, out=hidden_answer.root / "out.json"))
+            m.resolve(argparse.Namespace(manifest=hidden_answer.manifest, cache=hidden_answer.cache, platform=target, schema_version=4, out=hidden_answer.root / "out.json"))
             refused = False
         except m.MachineError as error:
             refused = "question 'pick' on Linux: answer 'gui'" in str(error) and "caskapp" in str(error)
@@ -512,13 +512,13 @@ with tempfile.TemporaryDirectory() as scratch:
         directory.mkdir()
         (directory / "present").touch()
     os.environ["HOME"] = str(merge_home)
-    merge_args = argparse.Namespace(manifest=merge_dir / "machine.yml", cache=merge_dir / "cache", platform=HOST, homebrew_prefix=str(merge_brew), schema_version=3)
+    merge_args = argparse.Namespace(manifest=merge_dir / "machine.yml", cache=merge_dir / "cache", platform=HOST, homebrew_prefix=str(merge_brew), schema_version=4)
 
     def merge_with(machine_file: str) -> dict:
         return m.merged(argparse.Namespace(**{**vars(merge_args), "manifest": merge_dir / machine_file}))
 
     menu = merge_with("machine.yml")
-    check("highest layer first, the first declaration of an id, a capability after its requirement",
+    check("latest layer first, the first declaration of an id, a capability after its requirement",
           ("shared present-tight mid-only alpha beta gamma uni quoted tab present-spaced absent orphan brew-present", "pick editor name quoted nodesc", "base mid-preset plain"),
           tuple(" ".join(i["id"] for i in menu[kind]) for kind in ("capabilities", "questions", "presets")))
     caps = {c["id"]: c for c in menu["capabilities"]}
@@ -545,12 +545,6 @@ with tempfile.TemporaryDirectory() as scratch:
     except SystemExit as error:
         cycle = str(error.code)
     check("a requires cycle stops the menu, naming the cycle", "requires cycle: cyc-a -> cyc-b -> cyc-a", cycle)
-    try:
-        merge_with("machine-nopriority.yml")
-        missing = ""
-    except m.MachineError as error:
-        missing = str(error)
-    check("a layer without a priority is a clear error", True, "priority must be a whole number" in missing)
 
 if failures:
     print(f"setup tests: {len(failures)} failure(s)", file=sys.stderr)

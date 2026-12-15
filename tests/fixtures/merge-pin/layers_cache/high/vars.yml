@@ -2,9 +2,10 @@ pin_scalar: high
 zsh_env:
 - name: C
   value: high
-  override: true
 git_global_gitignore_entries:
 - both
 - high-only
 pin_plat: high
 pin_home: '{{ home_dir }}/high'
+repositories:
+- {folder: /r/three, remote: 'git@x:three-override.git'}

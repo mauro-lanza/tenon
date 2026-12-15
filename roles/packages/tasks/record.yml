@@ -17,7 +17,7 @@
   vars:
     _owners: >-
       {%- set ns = namespace(out=[]) -%}
-      {%- for e in (selected_capabilities | default([], true))
+      {%- for e in tenon_selected_capabilities
                    | select('in', tenon_capability_registry)
                    | map('extract', tenon_capability_registry)
                    | selectattr('packages', 'defined') -%}
@@ -70,7 +70,7 @@
       {%- endfor -%}
       {{ ns.out }}
   vars:
-    _active: "{{ ((tenon_active_capabilities | default([])) + (selected_capabilities | default([], true))) | unique | list }}"
+    _active: "{{ tenon_active_capabilities | default([]) }}"
     _formula: >-
       {{ (_installed.results[0].stdout_lines if _installed.results[0].rc | default(1) == 0 else [])
          | map('regex_replace', '^.*/', '') | list }}

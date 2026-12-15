@@ -7,7 +7,8 @@
   gather_facts: false
   vars:
     tenon_package_managers: [brew, cask]
-    selected_capabilities: [cap-a]
+    tenon_selected_capabilities: [cap-a]
+    tenon_active_capabilities: [cap-a]
     tenon_capability_registry:
       cap-a:
         id: cap-a

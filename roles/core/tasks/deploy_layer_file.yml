@@ -16,7 +16,7 @@
 #   tenon_deploy_notify        handler name(s) to notify (default none)
 #
 # tenon_file_sources is resolved by scripts/tenon_machine.py (docs/architecture.md,
-# "Layer merge"): the highest-priority layer supplying the key wins, and within a
+# "Layer merge"): the last layer supplying the key wins, and within a
 # layer `templates/<key>.j2` beats `files/<key>`. A key is named WITHOUT the .j2
 # suffix; a layer promotes a file to a template by renaming it.
 

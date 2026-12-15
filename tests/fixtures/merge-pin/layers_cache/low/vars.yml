@@ -19,3 +19,20 @@ packages_baseline:
   brew:
   - jq
   - wget
+repositories:
+- folder: /r/one
+  remote: git@x:one.git
+- folder: /r/two
+  remote: git@x:two.git
+opencode_permissions:
+- action: shell
+  resource: make *
+  effect: allow
+- action: shell
+  resource: rm *
+  effect: deny
+zsh_plugins:
+- path: /p/auto.zsh
+- path: /p/syntax.zsh
+git_config_sections:
+- {section: pull, option: rebase, value: 'true'}

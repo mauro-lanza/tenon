@@ -22,7 +22,7 @@ printf '#!/bin/bash\nexec "%s" "$@"\n' "$PY" > "$H/.local/share/tenon/runtime/to
 chmod +x "$H/.local/share/tenon/runtime/tools/ansible-core/bin/python"
 
 git init -q -b main "$T/layer-src"
-printf 'name: lay\nschema_version: 3\n' > "$T/layer-src/layer.yml"
+printf 'name: lay\nschema_version: 4\n' > "$T/layer-src/layer.yml"
 printf 'capabilities:\n  - {id: cap-a, desc: A, platforms: [Darwin, Linux]}\n' > "$T/layer-src/capabilities.yml"
 printf 'questions:\n  - id: editor\n    type: select\n    desc: Editor\n    default: vim\n    options: [{value: vim}, {value: zed}]\n' > "$T/layer-src/questions.yml"
 printf 'presets:\n  - {id: starter, desc: Starter, capabilities: [cap-a], answers: {editor: zed}}\n' > "$T/layer-src/presets.yml"
@@ -72,9 +72,9 @@ echo "  ok  status, questions, presets and layers list answer with no machine.ym
 expect_rc 0 status
 [[ "$out" == "No run recorded yet. Run \`tenon check\` to populate it." ]] || fail "status on an empty machine: $out"
 expect_rc 0 version --json
-[[ "$(field '.schema')|$(field '.engine.branch')|$(field '.runtime.behind')|$(field '.layer_schema_version')" == "1|main|null|3" ]] || fail "version --json before any checkout: $out"
+[[ "$(field '.schema')|$(field '.engine.branch')|$(field '.runtime.behind')|$(field '.layer_schema_version')" == "1|main|null|4" ]] || fail "version --json before any checkout: $out"
 expect_rc 0 version
-[[ "$out" == *"Layer schema: 3"* ]] || fail "version on an empty machine: $out"
+[[ "$out" == *"Layer schema: 4"* ]] || fail "version on an empty machine: $out"
 expect_rc 0 history --json
 [[ "$(field '.schema')|$(field '.entries | length')" == "1|0" ]] || fail "history --json on an empty machine: $out"
 expect_rc 0 progress --json

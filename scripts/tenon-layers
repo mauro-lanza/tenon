@@ -16,12 +16,7 @@ usage() {
 Usage:
   tenon-layers sync --manifest PATH --cache DIR [--schema-version N]
   tenon-layers lint (--cache DIR | --layer DIR) [--machine FILE]
-  tenon-layers migrate --layer DIR [--write]
   tenon-layers capabilities (list | select ID... | deselect ID...) --manifest PATH --cache DIR [--homebrew-prefix DIR] [--platform Darwin|Linux]
-
-migrate  Rewrite a schema 2 layer as schema 3: keyed var entries, numbered `order:`,
-      sorted sets, schema_version 3. Prints a diff; --write applies it. Comments in
-      the rewritten files are lost (listed). A schema 3 layer is left alone.
 
 capabilities  list prints the merged registry as JSON, with `offerable` for --platform
       (default: this machine); select/deselect edit selected_capabilities in the
@@ -68,7 +63,7 @@ normalize_repo_url() {
 }
 
 # Duplicates local.yml's tenon_schema_version; check.sh asserts they agree.
-schema_version_max=3
+schema_version_max=4
 validate_layer() {
     machine_module check-layer "$1" "$2" --schema-version "$3" || exit 1
 }
@@ -218,7 +213,6 @@ main() {
     case "$command" in
         sync) sync_layers "$@" ;;
         lint) machine_module lint --schema-version "$schema_version_max" "$@" ;;
-        migrate) machine_module migrate "$@" ;;
         capabilities) capabilities "$@" ;;
         -h|--help|"") usage ;;
         *) die "Unknown command: $command" ;;

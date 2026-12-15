@@ -1,9 +1,8 @@
 # Static files supplied by this layer
 
-Roles resolve certain files across all layers' `files/` directories in
-descending priority order (highest-priority layer wins). The engine ships no
-content of its own, so a key no layer supplies is simply not deployed. A private
-layer can override a file shipped by a public one.
+Roles resolve certain files across all layers' `files/` directories; merge rules
+are in `docs/architecture.md` ("Files and snippets"). The engine ships no
+content of its own, so a key no layer supplies is simply not deployed.
 
 Any key below may instead be supplied as `../templates/<key>.j2`, which is
 rendered rather than copied. The key is unchanged; see `docs/architecture.md`.
@@ -32,7 +31,7 @@ data, and so is the decision to run it on a schedule.
 ## Shell snippets: `files/shell/*.zsh`
 
 Every `*.zsh` here is deployed into `~/.zsh/` under its own filename (a
-same-named snippet in a lower-priority layer is shadowed; load order is the `NN`
+same-named snippet in an earlier layer is shadowed; load order is the `NN`
 prefix, then name) and sourced by the layer-provided `~/.zshrc`. Use these for
 aliases, functions, PATH tweaks, and tool integrations.
 

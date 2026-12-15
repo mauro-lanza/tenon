@@ -46,7 +46,7 @@
     # One log per run; see LOG_DIR in the runner. Where per the platform profile.
     tenon_log_dir: "{{ home_dir }}/{{ tenon_platform.log_dir }}"
     # The layer schema_version this orchestrator accepts, exactly.
-    tenon_schema_version: 3
+    tenon_schema_version: 4
 
   pre_tasks:
     - name: Initialize tenon orchestration

@@ -9,24 +9,17 @@
     "active_layers": [
         {
             "name": "low",
-            "priority": 10,
             "repo": "git@github.com:example/low.git"
         },
         {
             "name": "mid",
-            "priority": 20,
             "repo": "git@github.com:example/mid.git"
         },
         {
             "name": "high",
-            "priority": 30,
             "repo": "git@github.com:example/high.git"
         }
     ],
-    "answer_vars": {
-        "pin_answer_var": "low-default",
-        "pin_choice_var": "from-high-second"
-    },
     "answers": {
         "pin-choice": "second",
         "pin-low-only": "low-default"
@@ -236,41 +229,16 @@
         ],
         "schema": 1
     },
-    "merged_vars": {
-        "git_global_gitignore_entries": [
-            "both",
-            "dup",
-            "high-only",
-            "high-platform",
-            "low-only",
-            "low-platform",
-            "mid-only",
-            "new"
-        ],
-        "packages_baseline": {
-            "brew": [
-                "curl",
-                "jq",
-                "wget"
-            ],
-            "pacman": [
-                "base-devel"
-            ]
-        },
-        "pin_home": "<HOME>/high",
-        "pin_number": 1,
-        "pin_plat": "high-platform",
-        "pin_scalar": "high",
-        "pin_uses_answer": "low-default/suffix",
-        "zsh_env": {
-            "A": "low",
-            "B": "mid",
-            "C": "high"
-        },
-        "zsh_path_prepend": [
-            "<HOME>/list"
-        ]
-    },
+    "notices": [
+        "Layer 'low' overrides scalar 'pin_plat': 'low' -> 'low-platform'",
+        "Layer 'mid' overrides scalar 'pin_scalar': 'low' -> 'mid'",
+        "Layer 'mid' overrides scalar 'pin_plat': 'low-platform' -> 'mid'",
+        "Layer 'high' overrides scalar 'pin_scalar': 'mid' -> 'high'",
+        "Layer 'high' overrides scalar 'pin_plat': 'mid' -> 'high'",
+        "Layer 'high' overrides scalar 'pin_home': '<HOME>/low' -> '<HOME>/high'",
+        "Layer 'high' overrides scalar 'pin_plat': 'high' -> 'high-platform'",
+        "machine.yml selects capability id(s) no layer declares, so they are ignored: ghost. Check the id, or whether the layer that provided it is still listed. `tenon layers lint` reports the same."
+    ],
     "packages": {
         "brew": [
             "curl",
@@ -409,8 +377,7 @@
                 "src": "<CACHE>/high/files/shell/40-both.zsh.j2",
                 "template": true
             }
-        },
-        "tenon_unofferable_capabilities": []
+        }
     },
     "reminders": [
         "Reminder from high"
@@ -428,8 +395,79 @@
         "30-low-only.zsh": "alias low_only=1\n",
         "40-both.zsh": "alias both=template-high\n"
     },
-    "unknown_selections": [
-        "ghost"
-    ],
-    "unofferable": []
+    "vars": {
+        "git_config_sections": {
+            "pull": {
+                "ff": "only",
+                "rebase": "true"
+            }
+        },
+        "git_global_gitignore_entries": [
+            "both",
+            "dup",
+            "high-only",
+            "high-platform",
+            "low-only",
+            "low-platform",
+            "mid-only",
+            "new"
+        ],
+        "opencode_permissions": [
+            {
+                "action": "shell",
+                "effect": "ask",
+                "resource": "git push *"
+            },
+            {
+                "action": "shell",
+                "effect": "deny",
+                "resource": "rm *"
+            },
+            {
+                "action": "shell",
+                "effect": "allow",
+                "resource": "make *"
+            }
+        ],
+        "packages_baseline": {
+            "brew": [
+                "curl",
+                "jq",
+                "wget"
+            ],
+            "pacman": [
+                "base-devel"
+            ]
+        },
+        "pin_answer_var": "low-default",
+        "pin_choice_var": "from-high-second",
+        "pin_home": "<HOME>/high",
+        "pin_number": 1,
+        "pin_plat": "high-platform",
+        "pin_scalar": "high",
+        "pin_uses_answer": "low-default/suffix",
+        "repositories": [
+            {
+                "folder": "/r/two",
+                "remote": "git@x:two-fork.git"
+            },
+            {
+                "folder": "/r/three",
+                "remote": "git@x:three-override.git"
+            }
+        ],
+        "zsh_env": {
+            "A": "low",
+            "B": "mid",
+            "C": "high"
+        },
+        "zsh_path_prepend": [
+            "<HOME>/list"
+        ],
+        "zsh_plugins": [
+            "/p/first.zsh",
+            "/p/auto.zsh",
+            "/p/syntax.zsh"
+        ]
+    }
 }

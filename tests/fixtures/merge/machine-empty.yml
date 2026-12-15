@@ -1,4 +1,4 @@
 ---
 layers:
-  - {name: empty, priority: 10, repo: r}
+  - {name: empty, repo: r}
 selected_capabilities: []

@@ -1,4 +1,6 @@
 ---
 clash_var: first
+repositories:
+  - {folder: /r/b, remote: "git@x:b.git"}
 dated_var: 2026-01-31
 stamped_var: 2026-01-31 10:20:30

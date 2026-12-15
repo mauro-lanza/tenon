@@ -1,9 +1,9 @@
 ---
 capabilities:
-  # Union-by-id collision: `nvm` is ALSO defined in the base layer. The higher
-  # priority layer must win outright (desc AND packages), not merge field-wise.
+  # Union-by-id collision: `nvm` is ALSO defined in the base layer. The later
+  # layer must win outright (desc AND packages), not merge field-wise.
   # Until this fixture existed, base and override shared zero ids, so the
-  # combine() implementing the documented "higher priority wins" rule was never
+  # combine() implementing the documented "last layer wins" rule was never
   # exercised — a regression making the LOWER layer win passed the whole suite.
   - id: nvm
     desc: "Node Version Manager (override wins)"

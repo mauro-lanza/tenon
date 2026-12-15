@@ -1,12 +1,8 @@
 ---
 layers:
-  - name: first
-    repo: git@github.com:example/first.git
-    priority: 10
-  - name: second
-    repo: git@github.com:example/second.git
-    priority: 10
-
+  - {name: low, repo: r}
+  - {name: first, repo: r}
+  - {name: second, repo: r}
+  - {name: high, repo: r}
 answers: {}
-
 selected_capabilities: []

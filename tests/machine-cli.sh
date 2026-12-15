@@ -1,5 +1,5 @@
 #!/bin/bash
-# The machine.yml writer and the commands built on it (layers list|add|pin|remove,
+# The machine.yml writer and the commands built on it (layers list|add|move|pin|remove,
 # questions, answer, presets, capabilities select|deselect), driven through the
 # RENDERED runner against a scratch HOME and local git repos: no network, and
 # nothing under the real ~/.config/tenon or ~/.local/share/tenon is touched.
@@ -67,8 +67,8 @@ with tempfile.TemporaryDirectory() as scratch:
     assert yaml.safe_load(empty.read_text()) == {"layers": [], "answers": {}, "selected_capabilities": []}
     assert oct(empty.stat().st_mode & 0o777) == "0o600"
 
-    for key in ("private", "extra"):
-        target.write_text(legacy.read_text().replace('    priority: 10\n', f'    priority: 10\n    {key}: false\n', 1))
+    for key in ("private", "priority"):
+        target.write_text(legacy.read_text().replace('    ref: "v1.2"\n', f'    ref: "v1.2"\n    {key}: 10\n', 1))
         try:
             m.load_machine(target)
         except m.MachineError as error:
@@ -83,19 +83,11 @@ with tempfile.TemporaryDirectory() as scratch:
     else:
         raise AssertionError("unknown top-level key accepted")
 
-    # Values the old bash reader accepted: a numeric ref, a digit-string priority.
+    # A value the old bash reader accepted: a numeric ref.
     for ref, expected in (("12", "12"), ("1.2", "1.2"), ('"v1"', "v1")):
-        target.write_text(f'layers:\n  - {{name: a, repo: r, priority: "30", ref: {ref}}}\n')
+        target.write_text(f'layers:\n  - {{name: a, repo: r, ref: {ref}}}\n')
         layer = m.load_machine(target).layers[0]
-        assert (layer.priority, layer.ref) == (30, expected), layer
-    for bad in ('priority: "3x"', "priority: -1", "priority: 1.5"):
-        target.write_text(f"layers:\n  - {{name: a, repo: r, {bad}}}\n")
-        try:
-            m.load_machine(target)
-        except m.MachineError as error:
-            assert "priority must be a whole number" in str(error), error
-        else:
-            raise AssertionError(f"{bad} accepted")
+        assert layer.ref == expected, layer
 
     # A symlinked machine.yml is written through: the link stays, its target changes.
     real = Path(scratch) / "real" / "machine.yml"
@@ -127,14 +119,14 @@ parity() {
     [[ "$via_module" == *"$expect"* ]] || fail "the module rejected '$label' for the wrong reason: $via_module"
     [[ ! -e "$T/parity/cache" ]] || fail "sync touched the cache before rejecting: $label"
 }
-parity "bad name" "Layer name '../x' is invalid" $'layers:\n  - {name: "../x", repo: r, priority: 1}\n'
-parity "dotdot name" "must not contain '..'" $'layers:\n  - {name: "a..b", repo: r, priority: 1}\n'
-parity "repo starting with a dash" "repo must not start with '-'" $'layers:\n  - {name: a, repo: "--upload-pack=x", priority: 1}\n'
-parity "missing repo" "Layer 'a' is missing repo" $'layers:\n  - {name: a, priority: 1}\n'
-parity "text priority" "priority must be a whole number" $'layers:\n  - {name: a, repo: r, priority: high}\n'
-parity "bad ref" "ref '--upload-pack=x' is invalid" $'layers:\n  - {name: a, repo: r, priority: 1, ref: "--upload-pack=x"}\n'
-parity "unknown key" "unknown key 'private'" $'layers:\n  - {name: a, repo: r, priority: 1, private: true}\n'
-parity "duplicate name" "Duplicate layer name in manifest: a" $'layers:\n  - {name: a, repo: r, priority: 1}\n  - {name: a, repo: s, priority: 2}\n'
+parity "bad name" "Layer name '../x' is invalid" $'layers:\n  - {name: "../x", repo: r}\n'
+parity "dotdot name" "must not contain '..'" $'layers:\n  - {name: "a..b", repo: r}\n'
+parity "repo starting with a dash" "repo must not start with '-'" $'layers:\n  - {name: a, repo: "--upload-pack=x"}\n'
+parity "missing repo" "Layer 'a' is missing repo" $'layers:\n  - {name: a}\n'
+parity "priority key" "unknown key 'priority'" $'layers:\n  - {name: a, repo: r, priority: 10}\n'
+parity "bad ref" "ref '--upload-pack=x' is invalid" $'layers:\n  - {name: a, repo: r, ref: "--upload-pack=x"}\n'
+parity "unknown key" "unknown key 'private'" $'layers:\n  - {name: a, repo: r, private: true}\n'
+parity "duplicate name" "Duplicate layer name in manifest: a" $'layers:\n  - {name: a, repo: r}\n  - {name: a, repo: s}\n'
 echo "  ok  tenon-layers sync and the module reject the same 8 bad manifests, the same way, before any git call"
 
 echo "==> machine.yml commands (rendered runner, scratch HOME)"
@@ -170,7 +162,7 @@ git_commit() { git -C "$1" -c user.email=t@t -c user.name=t commit -qam "$2"; }
 mklayer() {
     local name="$1" dir="$T/src/$1"
     git init -q -b main "$dir"
-    printf 'name: %s\nschema_version: 3\n' "$name" > "$dir/layer.yml"
+    printf 'name: %s\nschema_version: 4\n' "$name" > "$dir/layer.yml"
     echo one > "$dir/marker"
     cat > "$dir/capabilities.yml"
     git -C "$dir" add -A
@@ -213,22 +205,31 @@ golden layers-list-empty
 [[ "$(field '.schema')|$(field '.layers | length')" == "1|0" ]] || fail "empty layers list: $out"
 [[ ! -e "$MACHINE" ]] || fail "a read-only command created machine.yml"
 
-# add: default priority is highest + 10; the layer is synced before it is recorded.
+# add: appends the layer last; it is synced before it is recorded.
 expect_rc 0 tn layers add alpha "$T/src/alpha" --json
 golden layers-add
-[[ "$(field '.schema')|$(field '.layer.name')|$(field '.layer.priority')|$(field '.layer.ref')|$(field '.layer.synced')" == "1|alpha|10|null|true" ]] \
+[[ "$(field '.schema')|$(field '.layer.name')|$(field '.layer.ref')|$(field '.layer.synced')" == "1|alpha|null|true" ]] \
     || fail "layers add JSON: $out"
 [[ -f "$T/cache/alpha/layer.yml" && "$(file_mode "$MACHINE")" == 600 ]] || fail "add did not sync the layer or write 0600"
 expect_rc 0 tn layers add beta "$T/src/beta" --json
-[[ "$(field '.layer.priority')" == 20 ]] || fail "default priority is not max + 10: $out"
-expect_rc 0 tn layers add gamma "$T/src/gamma" --priority 5 --ref main --json
-[[ "$(field '.layer.priority')|$(field '.layer.ref')" == "5|main" ]] || fail "add --priority/--ref: $out"
+expect_rc 0 tn layers add gamma "$T/src/gamma" --ref main --json
+[[ "$(field '.layer.ref')" == "main" ]] || fail "add --ref: $out"
+expect_rc 0 tn layers list --json
+[[ "$(field '[.layers[].name] | join(",")')" == "alpha,beta,gamma" ]] || fail "add did not append: $out"
+# move: reorders by name; the merge order is the list order.
+expect_rc 0 tn layers move gamma --before alpha --json
+[[ "$(field '[.layers[].name] | join(",")')" == "gamma,alpha,beta" ]] || fail "move --before: $out"
+expect_rc 0 tn layers move alpha --after beta
+expect_rc 0 tn layers move alpha --after gamma
+expect_rc 64 tn layers move alpha --before alpha
+expect_rc 64 tn layers move alpha --before nosuch
+expect_rc 64 tn layers move alpha
 expect_rc 0 tn layers list --json
 golden layers-list
 [[ "$(field '[.layers[].name] | join(",")')|$(field '[.layers[].synced] | join(",")')" == "gamma,alpha,beta|true,true,true" ]] \
     || fail "layers list order or shape: $out"
 [[ "$(file_mode "$MACHINE")" == 600 && -z "$(find "$T" -maxdepth 1 -name '.none.yml.*')" ]] || fail "writer left a temp file or a loose mode"
-echo "  ok  layers list/add: JSON shape, default priority, sync before record, 0600"
+echo "  ok  layers list/add/move: JSON shape, add appends, move reorders, sync before record, 0600"
 
 # add and pin roll back: the entry is never recorded and the cache is restored.
 snapshot
@@ -245,7 +246,6 @@ expect_rc 64 tn layers add evil -- -x
 [[ "$out" == *"must not start with '-'"* && ! -e "$T/cache/evil" ]] || fail "dash repo: $out"
 expect_rc 64 tn layers add evil "$T/src/alpha" --ref=-bad
 [[ "$out" == *"is invalid"* ]] || fail "bad ref on add: $out"
-expect_rc 64 tn layers add evil "$T/src/alpha" --priority high
 unchanged "a refused add"
 expect_rc 1 tn layers pin alpha no-such-tag
 [[ "$out" == *"could not fetch ref"* && "$(cat "$T/cache/alpha/marker")" == two ]] || fail "unknown ref pin: $out"
@@ -344,7 +344,7 @@ golden layers-remove
     || fail "layers remove JSON: $out"
 [[ ! -e "$T/cache/beta" && -d "$T/cache/alpha" ]] || fail "remove did not delete exactly the layer's cache"
 [[ "$(yq -r '.answers | keys | sort | join(",")' "$MACHINE")|$(yq -r '.selected_capabilities | join(",")' "$MACHINE")|$(yq -r '[.layers[].name] | join(",")' "$MACHINE")" \
-    == "editor,email,flag,ghost|cap-shared,cap-a|alpha,gamma" ]] || fail "remove kept the wrong data: $(cat "$MACHINE")"
+    == "editor,email,flag,ghost|cap-shared,cap-a|gamma,alpha" ]] || fail "remove kept the wrong data: $(cat "$MACHINE")"
 expect_rc 64 tn layers remove beta
 expect_rc 0 tn layers remove gamma --json
 [[ "$(field '.pruned.answers | length')|$(field '.pruned.capabilities | length')" == "0|0" && ! -e "$T/cache/gamma" ]] || fail "remove gamma: $out"
@@ -417,16 +417,16 @@ PY
 echo "  ok  setup: 64 without a terminal, plan recorded under the lock, no-op run writes nothing, busy lock refuses (75) after prompting, --stage=layers spelling, Ctrl-C leaves no plan file"
 
 # An unknown key in a layer entry is a clear error through the CLI too.
-printf -- '---\nlayers:\n  - {name: a, repo: r, priority: 1, private: true}\n' > "$MACHINE"
+printf -- '---\nlayers:\n  - {name: a, repo: r, private: true}\n' > "$MACHINE"
 expect_rc 1 tn layers list
 [[ "$out" == *"unknown key 'private'"* && "$out" == *"Remove it from $MACHINE"* ]] || fail "unknown key through the CLI: $out"
 echo "  ok  unknown layer key rejected with its name and the file to fix"
 
 # Marker defaults are filled from `gh api user`; --answers records them for questions it leaves out.
 mkdir -p "$T/cache/ghl" "$T/ghbin"
-printf 'name: ghl\nschema_version: 3\n' > "$T/cache/ghl/layer.yml"
+printf 'name: ghl\nschema_version: 4\n' > "$T/cache/ghl/layer.yml"
 printf 'questions:\n  - {id: gh-name, type: text, desc: Name, default: "{{ github_name }}"}\n  - {id: gh-email, type: text, desc: Email, default: "{{github_noreply_email}}"}\n' > "$T/cache/ghl/questions.yml"
-printf -- '---\nlayers:\n  - {name: ghl, repo: r, priority: 1}\n' > "$MACHINE"
+printf -- '---\nlayers:\n  - {name: ghl, repo: r}\n' > "$MACHINE"
 printf '#!/bin/sh\necho %s\n' "'{\"login\": \"octo\", \"id\": 42, \"name\": null}'" > "$T/ghbin/gh"
 chmod +x "$T/ghbin/gh"
 expect_rc 0 env PATH="$T/ghbin:$PATH" HOME="$T/home" "$T/bin/tenon" questions --json
