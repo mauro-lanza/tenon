@@ -32,9 +32,15 @@ bump means updating the layers and re-provisioning. Bump it in all three places 
 changing that contract in a breaking way. They cannot import from each other, so
 `check.sh` asserts they agree instead.
 
-A layer that disagrees with the engine is rejected: the runner's sync and
+A layer that disagrees with the engine is rejected: the play's layer sync and
 `resolve` (`tenon_machine.py`) name the layer and its version. Schema bumps are
 breaking; update the layer, then `tenon layers sync`.
+
+**Layer sync.** The play syncs the cache itself, in `core` just before `resolve`
+(`tags: always`, so narrowed and `--check` runs too), with the `scripts/tenon-layers`
+of the checkout ansible-pull just updated. A runner-side sync would use the previously
+installed helper and its old schema after a bump, leaving the cache stale against the
+new `resolve`. A failed sync warns and the run continues on the cached content.
 
 Anything that changes the machine (a package, a file, a scheduled agent, a login
 check, a repository clone) belongs to a capability, so it is selectable; `vars.yml`
@@ -1080,7 +1086,7 @@ real task starts, not double counting.
 Handlers are counted too: they run after the last ordinary task, so a bar sized
 to the estimate would otherwise sit at 100% through them.
 
-A `launching` marker is written by the runner **before** the layer sync, not by
+A `launching` marker is written by the runner **before** ansible-pull, not by
 the callback. Between invoking a run and its first task there are several
 seconds of git, during which the file would otherwise still describe the
 previous run — so a reader would show "not running" after being asked to run, or

@@ -277,15 +277,6 @@ To clone repositories that are missing:  tenon apply --tags repositories
 EOF
 }
 
-# Refresh every content layer before the playbook. ansible-pull updates only the
-# orchestrator; a layer that lags the engine fails any run that spans both.
-# Every mode does this, including `apply`.
-sync_layers() {
-    [[ -f "$MACHINE_FILE" && -n "$LAYER_CACHE" ]] || return 0
-    TENON_RUNTIME_PY="$RUNTIME_PY" "$LAYER_SYNC" sync --manifest "$MACHINE_FILE" --cache "$LAYER_CACHE" \
-        --schema-version {{ tenon_schema_version }}
-}
-
 # Any mode that runs the playbook records what it did. `partial` marks a
 # narrowed run, which must not read as a verdict on the whole machine.
 #
@@ -335,12 +326,6 @@ run_foreground() {
         return 1
     fi
 
-    if [[ -t 1 ]]; then
-        sync_layers 2>&1 | tee -a "$RUN_LOG"
-        [[ ${PIPESTATUS[0]} -eq 0 ]] || printf '%s\n' "WARN: layer sync failed; continuing with cached content" >&2
-    else
-        sync_layers >> "$RUN_LOG" 2>&1 || log "WARN: layer sync failed; continuing with cached content"
-    fi
     # Hand-run modes record state too, or `status` would describe the scheduled
     # agent's last run.
     state_env "$mode" "$partial"
@@ -524,7 +509,6 @@ cmd_upgrade() {
     # run: this is the one most likely to fail.
     require_lock || { local rc=$?; unset TENON_SUDO_PASSWORD; return "$rc"; }
     start_run_log upgrade
-    sync_layers || printf '%s\n' "WARN: layer sync failed; continuing with cached content" >&2
     # Always partial: `--tags upgrade` says nothing about the rest of the machine.
     state_env upgrade 1
     "$ANSIBLE_PULL" "${ARGS[@]}" --tags upgrade \
@@ -771,8 +755,6 @@ run_scheduled() {
         log "RESULT: skipped — ${REPO_URL} unreachable (offline, port 22 blocked, or SSH key unavailable)"
         exit 0
     fi
-
-    sync_layers >> "$RUN_LOG" 2>&1 || log "WARN: layer sync failed; continuing with cached content"
 
     # check:   -e packages_brew_update=false: `state=present` never upgrades, so the
     #          index refresh detects nothing.

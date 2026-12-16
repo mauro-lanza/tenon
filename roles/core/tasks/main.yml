@@ -52,6 +52,32 @@
       changed_when: false
       check_mode: false
 
+    - name: Sync the layers with the pulled engine's helper
+      # Runs here, not in the runner: the helper must be the one that matches this schema (docs/architecture.md, "Layer sync").
+      ansible.builtin.command:
+        argv:
+          - /bin/bash
+          - "{{ role_path }}/../../scripts/tenon-layers"
+          - sync
+          - --manifest
+          - "{{ tenon_machine_file }}"
+          - --cache
+          - "{{ tenon_layer_cache }}"
+          - --schema-version
+          - "{{ tenon_schema_version }}"
+      register: _cs_layer_sync
+      when: tenon_sync_layers
+      changed_when: false
+      failed_when: false
+      check_mode: false
+      environment:
+        TENON_RUNTIME_PY: "{{ ansible_playbook_python }}"
+
+    - name: Warn when the layer sync failed
+      ansible.builtin.debug:
+        msg: "WARN: layer sync failed; continuing with cached content: {{ (_cs_layer_sync.stderr | default('', true)).splitlines() | last | default('') }}"
+      when: tenon_sync_layers and _cs_layer_sync.rc != 0
+
     - name: Resolve machine.yml against the layers
       ansible.builtin.command:
         argv:

@@ -8,6 +8,7 @@
     tenon_layer_cache: "{{ playbook_dir }}/fixtures/layers_cache"
     tenon_machine_file: "{{ playbook_dir }}/fixtures/machine.yml"
     tenon_schema_version: 4
+    tenon_sync_layers: false
     # Deterministic on any host: brew "present", pacman absent.
     tenon_package_manager_probes:
       brew: "{{ playbook_dir }}/contract.yml"

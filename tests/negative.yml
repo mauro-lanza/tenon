@@ -19,6 +19,7 @@
     homebrew_prefix: /opt/homebrew
     tenon_machine_file: "{{ playbook_dir }}/fixtures/machine.yml"
     tenon_schema_version: 4
+    tenon_sync_layers: false
   tasks:
     - name: Initialize tenon orchestration
       ansible.builtin.import_role:

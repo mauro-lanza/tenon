@@ -12,7 +12,7 @@ SECTION_TIMEOUT="${TENON_CHECK_SECTION_TIMEOUT:-600}"
 
 # Section names, in run order. Each is a function of the same name with `-`
 # turned into `_`, defined below.
-SECTIONS=(shellcheck bootstrap watchdog templates syntax contract merge-pin var-shapes machine machine-cli cli-first-run setup run-state runstate
+SECTIONS=(shellcheck bootstrap watchdog templates syntax contract merge-pin var-shapes machine machine-cli cli-first-run layer-sync setup run-state runstate
           manifest progress roles runner negative layers agreement ansible-lint)
 
 verbose="${TENON_CHECK_VERBOSE:-0}"
@@ -704,6 +704,11 @@ TENON_PY="$TENON_PY" ./tests/machine-cli.sh
 section_cli_first_run() {
 echo "==> The command on a machine with no machine.yml"
 TENON_PY="$TENON_PY" ./tests/cli-first-run.sh
+}
+
+section_layer_sync() {
+echo "==> The play syncs the layer cache before resolving"
+./tests/layer-sync.sh
 }
 
 # The read-only run-state views (tenon_runstate.py): the rules that need a clock or a

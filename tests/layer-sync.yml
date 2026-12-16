@@ -1,0 +1,16 @@
+---
+# Runs only core against a real layer cache; tests/layer-sync.sh drives it with -e tenon_layer_cache, tenon_machine_file and tenon_sync_layers.
+- name: Layer sync inside the play
+  hosts: localhost
+  connection: local
+  gather_facts: true
+  vars:
+    home_dir: "{{ ansible_facts['env']['HOME'] }}"
+    repositories_base_dir: "{{ ansible_facts['env']['HOME'] }}/Projects"
+    homebrew_prefix: /opt/homebrew
+    tenon_schema_version: 4
+  tasks:
+    - name: Initialize tenon orchestration
+      ansible.builtin.import_role:
+        name: core
+      tags: [always]

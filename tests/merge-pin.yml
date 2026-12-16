@@ -11,6 +11,7 @@
     tenon_layer_cache: "{{ pin_fixture }}/layers_cache"
     tenon_machine_file: "{{ pin_fixture }}/machine.yml"
     tenon_schema_version: 4
+    tenon_sync_layers: false
     tenon_package_manager_probes:
       brew: "{{ playbook_dir }}/merge-pin.yml"
       pacman: /nonexistent/pacman

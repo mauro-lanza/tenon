@@ -428,7 +428,7 @@ The point is runs you did **not** start — the 09:00 upgrade and the 10:00 chec
 are otherwise invisible while they happen, and "is it stuck or is it working"
 had no answer short of reading the log afterwards.
 
-It reports `starting` during the layer sync and `ansible-pull` fetch, before the
+It reports `starting` during the `ansible-pull` fetch, before the
 first task exists, and says so plainly if a run was interrupted rather than
 animating a bar for a process that died.
 
@@ -463,7 +463,7 @@ directory is internal.
  "phase": "running", "task": "homebrew : Install casks", "n": 88, "total": 202, "indeterminate": false}
 ```
 
-`phase` is `launching` (before ansible starts: git, layer sync; `task` null,
+`phase` is `launching` (before ansible starts: git; `task` null,
 `n` 0), `running`, or `stalled` (process alive, no progress for `STALLED_AFTER_SECONDS`, 300 s, in `scripts/tenon_runstate.py`).
 `total` is the largest task count among the last 5 completed non-partial runs of
 the same mode, `null` without history; `indeterminate` is true when `total` is
