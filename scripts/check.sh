@@ -437,17 +437,9 @@ ent_expect "$ent_out" \
     "ERROR: capability 'c1' is declared by layers low and high; ids must be unique across layers" \
     "question 'q1' from low is overridden by high" \
     "preset 'p1' from low is overridden by high"
-ent_apply >/dev/null
-"$TENON_PY" -B - "$ent_dir" <<'PY'
-import json, sys
-resolved = json.load(open(f"{sys.argv[1]}/layers.json"))
-registry, questions = resolved["tenon_capability_registry"], resolved["tenon_question_registry"]
-assert registry["c1"]["desc"] == "high", registry
-assert questions["q1"]["default"] == "high", questions
-PY
 printf 'capabilities:\n  - {id: c2, desc: high}\n' > "$ent_dir/cache/high/capabilities.yml"
 ent_out="$(ent_lint)" || { echo "ERROR: lint rejected unique capability ids: $ent_out" >&2; exit 1; }
-echo "  ok  a capability id two layers declare is a lint error (apply lets the last win); a question or preset a later layer redefines is noted"
+echo "  ok  a capability id two layers declare is a lint error; a question or preset a later layer redefines is noted (the winners are pinned by merge-pin)"
 
 ent_stack unknown
 printf 'capabilities:\n  - {id: u1, desc: d, pakages: {brew: x}}\n' > "$ent_dir/cache/high/capabilities.yml"
