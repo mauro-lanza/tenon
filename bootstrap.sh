@@ -11,7 +11,7 @@ set -euo pipefail
 #
 #   Phase 0  Prerequisites (Homebrew, yq, git, gh, uv), GitHub login + SSH key, then the engine clone;
 #            the pinned runtime and collections are installed from it
-#   Phase 1  Layer selection & fetch (`tenon_machine.py setup --stage layers`, then clone to the layer cache)
+#   Phase 1  Layer selection (`tenon_machine.py setup --stage layers`); the render play in Phase 2 fetches them
 #   Phase 2  Render the tenon command, then `tenon setup` asks the questions and writes ~/.config/tenon/machine.yml
 #   Phase 3  `tenon apply`
 #
@@ -645,16 +645,6 @@ offer_backup() {
     machine_helper push || warn "Could not back up the declaration — run \`tenon machine push\` later."
 }
 
-# Clone/update each layer into the stable layer cache.
-clone_layers() {
-    [[ -f "$MACHINE_FILE" ]] || return 0
-    TENON_RUNTIME_PY="$RUNTIME_PY" /bin/bash "$PULL_DIR/scripts/tenon-layers" sync \
-        --manifest "$MACHINE_FILE" \
-        --cache "$LAYER_CACHE" \
-        --schema-version "$SCHEMA_VERSION_MAX"
-    ok "All layers fetched to ${LAYER_CACHE}"
-}
-
 # ═════════════════════════════════════════════════════════════════════════════
 # PHASE 2 — Render the tenon command, then record the setup through it
 # ═════════════════════════════════════════════════════════════════════════════
@@ -933,14 +923,12 @@ main() {
         offer_restore
         step layers "Layers"
         choose_layers
-        step clone "Cloning layers"
-        take_run_lock
-        clone_layers
     fi
 
     # ── Phase 2 ──────────────────────────────────────────────────────────────
+    # The play syncs the layers (roles/core), so no separate fetch step.
     step cli "Installing the tenon command"
-    [[ "$EVENTS" -eq 0 ]] || take_run_lock
+    take_run_lock
     render_cli
     release_run_lock
     # Events mode ends here (`done`); the UI runs `tenon layers add`, `tenon setup --json` and `tenon apply`.

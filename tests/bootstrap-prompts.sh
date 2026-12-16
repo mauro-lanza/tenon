@@ -113,7 +113,7 @@ TENON_RC=64 hand_off run_setup ""
 assert_eq "  any other failure stops with its code" "64|1" \
     "$hs_rc|$([[ "$hs_out" == *"tenon setup failed (exit 64)"* ]] && echo 1)"
 
-# The whole sequence: engine, restore, layers, clone, render, setup, backup offer, apply.
+# The whole sequence: engine, restore, layers, render, setup, backup offer, apply.
 main_order() {
     : > "$ORDER"; : > "$CALLS"
     (
@@ -125,15 +125,14 @@ main_order() {
         release_run_lock() { echo "release_run_lock" >> "$ORDER"; }
         offer_restore() { echo "offer_restore" >> "$ORDER"; }
         choose_layers() { echo "choose_layers" >> "$ORDER"; }
-        clone_layers() { echo "clone_layers" >> "$ORDER"; }
         offer_backup() { echo "offer_backup" >> "$ORDER"; }
         TENON_BIN_DIR="$WORK/fake-bin" RUNTIME_BIN="$WORK/fake-bin" MACHINE_FILE=/m.yml
         main "$@" >/dev/null 2>&1
     )
     paste -sd'|' "$ORDER" | sed 's/ansible-pull [^|]*/render_cli/'
 }
-assert_eq "main hands off in order: engine under the lock, prompts unlocked, clone and render under it, setup, backup offer, apply" \
-    "take_run_lock|sync_engine|release_run_lock|offer_restore|choose_layers|take_run_lock|clone_layers|render_cli|release_run_lock|tenon setup --answers $WORK/answers.yml|offer_backup|tenon apply" \
+assert_eq "main hands off in order: engine under the lock, prompts unlocked, render under it, setup, backup offer, apply" \
+    "take_run_lock|sync_engine|release_run_lock|offer_restore|choose_layers|take_run_lock|render_cli|release_run_lock|tenon setup --answers $WORK/answers.yml|offer_backup|tenon apply" \
     "$(main_order --answers "$WORK/answers.yml")"
 
 # The layer prompt waits on a person, so run.lock is free then; only its write takes the lock.
@@ -397,7 +396,7 @@ events_body() {
     install_galaxy_collections() { [[ -z "${EV_STALE:-}" ]] || error "stale warning"; }
     # Events mode must stop at the command: none of these may run.
     offer_restore() { echo offer_restore >> "$EV_LOG.called"; }; choose_layers() { echo choose_layers >> "$EV_LOG.called"; }
-    clone_layers() { echo clone_layers >> "$EV_LOG.called"; }; run_setup() { echo run_setup >> "$EV_LOG.called"; }
+    run_setup() { echo run_setup >> "$EV_LOG.called"; }
     offer_backup() { echo offer_backup >> "$EV_LOG.called"; }; run_playbook() { echo run_playbook >> "$EV_LOG.called"; }
     render_cli() {
         [[ -z "${EV_STALE:-}" ]] || exit 1
@@ -617,7 +616,7 @@ pw_main() {
         ensure_prereqs() { git --version; gh --version; uv --version; }
         sync_engine() { git clone x; }; install_runtime() { uv tool install x; }; install_galaxy_collections() { :; }
         take_run_lock() { :; }; release_run_lock() { :; }
-        offer_restore() { :; }; choose_layers() { :; }; clone_layers() { :; }; offer_backup() { :; }
+        offer_restore() { :; }; choose_layers() { :; }; offer_backup() { :; }
         main "$@"
     ) >"$WORK/pw.human" 2>&1
 }

@@ -46,3 +46,9 @@ printf -- '---\nlayers:\n  - {name: lay, repo: "%s"}\n' "$T/missing.git" > "$T/m
 out="$(play true)" || fail "an unreachable remote stopped the run: $out"
 [[ "$out" == *"WARN: layer sync failed; continuing with cached content"* ]] || fail "no visible warning: $out"
 echo "  ok  failed sync warns and continues"
+
+echo "==> a failing sync with nothing cached stops the play"
+rm -rf -- "$T/cache"
+rc=0; out="$(play true)" || rc=$?
+[[ "$rc" != 0 && "$out" == *"layer sync failed and no layer is cached"* ]] || fail "the empty cache did not stop the play: rc=$rc $out"
+echo "  ok  failed sync on a first run fails"

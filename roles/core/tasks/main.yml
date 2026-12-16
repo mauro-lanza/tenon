@@ -73,6 +73,20 @@
       environment:
         TENON_RUNTIME_PY: "{{ ansible_playbook_python }}"
 
+    - name: Look for cached layers
+      ansible.builtin.find:
+        paths: "{{ tenon_layer_cache }}"
+        file_type: directory
+      register: _cs_cached_layers
+      when: tenon_sync_layers and _cs_layer_sync.rc != 0
+
+    - name: Stop when the layer sync failed on a first run
+      ansible.builtin.fail:
+        msg: "layer sync failed and no layer is cached: {{ _cs_sync_error }}"
+      when: tenon_sync_layers and _cs_layer_sync.rc != 0 and _cs_cached_layers.matched == 0
+      vars:
+        _cs_sync_error: "{{ (_cs_layer_sync.stderr | default('', true)).splitlines() | last | default('') }}"
+
     - name: Warn when the layer sync failed
       ansible.builtin.debug:
         msg: "WARN: layer sync failed; continuing with cached content: {{ (_cs_layer_sync.stderr | default('', true)).splitlines() | last | default('') }}"

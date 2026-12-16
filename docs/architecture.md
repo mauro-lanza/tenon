@@ -40,7 +40,7 @@ breaking; update the layer, then `tenon layers sync`.
 (`tags: always`, so narrowed and `--check` runs too), with the `scripts/tenon-layers`
 of the checkout ansible-pull just updated. A runner-side sync would use the previously
 installed helper and its old schema after a bump, leaving the cache stale against the
-new `resolve`. A failed sync warns and the run continues on the cached content.
+new `resolve`. A failed sync warns and the run continues on the cached content; on a first run, with no layer cached at all, it fails the play.
 
 Anything that changes the machine (a package, a file, a scheduled agent, a login
 check, a repository clone) belongs to a capability, so it is selectable; `vars.yml`
@@ -707,20 +707,20 @@ execution model than production is testing something else.
 3. The pinned runtime and the Galaxy collections are installed from the clone.
 4. The user defines the layers (`tenon_machine.py setup --stage layers`, run by
    bootstrap before the CLI exists) in `~/.config/tenon/machine.yml`.
-5. Layers are cloned to `~/.local/share/tenon/layers/<name>/`.
-6. `bootstrap.sh` renders the `tenon` command (`ansible-pull --tags cli`: the
-   command and its helpers only). That play reads `machine.yml` and each layer's
-   `layer.yml`, so the layers must be recorded and cloned first; it needs no
+5. `bootstrap.sh` renders the `tenon` command (`ansible-pull --tags cli`: the
+   command and its helpers only). That play first syncs the layers into
+   `~/.local/share/tenon/layers/<name>/`, then reads `machine.yml` and each layer's
+   `layer.yml`, so the layers must be recorded first; it needs no
    answers, since a question without one takes its default. `ansible-pull` keeps
    the clone bootstrap made: its git module updates a checkout it did not create
    (branch, detached tag, changed origin) and refuses only a modified tree.
-7. `tenon setup` merges the layers' `capabilities.yml`, `questions.yml` and
+6. `tenon setup` merges the layers' `capabilities.yml`, `questions.yml` and
    `presets.yml`, prompts, and writes the answers and selections to the same
    `machine.yml`.
-8. `bootstrap.sh` runs the first apply through `tenon apply`, so that run has the
+7. `bootstrap.sh` runs the first apply through `tenon apply`, so that run has the
    lock, progress, history and state files like every later one. `tenon apply`
    owns the `ansible-pull` argument set from then on.
-9. Thereafter the scheduled agents refresh the orchestrator and the layer cache
+8. Thereafter the scheduled agents refresh the orchestrator and the layer cache
    before every check, so drift covers layer content too.
 
 A tag pin persists: bootstrap passes `-e tenon_repo_branch=<tag>` to the render
@@ -741,7 +741,7 @@ resets the clone to the same tag. Moving a fleet to another tag is a new
 | `error` | `message`, `exit` (number) |
 | `done` | none |
 
-Step ids, in order: `sudo`, `clt` (macOS), `homebrew` (macOS), `prereqs`, `github`, `engine`, `runtime`, `collections`, `cli` (a terminal run continues with `layers`, `clone` before it and `setup`, `apply` after it; events mode ends at `cli`). A step is `ok` when the next starts or the run ends; `clt` is emitted only as `skip` when the tools are missing, otherwise `start` then `ok`. `engine` is the engine clone, preceded on a re-bootstrap by the run lock; `clone` is the layers. A failure emits the step's `fail`, then `error` with the exit code (64 missing input, 65 wrong sudo password, 75 another run holds the lock, 130 SIGINT or SIGTERM), and the process exits with it; success ends with `done`. The `error` message is the last fatal message of the failing step. Strings are JSON-escaped by a bash encoder, since `jq` does not exist before the runtime; invalid UTF-8 is dropped with `iconv -c`.
+Step ids, in order: `sudo`, `clt` (macOS), `homebrew` (macOS), `prereqs`, `github`, `engine`, `runtime`, `collections`, `cli` (a terminal run continues with `layers` before it and `setup`, `apply` after it; events mode ends at `cli`). A step is `ok` when the next starts or the run ends; `clt` is emitted only as `skip` when the tools are missing, otherwise `start` then `ok`. `engine` is the engine clone, preceded on a re-bootstrap by the run lock. A failure emits the step's `fail`, then `error` with the exit code (64 missing input, 65 wrong sudo password, 75 another run holds the lock, 130 SIGINT or SIGTERM), and the process exits with it; success ends with `done`. The `error` message is the last fatal message of the failing step. Strings are JSON-escaped by a bash encoder, since `jq` does not exist before the runtime; invalid UTF-8 is dropped with `iconv -c`.
 
 Events are appended with one `printf` per line, so **the reader contract** is: keep an unterminated tail and parse only `\n`-terminated lines (a long line may land in several writes); the end of a run is the `done` or `error` event, or the process exiting; and the file is private (0600). The file must be a regular file you own and not a symlink, else exit 64 on stderr. **Cancel** is SIGTERM to the process group: the reader starts bootstrap as a session leader, the children die with the group, bootstrap's trap sets a cancel flag and exits 130 with exactly one `error` event (a child that dies of SIGTERM by itself, with no cancel, keeps its own status, 143), stops the background gh login and removes its temporary files. A terminal Ctrl-C already reaches the whole foreground group, so that path is unchanged. Standard input is `/dev/null`, so nothing waits for a terminal; without `SUDO_ASKPASS`, bootstrap's own `sudo` is `sudo -n` and fails fast. **The admin password** (`TENON_SUDO_PASSWORD`) is moved out of the environment into an unexported shell variable as `main` starts, and handed, by a per-command assignment, only to the commands that need it: the `sudo -A` check, Homebrew's installer (which calls `sudo -A` itself) and pacman on Linux, plus `tenon apply` on the terminal path. Everything else (curl, git, gh, uv, brew, ansible-pull for the command render, which only reads sudo facts and never becomes root) starts without it, so installers fetched from the network and their children never inherit it.
 

@@ -63,7 +63,7 @@ explicit message rather than silently accepting every default.
    before any layer is cloned, and readiness is confirmed with a real
    `git ls-remote` over SSH.
 1. **Layer selection & fetch** — define your layers (persisted to
-   `~/.config/tenon/machine.yml`), then clone each layer into
+   `~/.config/tenon/machine.yml`); the first play clones each into
    `~/.local/share/tenon/layers/<name>/`, validating `schema_version`.
 2. **Build the machine declaration** — offer the layers' presets as a starting point, then
    merge every layer's `questions.yml` into one set of decisions and every
