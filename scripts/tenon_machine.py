@@ -404,12 +404,16 @@ def platform_managers() -> dict[str, tuple[str, ...]]:
     }
 
 
+def wrong_type(capability: dict[str, Any], field: str, kind: type) -> bool:
+    value = capability.get(field)
+    return value is not None and not isinstance(value, kind)
+
+
 def capability_shape_problem(capability: dict[str, Any]) -> str | None:
     """Why `requires` is not one id or `platforms` not a list; either would be matched or derived wrongly."""
     for field, kind, wanted in (("requires", str, "an id"), ("platforms", list, "a list")):
-        value = capability.get(field)
-        if value is not None and not isinstance(value, kind):
-            return f"{field} must be {wanted}, got {value!r}"
+        if wrong_type(capability, field, kind):
+            return f"{field} must be {wanted}, got {capability[field]!r}"
     return None
 
 
@@ -529,12 +533,16 @@ def is_reserved(key: str) -> bool:
     return key in RESERVED_KEYS or key.startswith(RESERVED_PREFIXES)
 
 
+def options_from_valid(question: dict[str, Any]) -> bool:
+    return "options_from" not in question or (question.get("type") == "select" and question["options_from"] in OPTION_SOURCES)
+
+
 def check_layer_questions(name: str, entries: list[Any]) -> None:
     """Refuse a malformed question, or a `set:` payload reaching a reserved key beyond the machine tier; questions are layer content, only the answer is machine-local."""
     for q in entries:
         if not (isinstance(q, dict) and q.get("id") and q.get("type") in QUESTION_TYPES
                 and (q["type"] != "select" or isinstance(q.get("options"), list) or "options_from" in q)
-                and ("options_from" not in q or (q["type"] == "select" and q["options_from"] in OPTION_SOURCES))
+                and options_from_valid(q)
                 and ("validate" not in q or q["type"] in VALIDATABLE_TYPES)):
             raise MachineError(
                 f"Layer '{name}' has a malformed questions.yml: every entry needs an `id` and a `type` (one of {', '.join(QUESTION_TYPES)}), "
@@ -1252,29 +1260,6 @@ def check_lint_layer(layer: LintLayer, layers: list[LintLayer], capability_ids: 
     def resolves(key: Any) -> bool:
         return any((other.path / "files" / str(key)).exists() or (other.path / "templates" / f"{key}.j2").exists() for other in layers)
 
-    for kind, entries in (("capability", capabilities), ("question", layer.questions), ("preset", layer.presets)):
-        for message in unknown_entry_keys(kind, name, entries):
-            report.error(message)
-    for c in capabilities:
-        required = c.get("requires")
-        if required and not isinstance(required, str):
-            report.error(f"{lint_capability_label(name, c)} requires: must be a single capability id")
-        elif required and required not in capability_ids:
-            report.unresolved(f"[{name}] capability requires '{required}', which no layer declares")
-    for c in capabilities:
-        for key in c:
-            if key in ("packages", "extensions") and not isinstance(c[key], dict):
-                report.error(f"{lint_capability_label(name, c)} {key}: must be a mapping of manager -> names")
-    for c in capabilities:
-        if isinstance(c.get("packages"), dict):
-            for manager, names in c["packages"].items():
-                if manager not in managers or not isinstance(names, str):
-                    report.error(f"{lint_capability_label(name, c)} packages: key '{manager}' must be one of {' '.join(managers)}, with a string value")
-    for c in capabilities:
-        if isinstance(c.get("packages"), dict) and isinstance(c["packages"].get("uv"), str):
-            for spec in UV_TEMPLATE.sub("/x", c["packages"]["uv"]).split(" "):
-                if spec and not UV_SPEC.fullmatch(spec):
-                    report.error(f"{lint_capability_label(name, c)} packages: uv spec '{spec}' must be a bare PyPI name, name@url or an absolute directory")
     config_rules = (
         (lambda entry: not ("src" in entry and "dest" in entry), "has a config: entry missing src: or dest:"),
         (lambda entry: "mode" in entry, "config: uses mode: -- replaced by 'executable: true'"),
@@ -1282,16 +1267,37 @@ def check_lint_layer(layer: LintLayer, layers: list[LintLayer], capability_ids: 
         (lambda entry: "platform" in entry and not (isinstance(entry["platform"], str) and entry["platform"] in platforms),
          f"config: has a platform: that is not {platform_names}"),
     )
-    for broken, problem in config_rules:
-        for c in capabilities:
-            if any(broken(entry) for entry in mapping_entries(c, "config")):
-                report.error(f"{lint_capability_label(name, c)} {problem}")
+
+    for kind, entries in (("capability", capabilities), ("question", layer.questions), ("preset", layer.presets)):
+        for message in unknown_entry_keys(kind, name, entries):
+            report.error(message)
     for c in capabilities:
+        label = lint_capability_label(name, c)
+        required = c.get("requires")
+        if required and wrong_type(c, "requires", str):
+            report.error(f"{label} requires: must be a single capability id")
+        elif required and required not in capability_ids:
+            report.unresolved(f"[{name}] capability requires '{required}', which no layer declares")
+        for key in c:
+            if key in ("packages", "extensions") and not isinstance(c[key], dict):
+                report.error(f"{label} {key}: must be a mapping of manager -> names")
+        packages = c.get("packages")
+        if isinstance(packages, dict):
+            for manager, names in packages.items():
+                if manager not in managers or not isinstance(names, str):
+                    report.error(f"{label} packages: key '{manager}' must be one of {' '.join(managers)}, with a string value")
+            if isinstance(packages.get("uv"), str):
+                for spec in UV_TEMPLATE.sub("/x", packages["uv"]).split(" "):
+                    if spec and not UV_SPEC.fullmatch(spec):
+                        report.error(f"{label} packages: uv spec '{spec}' must be a bare PyPI name, name@url or an absolute directory")
+        config = mapping_entries(c, "config")
+        for broken, problem in config_rules:
+            if any(broken(entry) for entry in config):
+                report.error(f"{label} {problem}")
         listed = c.get("platforms")
         if "platforms" in c and not (isinstance(listed, list) and listed and all(isinstance(p, str) and p in platforms for p in listed)):
-            report.error(f"{lint_capability_label(name, c)} platforms: must be a non-empty list of {platform_names}")
-    for c in capabilities:
-        for entry in mapping_entries(c, "config"):
+            report.error(f"{label} platforms: must be a non-empty list of {platform_names}")
+        for entry in config:
             if entry.get("src") is not None and not resolves(entry["src"]):
                 report.unresolved(f"[{name}] config src '{entry['src']}' matches no files/{entry['src']} or templates/{entry['src']}.j2")
     for file_name, document in layer.vars_files:
@@ -1311,7 +1317,7 @@ def check_lint_layer(layer: LintLayer, layers: list[LintLayer], capability_ids: 
             if str(question) not in question_ids:
                 report.unresolved(f"[{name}] preset answers question '{question}', which no layer declares")
     for question in layer.questions:
-        if "options_from" in question and (question.get("type") != "select" or question["options_from"] not in OPTION_SOURCES):
+        if not options_from_valid(question):
             report.error(f"[{name}] question '{question.get('id')}' options_from must be on a select and name one of {', '.join(OPTION_SOURCES)}")
         for option in mapping_entries(question, "options"):
             for capability in strings(option.get("implies")):
@@ -1685,6 +1691,16 @@ def presets(args: argparse.Namespace) -> None:
            "\n".join(f"{p['id']}: {p['desc']}" for p in menus["presets"]) or "No presets.")
 
 
+def matches_pattern(pattern: str, value: str, subject: str) -> bool:
+    """Whether `value` matches the layer's `validate:` regex; a templated value is not checked, the engine renders it and the braces would fail the pattern."""
+    if not pattern or TEMPLATED.search(value):
+        return True
+    try:
+        return bool(re.match(pattern, value))
+    except re.error as error:
+        raise MachineError(f"the pattern {subject} is not a valid regex: {error}") from error
+
+
 def check_answer(question: dict[str, Any], value: str) -> None:
     """Stricter than apply: apply never checks a bool's value, and a select's options here exclude those implying a capability this platform cannot offer."""
     kind, key = question["type"], question["id"]
@@ -1693,13 +1709,8 @@ def check_answer(question: dict[str, Any], value: str) -> None:
     if kind == "bool" and value not in ("true", "false"):
         raise MachineError(f"'{key}' takes true or false, got '{value}'", EXIT_USAGE)
     pattern = question["validate"]
-    if kind in ("text", "path") and pattern and not TEMPLATED.search(value):
-        try:
-            matches = re.match(pattern, value)
-        except re.error as error:
-            raise MachineError(f"the pattern of question '{key}' is not a valid regex: {error}") from error
-        if not matches:
-            raise MachineError(f"'{value}' does not match the pattern its layer declares for '{key}' ({pattern})", EXIT_USAGE)
+    if kind in ("text", "path") and not matches_pattern(pattern, value, f"of question '{key}'"):
+        raise MachineError(f"'{value}' does not match the pattern its layer declares for '{key}' ({pattern})", EXIT_USAGE)
 
 
 def answer(args: argparse.Namespace) -> None:
@@ -1783,13 +1794,7 @@ def ask_text(prompt: str, default: str, validate_pattern: str) -> str:
     """Free text; the layer that declares the question owns the pattern. A templated reply is not checked: the engine renders it, and the pattern would reject the braces."""
     while True:
         reply = ask(f"  {prompt} [{default}]: ") or default
-        if not validate_pattern or TEMPLATED.search(reply):
-            return reply
-        try:
-            matches = re.match(validate_pattern, reply)
-        except re.error as error:
-            raise MachineError(f"the pattern for '{prompt}' is not a valid regex: {error}") from error
-        if matches:
+        if matches_pattern(validate_pattern, reply, f"for '{prompt}'"):
             return reply
         notify("warn", f"  '{reply}' does not match the expected format ({validate_pattern})", sys.stderr)
 
