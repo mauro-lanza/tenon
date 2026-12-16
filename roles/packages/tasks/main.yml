@@ -28,7 +28,7 @@
 # Profile order, so e.g. pacman runs before aur (an AUR package's repo
 # dependencies are then already present).
 - name: Converge each package manager
-  ansible.builtin.include_tasks: "converge/{{ _pkg_mgr }}.yml"
+  ansible.builtin.include_tasks: "{{ 'pacman_db' if _pkg_mgr in ['pacman', 'aur'] else 'converge/' ~ _pkg_mgr }}.yml"
   loop: "{{ tenon_package_managers }}"
   loop_control:
     loop_var: _pkg_mgr

@@ -370,8 +370,8 @@ echo "  ok  merge output matches tests/fixtures/merge-pin/expected.json"
 section_var_shapes() {
 echo "==> Schema 4 layer merge"
 # resolve refuses what is malformed (shape errors) and applies a plain override.
-v3_stack() {
-    local dir="$TENON_TMP/v3-$1" layer
+shape_stack() {
+    local dir="$TENON_TMP/shape-$1" layer
     mkdir -p "$dir/cache"
     printf -- '---\nlayers:\n' > "$dir/machine.yml"
     for layer in low high; do
@@ -383,9 +383,9 @@ v3_stack() {
     printf '%s\n' "$2" > "$dir/cache/high/vars.yml"
     "$TENON_PY" scripts/tenon_machine.py resolve --manifest "$dir/machine.yml" --cache "$dir/cache" --platform Darwin --schema-version 4 --out "$dir/out.json" 2>&1
 }
-while IFS='|' read -r v3_name v3_vars v3_expect; do
-    v3_text="$(v3_stack "$v3_name" "$(printf '%b' "$v3_vars")")" && { echo "ERROR: resolve accepted $v3_name: $v3_text" >&2; exit 1; }
-    [[ "$v3_text" == *"$v3_expect"* ]] || { echo "ERROR: resolve $v3_name failed without '$v3_expect': $v3_text" >&2; exit 1; }
+while IFS='|' read -r shape_name shape_vars shape_expect; do
+    shape_text="$(shape_stack "$shape_name" "$(printf '%b' "$shape_vars")")" && { echo "ERROR: resolve accepted $shape_name: $shape_text" >&2; exit 1; }
+    [[ "$shape_text" == *"$shape_expect"* ]] || { echo "ERROR: resolve $shape_name failed without '$shape_expect': $shape_text" >&2; exit 1; }
 done <<'CASES'
 null|ai_model: null|[high] vars.yml sets 'ai_model' to null
 unknown|repositories:\n  - {folder: /r/b, remote: b, bogus: 1}|[high] vars.yml repositories entry 1 has unknown key 'bogus'
@@ -397,8 +397,8 @@ unregistered|my_list: [a]|[high] vars.yml var 'my_list' is a list or dict with n
 duplicate|repositories:\n  - {folder: /r/b, remote: b}\n  - {folder: /r/b, remote: c}|[high] vars.yml repositories '/r/b' is declared twice in this layer with different values
 entrynull|zsh_env:\n  - {name: K, value: null}|[high] vars.yml zsh_env entry 1 sets 'value' to null
 CASES
-v3_text="$(v3_stack replace "$(printf 'repositories:\n  - {folder: /r/a, remote: a2}')")" \
-    || { echo "ERROR: resolve refused a later layer replacing an entry: $v3_text" >&2; exit 1; }
+shape_text="$(shape_stack replace "$(printf 'repositories:\n  - {folder: /r/a, remote: a2}')")" \
+    || { echo "ERROR: resolve refused a later layer replacing an entry: $shape_text" >&2; exit 1; }
 echo "  ok  resolve fails on each shape error and applies a plain override"
 
 # Entry rules over a two-layer scratch stack (`ent_stack NAME`); the caller writes the layers' files under "$ent_dir/cache".

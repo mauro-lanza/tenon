@@ -1,3 +1,0 @@
----
-- name: "[pacman] Converge repository packages"
-  ansible.builtin.include_tasks: pacman_db.yml

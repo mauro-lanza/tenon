@@ -1,5 +1,5 @@
 ---
-# Shared by converge/pacman.yml and converge/aur.yml. Vars: `_pkg_mgr`, `_pkg_names`.
+# Converged directly by tasks/main.yml for pacman and aur. Vars: `_pkg_mgr`, `_pkg_names`.
 #
 # `pacman -T` answers from the local database without root and honours
 # `provides`, so it is the probe for both. Never `-Sy`/`-Syu`: refreshing the

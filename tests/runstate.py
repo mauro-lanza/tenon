@@ -87,7 +87,7 @@ with tempfile.TemporaryDirectory() as scratch:
 
     check("a dead holder is no run", None, r.current_run(progress, lock, now))
 
-    stamp = lambda days: (datetime.now().astimezone() - timedelta(days=days)).strftime(r.STAMP_FORMAT)
+    stamp = lambda days: (datetime.fromtimestamp(now).astimezone() - timedelta(days=days)).strftime(r.STAMP_FORMAT)
     check("days since a stamp", 20, r.days_since(stamp(20), now))
     check("a day and a half is one day", 1, r.days_since(stamp(1.5), now))
     check("no stamp", None, r.days_since("", now))

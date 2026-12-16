@@ -1094,7 +1094,7 @@ show the last result as though it were this one. The `launching` and `start`
 lines carry the run's `log` path; every line carries `schema_version`.
 
 If the runner exits non-zero without the callback having written an `end` (git or
-sync failed before the playbook), the runner appends a failed `end` itself, so the
+ansible-pull failed before the playbook's callback started), the runner appends a failed `end` itself, so the
 failure is visible instead of reading as a running run.
 
 **The lock decides "running", not the file.** `status --json`'s `current_run` is

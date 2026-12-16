@@ -10,8 +10,8 @@
 # once. Add a variable here, not per caller.
 #
 #   Verbs: see usage() below, the one list of them.
-#   `apply` streams to your terminal with no connectivity guard, so you can watch
-#   it fail; `check` never mutates and is what the scheduled agent runs.
+#   `apply` streams to your terminal and fails fast when the repo is unreachable;
+#   `check` never mutates and is what the scheduled agent runs.
 #
 # INTERNAL MODES, invoked by the LaunchAgents — not for interactive use:
 #   tenon _scheduled-check    `check` with logging + notification
@@ -92,10 +92,10 @@ fi
 PULL_DIR="{{ tenon_pull_dir }}"
 BIN_DIR="{{ tenon_bin_dir }}"
 export TENON_PLATFORM_DIR="{{ tenon_platform_dir }}"
-LAYER_SYNC="${BIN_DIR}/tenon-layers"
+LAYERS_BIN="${BIN_DIR}/tenon-layers"
 MACHINE_MODULE="${BIN_DIR}/tenon_machine.py"
 RUNSTATE_MODULE="${BIN_DIR}/tenon_runstate.py"
-MACHINE_SYNC="${BIN_DIR}/tenon-machine"
+MACHINE_BIN="${BIN_DIR}/tenon-machine"
 CONNECTIVITY_TIMEOUT={{ drift_correction_connectivity_timeout }}
 # expanduser: a human answers this path, and `~` does not expand inside a quoted
 # shell assignment.
@@ -173,7 +173,7 @@ require_lock() {
 # log.
 #
 # The run id is minted here so the progress marker carries it: a reader polling
-# during the layer sync would otherwise see the previous run's result.
+# before the playbook's own start event would otherwise see the previous run's result.
 start_run_log() {
     mkdir -p "$LOG_DIR" 2>/dev/null || true
     RUN_LOG="${LOG_DIR}/$(date '+%Y%m%d-%H%M%S')-${1}.log"
@@ -193,7 +193,7 @@ start_run_log() {
     chmod 600 "$PROGRESS_FILE" 2>/dev/null || true
 }
 
-# A launcher that fails before the playbook runs (sync, git) leaves no callback
+# A launcher that fails before the playbook's callback starts (git, ansible-pull) leaves no callback
 # `end`; without one readers show a running run. Never overwrites the callback's own.
 close_unfinished_run() {
     [[ "$(tail -n 1 "$PROGRESS_FILE" 2>/dev/null)" == *'"event": "end"'* ]] && return 0
@@ -615,7 +615,7 @@ TRASH_DIR="${BACKUP_REPO_DIR}/trash"
 cmd_orphans() {
     local sub=list a pw_stdin=0 n_ids=0
     local -a ids=() flags=()
-    local -a registry=(--brew-prefix "$BREW_PREFIX" --layers-bin "$LAYER_SYNC" --machine-file "$MACHINE_FILE" --layer-cache "$LAYER_CACHE")
+    local -a registry=(--brew-prefix "$BREW_PREFIX" --layers-bin "$LAYERS_BIN" --machine-file "$MACHINE_FILE" --layer-cache "$LAYER_CACHE")
     if [[ $# -gt 0 && "$1" != -* ]]; then sub="$1"; shift; fi
     case "$sub" in list|remove|forget) ;; *)
         printf '%s\n' "Usage: tenon orphans [--json] | remove [--force] [--json] [--password-stdin] ID... | forget [--json] ID..." >&2
@@ -673,7 +673,7 @@ cmd_orphans() {
 cmd_machine() {
     local sub="${1:-}"
     [[ $# -gt 0 ]] && shift
-    exec "$MACHINE_SYNC" "$sub" \
+    exec "$MACHINE_BIN" "$sub" \
         --config "$BACKUP_CONFIG" \
         --repo-dir "$BACKUP_REPO_DIR" \
         --machine-file "$MACHINE_FILE" \
@@ -743,8 +743,8 @@ run_scheduled() {
         echo "──────────────────────────────────────────────────────────"
     } >> "$RUN_LOG"
 
-    # Exported, not a per-command prefix: otherwise the layer sync and ansible-pull
-    # could hang on a host-key or passphrase prompt with no TTY.
+    # Exported, not a per-command prefix: otherwise git and ansible-pull
+    # (including the play's layer sync) could hang on a host-key or passphrase prompt with no TTY.
     # BatchMode turns any such prompt into an immediate failure.
     export GIT_SSH_COMMAND="ssh -o BatchMode=yes -o ConnectTimeout=${CONNECTIVITY_TIMEOUT} -o ControlPath=none -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o StrictHostKeyChecking=accept-new"
 
@@ -869,7 +869,7 @@ cmd_layers() {
             || args+=(--machine "$MACHINE_FILE")
     fi
 
-    TENON_RUNTIME_PY="$RUNTIME_PY" exec "$LAYER_SYNC" "$sub" "${args[@]+"${args[@]}"}"
+    TENON_RUNTIME_PY="$RUNTIME_PY" exec "$LAYERS_BIN" "$sub" "${args[@]+"${args[@]}"}"
 }
 
 cmd_capabilities() {
@@ -882,7 +882,7 @@ cmd_capabilities() {
             printf '%s\n' "Usage: tenon capabilities --json | select ID... | deselect ID..." >&2
             return 64 ;;
     esac
-    TENON_RUNTIME_PY="$RUNTIME_PY" "$LAYER_SYNC" capabilities "$sub" --manifest "$MACHINE_FILE" --cache "$LAYER_CACHE" \
+    TENON_RUNTIME_PY="$RUNTIME_PY" "$LAYERS_BIN" capabilities "$sub" --manifest "$MACHINE_FILE" --cache "$LAYER_CACHE" \
         --homebrew-prefix {{ tenon_platform.homebrew_prefix | quote }} --platform {{ tenon_platform.name | quote }} "$@"
 }
 
@@ -891,7 +891,7 @@ cmd_capabilities() {
 # module runs as a child so the lock is released when this script exits.
 machine_module() {
     "$RUNTIME_PY" "$MACHINE_MODULE" "$1" --manifest "$MACHINE_FILE" --cache "$LAYER_CACHE" \
-        --layers-script "$LAYER_SYNC" --schema-version {{ tenon_schema_version }} \
+        --layers-script "$LAYERS_BIN" --schema-version {{ tenon_schema_version }} \
         --platform {{ tenon_platform.name | quote }} --homebrew-prefix {{ tenon_platform.homebrew_prefix | quote }} "${@:2}"
 }
 

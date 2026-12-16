@@ -1,3 +1,0 @@
----
-- name: "[aur] Converge AUR packages"
-  ansible.builtin.include_tasks: pacman_db.yml

@@ -8,17 +8,17 @@
   # Read-only; see "Probes under --check" in docs/architecture.md.
   check_mode: false
 
+- name: "[flatpak] Select managed apps in the user installation"
+  ansible.builtin.set_fact:
+    _apps: "{{ _pkg_names | select('in', _flatpak_user_apps.stdout_lines | map('trim') | list) | list }}"
+
 - name: "[flatpak] Show what would be updated"
   ansible.builtin.debug:
     msg: "Flatpak apps (user installation): {{ _apps | join(', ') or '(none installed there)' }}"
-  vars:
-    _apps: "{{ _pkg_names | select('in', _flatpak_user_apps.stdout_lines | map('trim') | list) | list }}"
 
 - name: "[flatpak] Update managed apps"
   ansible.builtin.command:
     argv: "{{ ['flatpak', 'update', '--user', '--noninteractive', '-y'] + _apps }}"
-  vars:
-    _apps: "{{ _pkg_names | select('in', _flatpak_user_apps.stdout_lines | map('trim') | list) | list }}"
   register: _flatpak_update
   changed_when: "'Nothing to do' not in _flatpak_update.stdout"
   when:
